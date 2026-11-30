@@ -333,6 +333,103 @@
     </div>
   </main>
 
+  <!-- ── ANALOG page ──────────────────────────────────────────────────────── -->
+  <main id="page-analog" class="page">
+    <div class="analog-page">
+
+      <section class="an-tuner">
+        <div class="tgid-row">
+          <span class="call-badge" id="an-badge">OFF</span>
+          <span class="an-freq" id="an-freq">—</span>
+          <span class="an-unit">MHz</span>
+          <span class="an-mode" id="an-mode-label"></span>
+        </div>
+        <div class="rssi-bar-container"><div class="rssi-bar" id="an-level"></div></div>
+        <div class="rssi-label" id="an-msg">Not tuned</div>
+      </section>
+
+      <section class="audio-section">
+        <button class="play-btn" id="an-play-btn" aria-label="Play/Pause analog audio">
+          <svg id="an-icon-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+          <svg id="an-icon-pause" viewBox="0 0 24 24" fill="currentColor" style="display:none"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+        </button>
+        <div class="audio-info">
+          <div class="audio-status" id="an-audio-status">Tune a frequency to listen</div>
+          <div class="audio-bars" id="an-audio-bars"><span></span><span></span><span></span><span></span><span></span></div>
+        </div>
+        <audio id="an-audio" preload="none"></audio>
+      </section>
+
+      <section class="an-form">
+        <div class="an-row">
+          <div class="an-field an-grow">
+            <label class="config-label" for="an-freq-input">FREQUENCY (MHz)</label>
+            <input id="an-freq-input" class="config-input an-freq-input" type="text" inputmode="decimal"
+              placeholder="155.3400" autocorrect="off" autocapitalize="off" spellcheck="false" />
+          </div>
+          <div class="an-field">
+            <label class="config-label" for="an-mode">MODE</label>
+            <select id="an-mode" class="config-input">
+              <option value="nbfm">NBFM</option>
+              <option value="am">AM</option>
+              <option value="wfm">WFM</option>
+              <option value="usb">USB</option>
+              <option value="lsb">LSB</option>
+            </select>
+          </div>
+        </div>
+        <div class="an-row">
+          <div class="an-field an-grow">
+            <label class="config-label" for="an-squelch">SQUELCH <span id="an-squelch-val">off</span></label>
+            <input id="an-squelch" class="an-slider" type="range" min="0" max="500" step="5" value="0" />
+          </div>
+          <div class="an-field">
+            <label class="config-label" for="an-gain">GAIN (dB)</label>
+            <input id="an-gain" class="config-input an-gain" type="text" inputmode="decimal" placeholder="auto" />
+          </div>
+        </div>
+        <div class="an-buttons">
+          <button class="ctrl-btn btn-hold" id="an-tune-btn">TUNE</button>
+          <button class="ctrl-btn btn-lockout" id="an-stop-btn">STOP</button>
+          <button class="ctrl-btn btn-scan" id="an-save-btn">SAVE</button>
+        </div>
+        <div class="an-save-form" id="an-save-form" hidden>
+          <input id="an-preset-name" class="config-input" type="text" maxlength="60" placeholder="Name (e.g. County Fire Dispatch)" />
+          <input id="an-preset-group" class="config-input" type="text" maxlength="40" placeholder="Group (optional)" />
+          <button class="rr-fetch-btn" id="an-preset-save">Save</button>
+        </div>
+        <div class="save-status" id="an-status"></div>
+      </section>
+
+      <div class="section-header">PRESETS</div>
+      <ul class="call-list" id="an-presets">
+        <li class="call-item-empty">No saved frequencies</li>
+      </ul>
+
+      <details class="an-settings" id="an-settings">
+        <summary class="section-header">RECEIVER SETTINGS</summary>
+        <div class="an-settings-body">
+          <div class="config-section">
+            <label class="config-label" for="an-device">DONGLE (index or serial)</label>
+            <input id="an-device" class="config-input" type="text" list="an-device-list" autocorrect="off" autocapitalize="off" />
+            <datalist id="an-device-list"></datalist>
+          </div>
+          <label class="an-toggle">
+            <input type="checkbox" id="an-share" />
+            <span>Pause P25 while listening<br><small>Turn on if this is the same dongle OP25 uses. P25 resumes when you press Stop.</small></span>
+          </label>
+          <div class="config-section">
+            <label class="config-label" for="an-ppm">PPM CORRECTION</label>
+            <input id="an-ppm" class="config-input" type="text" inputmode="numeric" placeholder="0" />
+          </div>
+          <button class="save-btn" id="an-settings-save">Save receiver settings</button>
+          <div class="save-status" id="an-settings-status"></div>
+        </div>
+      </details>
+
+    </div>
+  </main>
+
   <!-- Bottom Nav -->
   <nav class="bottom-nav">
     <button class="nav-tab active" data-page="monitor">
@@ -348,6 +445,12 @@
       </svg>
       <span>Groups</span>
     </button>
+    <button class="nav-tab" data-page="analog">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2" y="8" width="20" height="13" rx="2"/><path d="M6 8l12-5"/><circle cx="8" cy="14.5" r="2.5"/><line x1="14" y1="13" x2="18" y2="13"/><line x1="14" y1="16" x2="18" y2="16"/>
+      </svg>
+      <span>Analog</span>
+    </button>
     <button class="nav-tab" data-page="status">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>
@@ -358,5 +461,6 @@
 
   <script src="app.js"></script>
   <script src="receivers.js"></script>
+  <script src="analog.js"></script>
 </body>
 </html>

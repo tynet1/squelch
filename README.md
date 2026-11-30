@@ -16,8 +16,9 @@ A headless OP25 P25 trunked radio remote — stream audio, monitor calls, and ma
 - **Record calls** server-side to MP3, download or delete from the Status tab
 - **RadioReference import** — sign in with your RadioReference Premium account and import any trunked system by ID: every site, control channel and talkgroup, through RR's official API
 - **Saved systems** — imported and hand-entered systems are kept in a local database, so switching systems or sites is one tap and never needs a re-import
+- **Analog listening** — tune any conventional NBFM / AM / WFM / SSB frequency from the Analog tab, with saved presets
 - **Service dashboard** — live systemd status for `op25` and `op25-web` with one-tap restart buttons
-- **Three-tab UI** optimized for iPad: Monitor · Groups · Status
+- **Four-tab UI** optimized for iPad: Monitor · Groups · Analog · Status
 
 ---
 
@@ -154,6 +155,18 @@ Live call display with talkgroup ID, name, frequency, source unit, NAC, and RSSI
 ### Groups tab
 Full talkgroup list from OP25, searchable. Per-row mute (🔇) and lockout (⊘) toggles. Active call tracked with a live green dot. Mute and lockout lists are stored on the server, so every device sees the same lists.
 
+### Analog tab
+Type a frequency in MHz, pick a mode (NBFM for most public-safety and business radio, AM for airband, WFM for broadcast FM), and tap **TUNE**. Audio starts in the same tap and keeps playing when you retune. Squelch slider and manual gain are optional. **SAVE** stores the current settings as a named preset (with an optional group, like "Fire" or "Air"); tap a preset to tune it. Presets live in `config/analog.json` on the server, so every device sees the same list.
+
+Analog uses `rtl_fm`, which needs a dongle to itself. Under **Receiver settings**, choose how to share:
+
+| Setup | Setting | What happens |
+|-------|---------|--------------|
+| One dongle | Pause P25 while listening **on** | Tuning analog stops the `op25` service; **STOP** starts it again. No P25 while you listen. |
+| Spare dongle | Pause P25 while listening **off**, Dongle = that dongle's serial or index | P25 and analog run at the same time. |
+
+Squelch refuses to tune a dongle that `config/sdr.json` assigns to OP25 unless pausing is on. While analog has borrowed OP25's dongle, `config/.analog_active` exists so watchdogs leave OP25 alone.
+
 ### Status tab
 Live systemd status for `op25` and `op25-web` with restart buttons. Dependency checks: OP25 API · ffmpeg · RTL-SDR USB. Recordings list with download and delete.
 
@@ -225,6 +238,10 @@ sudo journalctl -u op25 -n 50
 - Make sure you're accessing over HTTP (not a mixed-content HTTPS page)
 - If the status line says "Stream lost — retrying", the player is reconnecting on its own. The Status tab's **Audio feed** row shows what the server sees (e.g. `upstream: no audio for 15s`)
 - The server reconnects to OP25's feed after `SQUELCH_STALL_TIMEOUT` seconds (default 15) with no audio; listeners hear silence meanwhile instead of dropping
+
+**Analog says "Dongle busy or missing"**
+- OP25 still holds that dongle. Turn on *Pause P25 while listening*, or set *Dongle* to a spare one (`rtl_test` lists serials).
+- If you installed before analog support existed, re-run `install.sh` so the web service may stop/start `op25` without a password.
 
 **RadioReference sign-in or import fails**
 - "sign-in failed": check the username and password on radioreference.com

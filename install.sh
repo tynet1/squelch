@@ -167,6 +167,7 @@ SYSTEMCTL="$(command -v systemctl)"
 sudo tee "$SUDOERS_FILE" > /dev/null <<EOF
 # Allow op25-web to restart OP25 services via the web UI, and let its
 # watchdog stop/start OP25 around a USB reset of the P25 dongle.
+# (Analog listening also uses stop/start to borrow the P25 dongle.)
 $CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL restart op25
 $CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL restart op25-web
 $CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL stop op25

@@ -22,6 +22,7 @@ from .store import ACTIVE_SITE, ACTIVE_SYSTEM, Store
 from .audio import AudioHub
 from .lists import KINDS, TalkgroupLists
 from .watchdog import Actions, Watchdog, find_rtl_dongles
+from . import analog
 
 OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
 WEB_DIR        = Path(__file__).parent.parent / "web"
@@ -101,6 +102,7 @@ watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status), on_change=_watchdo
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await analog.recover_after_crash()
     tasks = [
         asyncio.create_task(_poll_status()),
         asyncio.create_task(watchdog.run()),
@@ -115,11 +117,13 @@ async def lifespan(app: FastAPI):
             pass
     await _stop_recording()
     await audio_hub.shutdown()
+    await analog.tuner.stop()   # give a borrowed dongle back to OP25
 
 
 # TODO: add token auth middleware if ever exposed beyond a private Tailscale network
 app = FastAPI(title="Squelch", lifespan=lifespan)
 app.include_router(receivers_router)
+app.include_router(analog.router)
 
 
 def _status_tgid(status: dict) -> Optional[int]:
