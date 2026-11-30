@@ -189,8 +189,8 @@ async def _poll_status():
     async with httpx.AsyncClient() as client:
         while True:
             muting = audio_hub.listeners and tg_lists.count("mute")
+            _poll_now.clear()
             if ws_clients or tg_lists.count("lockout") or muting:
-                _poll_now.clear()
                 sent_at = time.monotonic()
                 status = await _get_status(client, timeout=2.0)
                 _last_status = status
