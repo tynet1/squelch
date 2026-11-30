@@ -273,6 +273,42 @@
         </div>
       </div>
 
+      <!-- Receivers (one or two RTL-SDR dongles) -->
+      <div class="section-header">RECEIVERS</div>
+      <div class="rx-system" id="rx-system"></div>
+      <div class="status-cards" id="rx-cards">
+        <div class="call-item-empty">Loading receivers…</div>
+      </div>
+
+      <details class="rx-setup" id="rx-setup">
+        <summary>Dongle setup</summary>
+        <div class="config-section">
+          <label class="config-label">MODE</label>
+          <select id="sdr-mode" class="config-input">
+            <option value="single">One dongle (control + voice share it)</option>
+            <option value="dual">Two dongles (one locked to control channel, one for voice)</option>
+          </select>
+        </div>
+        <div class="config-section">
+          <label class="config-label">CONTROL CHANNEL DONGLE</label>
+          <select id="sdr-control-serial" class="config-input"></select>
+          <div class="config-row-2" style="margin-top:8px">
+            <input id="sdr-control-gain" class="config-input" type="text" placeholder="Gain (LNA:39)" autocorrect="off" autocapitalize="off" />
+            <input id="sdr-control-ppm" class="config-input" type="text" inputmode="decimal" placeholder="PPM (0)" />
+          </div>
+        </div>
+        <div class="config-section" id="sdr-voice-section">
+          <label class="config-label">VOICE DONGLE</label>
+          <select id="sdr-voice-serial" class="config-input"></select>
+          <div class="config-row-2" style="margin-top:8px">
+            <input id="sdr-voice-gain" class="config-input" type="text" placeholder="Gain (LNA:39)" autocorrect="off" autocapitalize="off" />
+            <input id="sdr-voice-ppm" class="config-input" type="text" inputmode="decimal" placeholder="PPM (0)" />
+          </div>
+        </div>
+        <button class="save-btn" id="sdr-save-btn">Save &amp; restart OP25</button>
+        <div class="save-status" id="sdr-save-status"></div>
+      </details>
+
       <!-- Recordings -->
       <div class="section-header">RECORDINGS</div>
       <ul class="rec-list" id="rec-list">
@@ -321,5 +357,6 @@
   </nav>
 
   <script src="app.js"></script>
+  <script src="receivers.js"></script>
 </body>
 </html>

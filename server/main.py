@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .receivers import router as receivers_router, regenerate_op25_config
 from .rr import CredentialStore, RRClient, RRError, parse_system_id
 from .store import ACTIVE_SITE, ACTIVE_SYSTEM, Store
 from .audio import AudioHub
@@ -118,6 +119,7 @@ async def lifespan(app: FastAPI):
 
 # TODO: add token auth middleware if ever exposed beyond a private Tailscale network
 app = FastAPI(title="Squelch", lifespan=lifespan)
+app.include_router(receivers_router)
 
 
 def _status_tgid(status: dict) -> Optional[int]:
@@ -585,6 +587,11 @@ def write_op25_config(system: dict, site: dict) -> Path:
     text = "\t".join(map(quote, TRUNK_HEADER)) + "\n" + "\t".join(map(quote, row)) + "\n"
     path = CONFIG_DIR / "trunk.tsv"
     path.write_text(text)
+    # Rebuild the multi_rx config (config/op25.json) from the new trunk.tsv.
+    # op25.service also rebuilds it on start; an error here is logged, not fatal.
+    err = regenerate_op25_config()
+    if err:
+        print(f"op25_config: {err}", flush=True)
     return path
 
 

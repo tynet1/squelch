@@ -91,22 +91,41 @@ fi
 # ── Systemd services ──────────────────────────────────────────────────────────
 echo -e "${YELLOW}[6/6] Installing systemd services...${NC}"
 CURRENT_USER=$(whoami)
-OP25_APP="$OP25_DIR/op25/gr-op25-headless/apps"
+# boatbod's apps live in gr-op25_repeater/apps. Squelch runs multi_rx.py with a
+# generated JSON config (config/op25.json) so one dongle can be pinned to the
+# control channel while a second follows voice (see config/sdr.json).
+OP25_APP="$OP25_DIR/op25/gr-op25_repeater/apps"
+if [ ! -f "$OP25_APP/multi_rx.py" ]; then
+    echo -e "${RED}Error: $OP25_APP/multi_rx.py not found — OP25 build layout changed?${NC}"
+    exit 1
+fi
+
+if [ ! -f "$SCRIPT_DIR/config/sdr.json" ]; then
+    # Default: one dongle, first one found. Edit in the web UI (Status → Receivers).
+    cat > "$SCRIPT_DIR/config/sdr.json" <<'EOF'
+{
+  "mode": "single",
+  "sample_rate": 1000000,
+  "control": {"serial": "", "gain": "LNA:39", "ppm": 0.0},
+  "voice":   {"serial": "", "gain": "LNA:39", "ppm": 0.0}
+}
+EOF
+fi
 
 sudo tee /etc/systemd/system/op25.service > /dev/null <<EOF
 [Unit]
-Description=Squelch — OP25 P25 Decoder
+Description=Squelch — OP25 P25 Decoder (multi_rx)
 After=network.target
 Wants=network.target
 
 [Service]
 Type=simple
 User=$CURRENT_USER
-WorkingDirectory=$SCRIPT_DIR/config
-ExecStart=/usr/bin/python3 $OP25_APP/rx.py \\
-    --nocursor -q -d 0 -N 0 -S 1000000 \\
-    --phase2-tdma -T trunk.tsv \\
-    -V -U -w -W 0.0.0.0
+WorkingDirectory=$OP25_APP
+Environment=PYTHONPATH=$SCRIPT_DIR/op25_ext
+# Rebuild config/op25.json from trunk.tsv + sdr.json on every start
+ExecStartPre=/bin/sh -c 'cd $SCRIPT_DIR && $SCRIPT_DIR/venv/bin/python -m server.op25_config'
+ExecStart=/usr/bin/python3 $OP25_APP/multi_rx.py -c $SCRIPT_DIR/config/op25.json -v 1
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

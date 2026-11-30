@@ -31,6 +31,15 @@ A headless OP25 P25 trunked radio remote — stream audio, monitor calls, and ma
 
 One RTL-SDR = one role (OP25 **or** ADS-B, not both simultaneously). Need ADS-B too? That's a separate project and a second dongle.
 
+### Two dongles: one locked to the control channel, one for voice
+
+With a single dongle, OP25 leaves the control channel whenever it follows a call, so grants for other talkgroups are missed until the call ends. With two dongles, Squelch pins one to the control channel and lets the other follow voice grants.
+
+1. Give each dongle a unique serial (`rtl_eeprom -d <index> -s P25-VOICE`, then replug). Don't use a dongle another service already owns, such as an ADS-B receiver.
+2. In the web UI: **Status → Receivers → Dongle setup**, choose **Two dongles**, pick the control and voice dongles by serial, then **Save & restart OP25**.
+
+Settings live in `config/sdr.json` (see `config/sdr.json.example`). On every start, `op25.service` regenerates `config/op25.json` from `trunk.tsv` and `sdr.json` (`python -m server.op25_config --print` shows it) and runs boatbod's `multi_rx.py`. The pinning is done by `op25_ext/squelch_tk_p25.py`, a thin wrapper around upstream `tk_p25.py`.
+
 ---
 
 ## Install

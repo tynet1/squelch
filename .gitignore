@@ -8,6 +8,9 @@ config/trunk.tsv
 op25/
 *.log
 .DS_Store
+config/sdr.json
+config/op25.json
+config/op25.json.tmp
 config/squelch.db*
 config/rr_account.json
 config/rr_account.tmp

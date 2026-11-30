@@ -1,0 +1,89 @@
+"""
+Exercise op25_ext/squelch_tk_p25.py against upstream boatbod tk_p25.py.
+
+Needs the OP25 source: set OP25_APPS=/path/to/op25/op25/gr-op25_repeater/apps
+(install.sh clones it to ./op25). GNU Radio itself is stubbed out.
+"""
+import os
+import sys
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+APPS = os.getenv("OP25_APPS") or str(ROOT / "op25/op25/gr-op25_repeater/apps")
+pytestmark = pytest.mark.skipif(not Path(APPS, "tk_p25.py").exists(),
+                                reason="boatbod OP25 source not available (set OP25_APPS)")
+
+
+@pytest.fixture(scope="module")
+def tk():
+    gr = types.ModuleType("gnuradio.gr")
+    gnuradio = types.ModuleType("gnuradio")
+    gnuradio.gr = gr
+    rep = types.ModuleType("gnuradio.op25_repeater")
+    gnuradio.op25_repeater = rep
+    sys.modules.update({"gnuradio": gnuradio, "gnuradio.gr": gr, "gnuradio.op25_repeater": rep})
+    sys.path[:0] = [APPS, str(ROOT / "op25_ext")]
+    import squelch_tk_p25
+    return squelch_tk_p25
+
+
+def make_rx(tk, dual=True):
+    from server import op25_config as oc
+    system = {"name": "Test", "control_channels": ["851.0125"], "nac": "0x293", "wacn": "0", "sysid": "0"}
+    sdr = oc.normalize_sdr({"mode": "dual" if dual else "single",
+                            "control": {"serial": "C"}, "voice": {"serial": "V"}})
+    cfg = oc.build_op25_config(system, sdr)
+    tunes = []
+    ctl = tk.rx_ctl(frequency_set=lambda p: tunes.append(p) or True,
+                    fa_ctrl=lambda p: None, chans=cfg["trunking"]["chans"])
+    for i, ch in enumerate(cfg["channels"]):
+        ctl.add_receiver(i, ch)
+    ctl.post_init()
+    return ctl, tunes
+
+
+def grant(ctl, tgid, freq):
+    t0 = time.time() - 0.05
+    system = ctl.systems["Test"]["system"]
+    system.update_talkgroups(freq, tgid, None, 1000 + tgid, 0)
+    for r in ctl.systems["Test"]["receivers"]:
+        r.scan_for_talkgroups(t0)
+    ctl.check_cc_assignments()
+
+
+def test_control_receiver_never_leaves_cc(tk):
+    ctl, tunes = make_rx(tk)
+    system = ctl.systems["Test"]["system"]
+    rx_cc, rx_v = ctl.systems["Test"]["receivers"]
+    assert system.cc_msgq_id == 0
+    assert tunes[-1]["tuner"] == 0 and tunes[-1]["freq"] == 851012500
+
+    grant(ctl, 100, 852_000_000)
+    assert rx_v.current_tgid == 100
+    assert rx_cc.current_tgid is None
+    assert system.cc_msgq_id == 0
+
+    # Overlapping second call: upstream would let receiver 0 take it and drop
+    # the control channel. Pinned, it stays put.
+    grant(ctl, 200, 853_000_000)
+    assert rx_cc.current_tgid is None
+    assert system.cc_msgq_id == 0
+    assert rx_v.current_tgid == 100
+
+    rx_v.expire_talkgroup(reason="test", auto_hold=False)
+    ctl.check_cc_assignments()
+    assert system.cc_msgq_id == 0     # voice receiver never grabs the CC
+
+
+def test_single_mode_is_upstream_behaviour(tk):
+    ctl, _ = make_rx(tk, dual=False)
+    system = ctl.systems["Test"]["system"]
+    (rx,) = ctl.systems["Test"]["receivers"]
+    assert system.cc_msgq_id == 0
+    grant(ctl, 100, 852_000_000)
+    assert rx.current_tgid == 100
+    assert system.cc_msgq_id is None   # lone dongle left the CC for voice
