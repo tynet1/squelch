@@ -11,6 +11,12 @@ Model
   channels     conventional frequencies (analog FM/AM, or digital conventional)
   settings     small key/value pairs, e.g. which system/site is active
 
+Schema changes go in MIGRATIONS, never in SCHEMA. The database records the
+last migration it ran in PRAGMA user_version; on open, Store runs the newer
+ones in order, each in its own transaction, after copying the file to
+squelch.db.bak-v<old>. A database newer than this code is refused rather than
+half-understood.
+
 Other parts of Squelch (analog listening, a dual-SDR control/voice split) should
 read systems through get_system()/control_channels()/voice_channels() rather than
 re-parsing trunk.tsv.
@@ -24,6 +30,9 @@ import time
 from pathlib import Path
 from typing import Optional
 
+# Version 1: the tables as they were before migrations existed. Every
+# statement is IF NOT EXISTS, so an install from before (user_version 0, tables
+# already there) is adopted as version 1 without changes.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS systems (
     id           INTEGER PRIMARY KEY,
@@ -93,6 +102,61 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+
+def _v1(db: sqlite3.Connection) -> None:
+    for stmt in SCHEMA.split(";"):
+        if stmt.strip():
+            db.execute(stmt)
+
+
+# (version, function taking the connection). Append only; never edit or
+# reorder a migration that has shipped. Example for a new column:
+#   (2, lambda db: db.execute("ALTER TABLE talkgroups ADD COLUMN keep INTEGER NOT NULL DEFAULT 0")),
+MIGRATIONS = [
+    (1, _v1),
+]
+
+
+class SchemaTooNew(RuntimeError):
+    pass
+
+
+def migrate(db: sqlite3.Connection, path: Optional[Path] = None, migrations=None) -> int:
+    """Bring the database up to the newest migration. Returns the version."""
+    migrations = MIGRATIONS if migrations is None else migrations
+    latest = migrations[-1][0] if migrations else 0
+    current = db.execute("PRAGMA user_version").fetchone()[0]
+    if current > latest:
+        raise SchemaTooNew(
+            f"{path or 'database'} is schema version {current}, but this Squelch only knows up to "
+            f"{latest}. Update Squelch (git pull) or restore an older backup.")
+    pending = [(v, fn) for v, fn in migrations if v > current]
+    if not pending:
+        return current
+    has_tables = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+    if path is not None and has_tables and path.exists():
+        backup = path.with_name(f"{path.name}.bak-v{current}")
+        if not backup.exists():
+            # sqlite's backup API gives a consistent copy even mid-write.
+            dest = sqlite3.connect(str(backup))
+            try:
+                db.backup(dest)
+            finally:
+                dest.close()
+    for version, fn in pending:
+        # isolation_level=None below, so BEGIN/COMMIT here are the real thing:
+        # a failed migration leaves the database at the previous version.
+        db.execute("BEGIN")
+        try:
+            fn(db)
+            db.execute(f"PRAGMA user_version = {int(version)}")
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+    return pending[-1][0]
+
+
 ACTIVE_SYSTEM = "active_system_id"
 ACTIVE_SITE = "active_site_id"
 
@@ -105,8 +169,13 @@ class Store:
         self._db = sqlite3.connect(str(path), check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
-        self._db.executescript(SCHEMA)
-        self._db.commit()
+        # Migrations manage their own transactions (ALTER TABLE included).
+        level = self._db.isolation_level
+        self._db.isolation_level = None
+        try:
+            self.schema_version = migrate(self._db, path)
+        finally:
+            self._db.isolation_level = level
 
     # ── settings ──────────────────────────────────────────────────────────────
     def get_setting(self, key: str) -> Optional[str]:
