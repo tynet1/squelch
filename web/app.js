@@ -93,6 +93,10 @@ function connectWS() {
   ws.onmessage = ({ data }) => {
     try {
       const status = JSON.parse(data);
+      if (status.type === 'watchdog') {
+        renderWatchdog(status);
+        return;
+      }
       if (status.error) {
         setConnectionState('error');
       } else {
@@ -111,8 +115,17 @@ function connectWS() {
 }
 
 function setConnectionState(state) {
+  lastConnState = state;
   statusDot.className = 'status-dot';
-  if (state === 'live') {
+  // A watchdog problem outranks the plain connection state in the header.
+  const wd = wdState && wdState.state;
+  if (state !== 'disconnected' && wd === 'replug_needed') {
+    statusDot.classList.add('error');
+    statusLabel.textContent = 'REPLUG SDR';
+  } else if (state !== 'disconnected' && (wd === 'stalled' || wd === 'recovering')) {
+    statusDot.classList.add('warn');
+    statusLabel.textContent = 'RECOVERING';
+  } else if (state === 'live') {
     statusDot.classList.add('live');
     statusLabel.textContent = 'LIVE';
   } else if (state === 'error') {
@@ -122,6 +135,87 @@ function setConnectionState(state) {
     statusLabel.textContent = 'CONNECTING';
   }
 }
+
+// ── Watchdog ──────────────────────────────────────────────────────────────────
+let wdState = null;
+let lastConnState = 'connecting';
+
+const WD_LABELS = {
+  ok: 'decoding',
+  waiting: 'waiting for first decode',
+  stalled: 'not decoding',
+  recovering: 'recovering',
+  replug_needed: 'replug needed',
+  op25_stopped: 'OP25 stopped',
+  paused: 'paused for analog',
+  disabled: 'disabled',
+};
+
+const WD_EVENTS = {
+  restart: 'Restarted OP25',
+  usb_reset: 'USB reset',
+  usb_reset_skipped: 'Skipped USB reset',
+  dongle_lost: 'Dongle unplugged',
+  dongle_back: 'Dongle plugged back in',
+  recovered: 'Decoding again',
+  gave_up: 'Gave up; replug needed',
+  manual_retry: 'Manual recovery',
+  armed: 'Watching decode',
+  error: 'Watchdog error',
+};
+
+function renderWatchdog(wd) {
+  wdState = wd;
+  setConnectionState(lastConnState);
+
+  // Banner
+  const banner = $('wd-banner');
+  const show = ['replug_needed', 'stalled', 'recovering'].includes(wd.state);
+  banner.hidden = !show;
+  banner.classList.toggle('danger', wd.state === 'replug_needed');
+  if (show) {
+    $('wd-banner-title').textContent = wd.message;
+    $('wd-banner-detail').textContent = wd.detail || '';
+    // Retry only makes sense when the dongle is on the bus but recovery gave up.
+    $('wd-banner-retry').hidden = !(wd.state === 'replug_needed' && wd.dongle_present);
+  }
+
+  // Status tab card
+  const dot = $('wd-dot');
+  dot.className = 'svc-dot';
+  if (wd.state === 'ok') dot.classList.add('active');
+  else if (wd.state === 'replug_needed') dot.classList.add('failed');
+  else if (wd.state === 'stalled' || wd.state === 'recovering') dot.classList.add('warn');
+  else if (wd.state === 'op25_stopped') dot.classList.add('inactive');
+
+  let label = WD_LABELS[wd.state] || wd.state;
+  if (wd.state === 'ok' && wd.seconds_since_decode != null && wd.seconds_since_decode > 10) {
+    label += ` · last ${wd.seconds_since_decode}s ago`;
+  }
+  $('wd-state').textContent = label;
+  $('wd-detail').textContent = wd.detail || (wd.state === 'ok' ? '' : wd.message);
+  $('wd-retry').disabled = wd.state === 'disabled' || wd.state === 'paused' || wd.dongle_present === false;
+
+  $('wd-history').innerHTML = (wd.history || []).slice(-5).reverse().map(h => {
+    const t = new Date(h.t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const what = WD_EVENTS[h.event] || h.event;
+    return `<li>${t} ${escapeHtml(what)}${h.detail ? ' — ' + escapeHtml(h.detail) : ''}</li>`;
+  }).join('');
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function watchdogRetry(btn) {
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '…';
+  await apiPost('/api/watchdog/retry');
+  setTimeout(() => { btn.textContent = old; btn.disabled = false; }, 3000);
+}
+$('wd-retry').addEventListener('click', e => watchdogRetry(e.currentTarget));
+$('wd-banner-retry').addEventListener('click', e => watchdogRetry(e.currentTarget));
 
 // ── Status update ─────────────────────────────────────────────────────────────
 function updateStatus(s) {
@@ -759,6 +853,7 @@ async function refreshStatus() {
   setDep('dep-op25api', data.op25_api,  data.op25_api  ? 'Responding' : 'Unreachable');
   setDep('dep-ffmpeg',  data.ffmpeg,    data.ffmpeg    ? 'Available'  : 'Not found');
   setDep('dep-rtlsdr',  data.rtlsdr,   data.rtlsdr   ? 'Detected'   : 'Not detected');
+  if (data.watchdog) renderWatchdog(data.watchdog);
 
   // Sync recording state from server (e.g. after page reload)
   if (data.recording && !isRecording) setRecordingState(true);

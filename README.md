@@ -166,6 +166,30 @@ Tap the red dot button (⏺) in the audio section to start recording. Audio is s
 
 ---
 
+## Watchdog
+
+`op25-web` watches OP25 and the P25 dongle and recovers on its own:
+
+1. **Decoding stops** (the control-channel message count stops moving for 45s): restart `op25`.
+2. **Still stuck after 60s:** stop `op25`, USB-reset the dongle, start `op25`.
+3. **Still stuck, or the dongle is gone from the USB bus:** a red **Replug the P25 dongle** banner appears in the UI. Once you replug it, OP25 is restarted automatically.
+
+It stays hands-off while `op25` is deliberately stopped, while analog listening holds the dongle (`config/.analog_active`), and until it has seen OP25 decode at least once, so a misconfigured OP25 can't cause a restart loop. The Status tab shows the watchdog's state, its last few actions, and a **Recover now** button.
+
+Which dongle is the P25 one: `SQUELCH_SDR_SERIAL` (comma-separated) if set, else `control.serial` (and `voice.serial` in dual mode) from `config/sdr.json`, else the only RTL-SDR plugged in. With several RTL-SDRs and none configured it will never reset one on its own.
+
+| Env var | Default | |
+|---|---|---|
+| `SQUELCH_WATCHDOG` | `1` | `0` turns it off |
+| `SQUELCH_WD_STALL` | `45` | seconds without decode before acting |
+| `SQUELCH_WD_SETTLE` | `60` | seconds to wait after each recovery step |
+| `SQUELCH_WD_POLL` | `5` | seconds between checks |
+| `SQUELCH_SDR_SERIAL` | — | serial(s) of the P25 dongle(s) |
+
+The USB reset uses the `USBDEVFS_RESET` ioctl (allowed by the udev rule), falling back to `/usr/local/sbin/squelch-usb-reset`, a root helper that de-authorizes and re-authorizes the device in sysfs. `install.sh` installs it and the sudoers lines for it and for `systemctl stop/start op25`. Re-run `install.sh` (or copy those two pieces by hand) on an existing box.
+
+To try it locally: run `scripts/mock_op25.py`, then hit `http://127.0.0.1:8080/_mock/hang` to freeze decoding.
+
 ## Security note
 
 Squelch has **no authentication**. It's designed to run on a private Tailscale network — do not expose port 8888 to the public internet. If you need auth, add a Tailscale ACL or drop nginx in front with HTTP basic auth.
