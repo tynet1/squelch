@@ -1,26 +1,37 @@
 #!/usr/bin/env python3
 """
-Mock OP25 HTTP server for local development.
-Emulates the endpoints used by op25-web so the UI can be developed
-without real hardware or a GNU Radio installation.
+Mock of boatbod OP25 multi_rx.py for local development, speaking the same
+protocols Squelch uses against the real thing:
 
-Run: python3 scripts/mock_op25.py
-Listens on: http://127.0.0.1:8080
+  HTTP  POST /   JSON command list (the http terminal):
+                 update -> [trunk_update, channel_update]
+                 hold / skip / lockout / reload -> [{"json_type": "ok"}]
+        GET  *   404, like multi_rx (it only serves static files)
+  UDP   voice audio to udp://127.0.0.1:23456 while a call is up: one datagram
+        per 20 ms (320 bytes of s16le 8 kHz mono), then a 2-byte DRAIN flag
+        (0x0000) when the call ends. Same framing as op25_audio.cc.
+
+Calls follow a dual-dongle layout: receiver 0 is pinned to the control
+channel, receiver 1 hops to voice. A call lasts 5-9 s, with 2-4 s idle between.
+
+Run: python3 scripts/mock_op25.py [--http-port 8080] [--audio udp://127.0.0.1:23456]
 
 Watchdog testing:
-  GET /_mock/hang     freeze the control-channel counter (simulates a hung OP25)
+  GET /_mock/hang     freeze the control channel (last_tsbk stops advancing)
   GET /_mock/unhang   resume decoding
 """
 
+import argparse
 import json
 import math
 import random
+import socket
 import struct
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-# ── Fake talkgroup pool ───────────────────────────────────────────────────────
 TALKGROUPS = [
     (11001, "Fire Dispatch"),
     (11002, "Fire TAC 1"),
@@ -32,164 +43,211 @@ TALKGROUPS = [
     (31002, "EMS TAC"),
     (41001, "Public Works"),
 ]
+TAGS = dict(TALKGROUPS)
 
-# ── Simulated state ───────────────────────────────────────────────────────────
+SYSNAME  = "Demo County P25"
+CC_FREQ  = 851012500
+VOICE_FREQS = [852337500, 853112500, 854587500]
+NAC, WACN, SYSID = 0x293, 0xBEE00, 0x293
+
+FRAME_SAMPLES = 160                 # 20 ms @ 8 kHz, as OP25 sends
+FRAME_SECONDS = FRAME_SAMPLES / 8000
+DRAIN = struct.pack("<h", 0)
+
+lock = threading.Lock()
 state = {
-    "tgid":       11001,
-    "tgid_tag":   "Fire Dispatch",
-    "call_active": True,
-    "du_freq":    851012500,
-    "du_nac":     0x293,
-    "du_wacn":    0xBEE00,
-    "du_sysid":   0x293,
-    "src_addr":   1234567,
-    "src_tag":    "",
-    "pct":        72,
-    "ppm":        0.3,
-    "rx_sys":     "Demo County P25",
-    "phase2_tdma": True,
-    "tsbks":      0,          # control-channel message counter (watchdog liveness)
+    "hung": False,
+    "last_tsbk": time.time(),
+    "tsbks": 0,
+    "call": None,          # {"tgid", "freq", "src", "until"}
+    "idle_until": time.time() + 1,
+    "hold_tgid": None,
+    "blacklist": set(),
 }
 
-hung = False
 
-_last_rotate = time.time()
-
-
-def maybe_rotate():
-    """Periodically switch to a different fake talkgroup."""
-    global _last_rotate
-    if time.time() - _last_rotate > random.uniform(6, 14):
-        tgid, tag = random.choice(TALKGROUPS)
-        state["tgid"]       = tgid
-        state["tgid_tag"]   = tag
-        state["src_addr"]   = random.randint(1000000, 9999999)
-        state["pct"]        = random.randint(45, 95)
-        state["ppm"]        = round(random.uniform(-1.5, 1.5), 2)
-        state["call_active"] = True
-        _last_rotate = time.time()
+def _pick_tgid():
+    if state["hold_tgid"]:
+        return state["hold_tgid"]
+    choices = [tg for tg, _ in TALKGROUPS if tg not in state["blacklist"]]
+    return random.choice(choices) if choices else None
 
 
-def pcm_chunk(num_samples: int = 1600) -> bytes:
-    """Generate a chunk of 8kHz mono s16le silence with a faint 1kHz tone."""
-    samples = []
-    t0 = time.time()
-    for i in range(num_samples):
-        t = t0 + i / 8000.0
-        val = int(2000 * math.sin(2 * math.pi * 1000 * t))
-        samples.append(struct.pack("<h", val))
-    return b"".join(samples)
+def tick():
+    """Advance the simulated system to now. Call with `lock` held."""
+    now = time.time()
+    if not state["hung"]:
+        state["tsbks"] += 1
+        state["last_tsbk"] = now - random.uniform(0, 0.3)
+    call = state["call"]
+    if call and (now >= call["until"] or state["hung"]):
+        end_call(now)
+    elif call is None and now >= state["idle_until"] and not state["hung"]:
+        tgid = _pick_tgid()
+        if tgid:
+            state["call"] = {
+                "tgid": tgid,
+                "freq": random.choice(VOICE_FREQS),
+                "src": random.randint(1000000, 9999999),
+                "until": now + random.uniform(5, 9),
+            }
 
 
-# ── HTTP handler ──────────────────────────────────────────────────────────────
+def end_call(now=None):
+    state["call"] = None
+    state["idle_until"] = (now or time.time()) + random.uniform(2, 4)
+
+
+def multi_rx_update():
+    with lock:
+        tick()
+        call = state["call"]
+        hold = state["hold_tgid"]
+        trunk = {
+            "json_type": "trunk_update",
+            "0": {
+                "type": "p25", "system": SYSNAME, "rxchan": CC_FREQ,
+                "nac": NAC, "wacn": WACN, "sysid": SYSID,
+                "last_tsbk": state["last_tsbk"],
+                "top_line": f"P25  System {WACN:X}-{SYSID:X}  NAC {NAC:X}  CC {CC_FREQ/1e6:f}  tsbks {state['tsbks']}",
+            },
+            "nac": 0,
+        }
+        voice_tgid = hold or (call["tgid"] if call else None)
+        chans = {
+            "json_type": "channel_update",
+            "channels": ["0", "1"],
+            "0": {"name": "Control", "freq": CC_FREQ, "tdma": None, "tgid": None,
+                  "tag": "Control Channel", "system": SYSNAME, "srcaddr": 0, "srctag": "",
+                  "encrypted": 0, "emergency": 0, "hold_tgid": 0, "msgqid": 0},
+            "1": {"name": "Voice", "freq": call["freq"] if call else 0, "tdma": None,
+                  "tgid": voice_tgid,
+                  "tag": TAGS.get(voice_tgid, f"Talkgroup {voice_tgid}") if voice_tgid else "Idle",
+                  "system": SYSNAME, "srcaddr": call["src"] if call else 0, "srctag": "",
+                  "encrypted": 0, "emergency": 0, "hold_tgid": hold or 0, "msgqid": 1},
+        }
+        return [trunk, chans]
+
+
+def ui_command(cmd, arg1):
+    with lock:
+        call = state["call"]
+        if cmd == "hold":
+            if arg1 > 0:
+                state["hold_tgid"] = arg1
+                if call and call["tgid"] != arg1:
+                    end_call()
+            elif state["hold_tgid"] is None:
+                if call:
+                    state["hold_tgid"] = call["tgid"]
+            else:
+                state["hold_tgid"] = None
+        elif cmd == "skip":
+            if call:
+                end_call()
+        elif cmd == "lockout":
+            tgid = arg1 or (call["tgid"] if call else 0)
+            if tgid:
+                state["blacklist"].add(tgid)
+                if call and call["tgid"] == tgid:
+                    end_call()
+        elif cmd == "reload":
+            state["blacklist"].clear()
+
+
+def audio_sender(host, port):
+    """Send tone frames while a call is up, then DRAIN — like op25_audio."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    phase = 0
+    was_in_call = False
+    next_t = time.monotonic()
+    while True:
+        with lock:
+            tick()
+            call = state["call"]
+        if call:
+            # A different pitch per talkgroup so call changes are audible.
+            hz = 400 + (call["tgid"] % 7) * 100
+            frame = b"".join(
+                struct.pack("<h", int(4000 * math.sin(2 * math.pi * hz * (phase + i) / 8000)))
+                for i in range(FRAME_SAMPLES))
+            phase += FRAME_SAMPLES
+            try:
+                sock.sendto(frame, (host, port))
+            except OSError:
+                pass
+            was_in_call = True
+        elif was_in_call:
+            try:
+                sock.sendto(DRAIN, (host, port))
+            except OSError:
+                pass
+            was_in_call = False
+        next_t += FRAME_SECONDS
+        delay = next_t - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        else:
+            next_t = time.monotonic()
+
+
 class MockOP25Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        pass  # suppress per-request noise
+        pass
 
     def _send_json(self, data, status=200):
         body = json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_ok(self):
-        self._send_json({"ok": True})
-
     def do_GET(self):
-        global hung
         path = urlparse(self.path).path
-        maybe_rotate()
-
-        if path == "/status.json":
-            if not hung:
-                state["tsbks"] += random.randint(5, 15)
-            self._send_json(dict(state))
-
-        elif path in ("/_mock/hang", "/_mock/unhang"):
-            hung = path == "/_mock/hang"
-            self._send_json({"hung": hung})
-
-        elif path == "/talkgroups":
-            self._send_json([
-                {"tgid": tg, "tag": tag, "active": tg == state["tgid"]}
-                for tg, tag in TALKGROUPS
-            ])
-
-        elif path == "/feed":
-            # Stream 8kHz mono s16le — keeps going until client disconnects
-            self.send_response(200)
-            self.send_header("Content-Type", "audio/x-raw-signed-int")
-            # No Content-Length and no chunked framing: an HTTP/1.0 body that
-            # runs until the connection closes.
-            self.end_headers()
-            try:
-                while True:
-                    chunk = pcm_chunk(1600)  # 200ms of audio
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-                    time.sleep(0.18)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-
-        elif path in ("/hold", "/skip", "/lockout", "/scan"):
-            self._send_ok()
-
+        if path in ("/_mock/hang", "/_mock/unhang"):
+            with lock:
+                state["hung"] = path == "/_mock/hang"
+                self._send_json({"hung": state["hung"]})
         else:
             self.send_response(404)
             self.end_headers()
 
     def do_POST(self):
-        path = urlparse(self.path).path
-        # Consume body
         length = int(self.headers.get("Content-Length", 0))
-        self.rfile.read(length)
-
-        if path in ("/hold", "/skip", "/lockout", "/scan"):
-            self._send_ok()
-        elif path == "/":
-            # boatbod multi_rx http terminal: JSON list of commands in, list out
-            maybe_rotate()
-            self._send_json(multi_rx_update())
-        else:
+        body = self.rfile.read(length)
+        if urlparse(self.path).path != "/":
             self.send_response(404)
             self.end_headers()
+            return
+        try:
+            cmds = json.loads(body)
+            assert isinstance(cmds, list)
+        except Exception:
+            self._send_json([])
+            return
+        reply = []
+        for c in cmds:
+            cmd = c.get("command")
+            if cmd == "update":
+                reply = multi_rx_update()
+            elif cmd in ("hold", "skip", "lockout", "reload", "whitelist"):
+                ui_command(cmd, int(c.get("arg1", 0) or 0))
+                reply = [{"json_type": "ok"}]
+        self._send_json(reply)
 
 
-def multi_rx_update():
-    """Imitate multi_rx's reply to [{"command": "update"}] with a pinned
-    control receiver (0) and a voice receiver (1) — the dual-dongle layout."""
-    cc = 851012500
-    in_call = int(time.time()) % 10 < 7
-    return [
-        {
-            "json_type": "trunk_update",
-            "0": {
-                "type": "p25", "system": state["rx_sys"], "rxchan": cc,
-                "nac": state["du_nac"], "wacn": state["du_wacn"], "sysid": state["du_sysid"],
-                "last_tsbk": time.time() - random.uniform(0, 0.5),
-                "top_line": "P25  NAC 293  CC 851.012500  tsbks 4242",
-            },
-            "nac": 0,
-        },
-        {
-            "json_type": "channel_update",
-            "channels": ["0", "1"],
-            "0": {"name": "Control", "freq": cc, "tgid": None, "tag": "Control Channel",
-                  "system": state["rx_sys"], "srcaddr": 0, "encrypted": 0, "msgqid": 0},
-            "1": {"name": "Voice", "freq": 852337500 if in_call else 0,
-                  "tgid": state["tgid"] if in_call else None,
-                  "tag": state["tgid_tag"] if in_call else "Idle",
-                  "system": state["rx_sys"], "srcaddr": state["src_addr"] if in_call else 0,
-                  "encrypted": 0, "msgqid": 1},
-        },
-    ]
+def main():
+    ap = argparse.ArgumentParser(description="Mock OP25 multi_rx (http terminal + UDP audio)")
+    ap.add_argument("--http-port", type=int, default=8080)
+    ap.add_argument("--audio", default="udp://127.0.0.1:23456", help="UDP audio destination")
+    args = ap.parse_args()
+    dest = urlparse(args.audio)
+    threading.Thread(target=audio_sender, args=(dest.hostname, dest.port), daemon=True).start()
+    server = ThreadingHTTPServer(("0.0.0.0", args.http_port), MockOP25Handler)
+    print(f"Mock OP25 multi_rx: http terminal on :{args.http_port}, audio to {args.audio}")
+    server.serve_forever()
 
 
 if __name__ == "__main__":
-    server = HTTPServer(("0.0.0.0", 8080), MockOP25Handler)
-    print("Mock OP25 server listening on http://127.0.0.1:8080")
-    print("Serving fake P25 status and tone audio for local dev.")
-    server.serve_forever()
+    main()

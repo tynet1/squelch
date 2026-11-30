@@ -124,14 +124,14 @@ sudo systemctl enable op25 op25-web
 ## Architecture
 
 ```
-RTL-SDR
-  └─▶  OP25 rx.py  (headless, port 8080)
+RTL-SDR(s)
+  └─▶  OP25 multi_rx.py
               │
-              ├─ /status.json   ◀─── WebSocket broadcaster (1s poll)
-              ├─ /talkgroups         FastAPI proxy
-              ├─ /hold, /skip,       (port 8888)
-              │   /lockout, /scan         │
-              └─ /feed (raw PCM) ──▶ one shared ffmpeg ──▶ /stream (MP3, all listeners + recorder)
+              ├─ http terminal :8080 (POST "/" command list)
+              │    update ──────────▶ WebSocket broadcaster (1s poll) ─┐
+              │    hold/skip/lockout/reload ◀── FastAPI (port 8888) ◀──┘
+              │
+              └─ UDP audio :23456 (s16le 8 kHz) ──▶ one shared ffmpeg ──▶ /stream (MP3, all listeners + recorder)
                                          │
                                     Static web UI
                                   (iPad-optimized SPA)
@@ -211,7 +211,7 @@ Which dongle is the P25 one: `SQUELCH_SDR_SERIAL` (comma-separated) if set, else
 
 The USB reset uses the `USBDEVFS_RESET` ioctl (allowed by the udev rule), falling back to `/usr/local/sbin/squelch-usb-reset`, a root helper that de-authorizes and re-authorizes the device in sysfs. `install.sh` installs it and the sudoers lines for it and for `systemctl stop/start op25`. Re-run `install.sh` (or copy those two pieces by hand) on an existing box.
 
-To try it locally: run `scripts/mock_op25.py`, then hit `http://127.0.0.1:8080/_mock/hang` to freeze decoding.
+To try it locally: run `scripts/mock_op25.py` (it speaks multi_rx's http terminal on :8080 and sends UDP voice to :23456, like the real thing), then hit `http://127.0.0.1:8080/_mock/hang` to freeze decoding.
 
 ## Security note
 
@@ -237,7 +237,8 @@ sudo journalctl -u op25 -n 50
 - iOS requires a user gesture to start audio — tap the play button, don't try to auto-play
 - Make sure you're accessing over HTTP (not a mixed-content HTTPS page)
 - If the status line says "Stream lost — retrying", the player is reconnecting on its own. The Status tab's **Audio feed** row shows what the server sees (e.g. `upstream: no audio for 15s`)
-- The server reconnects to OP25's feed after `SQUELCH_STALL_TIMEOUT` seconds (default 15) with no audio; listeners hear silence meanwhile instead of dropping
+- Squelch listens for OP25's voice on UDP `127.0.0.1:23456` (`SQUELCH_AUDIO_SOURCE`, default `udp://127.0.0.1:23456`; an `http://…` PCM feed also works). "Waiting for a call" is normal between calls. If the row says the UDP port is in use, something else (an old `sockaudio`/`audio.py` instance, or a hand-patched copy of Squelch) owns 23456: stop it, or set every channel's `destination` in op25.json and `SQUELCH_AUDIO_SOURCE` to another port
+- If audio stops mid-call for `SQUELCH_STALL_TIMEOUT` seconds (default 15), the server reopens its UDP socket; listeners hear silence meanwhile instead of dropping
 
 **Analog says "Dongle busy or missing"**
 - OP25 still holds that dongle. Turn on *Pause P25 while listening*, or set *Dongle* to a spare one (`rtl_test` lists serials).
