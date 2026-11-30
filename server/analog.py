@@ -91,7 +91,7 @@ def _op25_serials() -> Optional[list[str]]:
     """Serials OP25 owns, from the dual-SDR config. None if unknown.
     An empty serial means OP25 opens the first dongle (index 0)."""
     try:
-        from server.op25_config import owned_serials   # dual-SDR branch
+        from .op25_config import owned_serials
         return list(owned_serials())
     except Exception:
         pass

@@ -9,67 +9,175 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
 
 import httpx
-from bs4 import BeautifulSoup
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from server import analog
+from .receivers import router as receivers_router, regenerate_op25_config
+from .rr import CredentialStore, RRClient, RRError, parse_system_id
+from .store import ACTIVE_SITE, ACTIVE_SYSTEM, Store
+from .audio import AudioHub
+from .lists import KINDS, TalkgroupLists
+from .watchdog import Actions, Watchdog, find_rtl_dongles
+from . import analog
 
 OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
 WEB_DIR        = Path(__file__).parent.parent / "web"
 RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
+CONFIG_DIR     = Path(os.getenv("SQUELCH_CONFIG_DIR", str(Path(__file__).parent.parent / "config")))  # OP25 runs from here
+DATA_DIR       = Path(os.getenv("SQUELCH_DATA_DIR", str(CONFIG_DIR)))
+
+store      = Store(DATA_DIR / "squelch.db")
+rr_creds   = CredentialStore(DATA_DIR / "rr_account.json")
+rr_client  = RRClient()
+LISTS_FILE     = Path(os.getenv("SQUELCH_LISTS_FILE",
+                                str(Path(__file__).parent.parent / "config" / "lists.json")))
+
+# Seconds of no upstream audio before the feed is considered stalled and reconnected.
+STALL_TIMEOUT  = float(os.getenv("SQUELCH_STALL_TIMEOUT", "15"))
+# Minimum seconds between repeated auto-lockout commands for the same talkgroup.
+LOCKOUT_REPEAT = 3.0
 
 ws_clients: list[WebSocket] = []
 
-# Recording state (single active recording)
-_rec_proc:  Optional[asyncio.subprocess.Process] = None
+audio_hub = AudioHub(f"{OP25_URL}/feed", stall_timeout=STALL_TIMEOUT)
+tg_lists  = TalkgroupLists(LISTS_FILE)
+
+# Recording state (single active recording, fed from the shared audio hub)
+_rec_task:  Optional[asyncio.Task] = None
 _rec_file:  Optional[str]  = None
 _rec_start: Optional[float] = None
 _rec_lock   = asyncio.Lock()
+
+# Most recent status seen by the poller, and auto-lockout bookkeeping
+_last_tgid: Optional[int] = None
+_last_lockout: tuple[Optional[int], float] = (None, 0.0)
+
+
+async def _fetch_op25_status():
+    """
+    Status for the watchdog. Tries the REST-style /status.json first (the mock),
+    then OP25's own http terminal, which takes a POSTed command list and
+    answers with trunk_update / rx_update messages.
+    """
+    async with httpx.AsyncClient() as client:
+        try:
+            r = await client.get(f"{OP25_URL}/status.json", timeout=3.0)
+            if r.status_code < 400:
+                return r.json()
+        except Exception:
+            pass
+        try:
+            r = await client.post(f"{OP25_URL}/",
+                                  json=[{"command": "update", "arg1": 0, "arg2": 0}],
+                                  timeout=3.0)
+            if r.status_code < 400:
+                return r.json()
+        except Exception:
+            pass
+    return None
+
+
+async def _broadcast(payload: str):
+    dead = []
+    for ws in list(ws_clients):
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        if ws in ws_clients:
+            ws_clients.remove(ws)
+
+
+async def _watchdog_changed(snapshot: dict):
+    await _broadcast(json.dumps(snapshot))
+
+
+watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status), on_change=_watchdog_changed)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await analog.recover_after_crash()
-    task = asyncio.create_task(_broadcast_status())
+    tasks = [
+        asyncio.create_task(_poll_status()),
+        asyncio.create_task(watchdog.run()),
+    ]
     yield
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    await _stop_recording()
+    await audio_hub.shutdown()
     await analog.tuner.stop()   # give a borrowed dongle back to OP25
 
 
 # TODO: add token auth middleware if ever exposed beyond a private Tailscale network
 app = FastAPI(title="Squelch", lifespan=lifespan)
+app.include_router(receivers_router)
 app.include_router(analog.router)
 
 
-async def _broadcast_status():
-    """Poll OP25 status every second and push to all connected WebSocket clients."""
+def _status_tgid(status: dict) -> Optional[int]:
+    tgid = status.get("tgid") or status.get("curr_tgid")
+    try:
+        tgid = int(tgid)
+    except (TypeError, ValueError):
+        return None
+    return tgid or None
+
+
+async def _op25_command(client: httpx.AsyncClient, path: str) -> None:
+    await client.get(f"{OP25_URL}{path}", timeout=5.0)
+
+
+async def _maybe_auto_lockout(client: httpx.AsyncClient, tgid: Optional[int]) -> None:
+    """Tell OP25 to lock out the current call if its talkgroup is on our list."""
+    global _last_lockout
+    if not tgid or not tg_lists.has("lockout", tgid):
+        return
+    last_tgid, last_time = _last_lockout
+    now = time.monotonic()
+    if last_tgid == tgid and now - last_time < LOCKOUT_REPEAT:
+        return
+    _last_lockout = (tgid, now)
+    try:
+        await _op25_command(client, "/lockout")
+    except Exception:
+        pass
+
+
+async def _poll_status():
+    """
+    Poll OP25 status every second. Pushes it to connected WebSocket clients and
+    enforces the server-side lockout list, so auto-lockout works with no tab open.
+    """
+    global _last_tgid
     async with httpx.AsyncClient() as client:
         while True:
-            if ws_clients:
+            if ws_clients or tg_lists.count("lockout"):
+                status = None
                 try:
                     r = await client.get(f"{OP25_URL}/status.json", timeout=2.0)
                     payload = r.text
+                    status = r.json()
                 except Exception:
                     payload = json.dumps({"error": "op25_unavailable"})
 
-                dead = []
-                for ws in list(ws_clients):
-                    try:
-                        await ws.send_text(payload)
-                    except Exception:
-                        dead.append(ws)
-                for ws in dead:
-                    ws_clients.remove(ws)
+                if isinstance(status, dict):
+                    _last_tgid = _status_tgid(status)
+                    await _maybe_auto_lockout(client, _last_tgid)
+
+                if ws_clients:
+                    await _broadcast(payload)
 
             await asyncio.sleep(1)
 
@@ -151,32 +259,17 @@ async def resume_scan():
 @app.get("/stream")
 async def audio_stream():
     """
-    Pull raw PCM from OP25's /feed (s16le, 8kHz, mono) and transcode
-    to MP3 via ffmpeg so iOS Safari can play it natively.
+    Live MP3 stream (iOS Safari plays it natively). Every listener shares one
+    upstream OP25 connection and one ffmpeg encoder; see server/audio.py.
     """
+    queue = audio_hub.subscribe()
+
     async def generate():
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg",
-            "-f", "s16le", "-ar", "8000", "-ac", "1",
-            "-i", f"{OP25_URL}/feed",
-            "-f", "mp3", "-ar", "22050", "-b:a", "32k",
-            "-loglevel", "quiet",
-            "pipe:1",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
         try:
             while True:
-                chunk = await proc.stdout.read(4096)
-                if not chunk:
-                    break
-                yield chunk
+                yield await queue.get()
         finally:
-            try:
-                proc.terminate()
-                await proc.wait()
-            except ProcessLookupError:
-                pass
+            audio_hub.unsubscribe(queue)
 
     return StreamingResponse(
         generate(),
@@ -188,6 +281,69 @@ async def audio_stream():
     )
 
 
+# ── Mute / lockout lists ──────────────────────────────────────────────────────
+
+class ListEntry(BaseModel):
+    tag: Optional[str] = ""
+
+
+class ListImport(BaseModel):
+    mute:    list[tuple[int, str]] = []
+    lockout: list[tuple[int, str]] = []
+
+
+def _lists_message() -> str:
+    return json.dumps({"type": "lists", **tg_lists.snapshot()})
+
+
+def _check_kind(kind: str) -> None:
+    if kind not in KINDS:
+        raise HTTPException(404, "Unknown list")
+
+
+async def _lists_changed() -> dict:
+    await _broadcast(_lists_message())
+    return tg_lists.snapshot()
+
+
+@app.get("/api/lists")
+async def get_lists():
+    return tg_lists.snapshot()
+
+
+@app.put("/api/lists/{kind}/{tgid}")
+async def list_add(kind: str, tgid: int, entry: ListEntry):
+    _check_kind(kind)
+    tg_lists.add(kind, tgid, entry.tag or "")
+    if kind == "lockout" and tgid == _last_tgid:
+        # Locked out the talkgroup that is on the air right now: act immediately.
+        async with httpx.AsyncClient() as client:
+            await _maybe_auto_lockout(client, tgid)
+    return await _lists_changed()
+
+
+@app.delete("/api/lists/{kind}/{tgid}")
+async def list_remove(kind: str, tgid: int):
+    _check_kind(kind)
+    tg_lists.remove(kind, tgid)
+    return await _lists_changed()
+
+
+@app.delete("/api/lists/{kind}")
+async def list_clear(kind: str):
+    _check_kind(kind)
+    tg_lists.clear(kind)
+    return await _lists_changed()
+
+
+@app.post("/api/lists/import")
+async def list_import(data: ListImport):
+    """Merge lists a browser kept in localStorage before they moved server-side."""
+    tg_lists.merge("mute", data.mute)
+    tg_lists.merge("lockout", data.lockout)
+    return await _lists_changed()
+
+
 # ── WebSocket ─────────────────────────────────────────────────────────────────
 
 @app.websocket("/ws")
@@ -195,6 +351,7 @@ async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     ws_clients.append(websocket)
     try:
+        await websocket.send_text(_lists_message())
         # Send current status immediately on connect
         async with httpx.AsyncClient() as client:
             try:
@@ -202,6 +359,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_text(r.text)
             except Exception:
                 await websocket.send_text(json.dumps({"error": "op25_unavailable"}))
+        await websocket.send_text(json.dumps(watchdog.snapshot()))
 
         while True:
             # Keep socket open; client sends pings
@@ -213,104 +371,235 @@ async def websocket_endpoint(websocket: WebSocket):
             ws_clients.remove(websocket)
 
 
-# ── RadioReference lookup ─────────────────────────────────────────────────────
+# ── RadioReference account (official API, Premium required) ─────────────────
 
-RR_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-    "Accept": "text/html,application/xhtml+xml",
-}
+class RRLogin(BaseModel):
+    username: str
+    password: str
+    app_key: Optional[str] = None
 
-@app.get("/api/rr/lookup")
-async def rr_lookup(url: str):
-    """
-    Fetch a RadioReference trunking system page and extract:
-      - system name
-      - NAC (hex)
-      - WACN / System ID
-      - control channel frequencies (MHz)
-    """
-    host = urlparse(url).hostname or ""
-    if host != "radioreference.com" and not host.endswith(".radioreference.com"):
-        raise HTTPException(400, "URL must be a radioreference.com link")
 
-    async with httpx.AsyncClient(follow_redirects=True, headers=RR_HEADERS) as client:
-        try:
-            r = await client.get(url, timeout=15.0)
-            r.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            raise HTTPException(502, f"RadioReference returned {e.response.status_code}")
-        except Exception as e:
-            raise HTTPException(502, f"Failed to fetch page: {e}")
+def _rr_creds() -> dict:
+    creds = rr_creds.load()
+    if not creds:
+        raise HTTPException(401, "Sign in to RadioReference first")
+    return creds
 
-    soup = BeautifulSoup(r.text, "lxml")
 
-    # ── System name ───────────────────────────────────────────────────────────
-    name = ""
-    h1 = soup.find("h1")
-    if h1:
-        name = h1.get_text(strip=True)
-    if not name:
-        title = soup.find("title")
-        if title:
-            name = title.get_text(strip=True).split("|")[0].strip()
+async def _rr(fn, *args):
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except RRError as e:
+        raise HTTPException(e.status, str(e))
 
-    # ── Scrape all table cells for known fields ────────────────────────────────
-    nac = ""
-    wacn = ""
-    sysid = ""
-    control_channels: list[str] = []
 
-    # Frequencies: any cell that looks like NNN.NNNN MHz in the 806-869 band
-    freq_pattern = re.compile(r'\b(7\d{2}|8[0-6]\d|86[0-9])\.\d{3,4}\b')
-
-    for row in soup.find_all("tr"):
-        cells = [td.get_text(" ", strip=True) for td in row.find_all(["td", "th"])]
-        if not cells:
-            continue
-        key = cells[0].lower()
-
-        if "nac" in key and len(cells) > 1:
-            m = re.search(r'0x[0-9a-fA-F]+|\b[0-9a-fA-F]{3,4}\b', cells[1])
-            if m:
-                nac = m.group(0)
-
-        if "wacn" in key and len(cells) > 1:
-            m = re.search(r'[0-9a-fA-F]+', cells[1])
-            if m:
-                wacn = m.group(0)
-
-        if ("system id" in key or "sys id" in key) and len(cells) > 1:
-            m = re.search(r'[0-9a-fA-F]+', cells[1])
-            if m:
-                sysid = m.group(0)
-
-        # Control channel rows typically have "Control Channel" or "CC" in first cell
-        if re.search(r'\bcc\b|control.?chan', key, re.I):
-            for cell in cells[1:]:
-                for m in freq_pattern.finditer(cell):
-                    f = m.group(0)
-                    if f not in control_channels:
-                        control_channels.append(f)
-
-    # Fallback: scrape every frequency on the page that looks like a CC range
-    if not control_channels:
-        for m in freq_pattern.finditer(r.text):
-            f = m.group(0)
-            if f not in control_channels:
-                control_channels.append(f)
-        # Limit fallback to first 20 to avoid pulling voice freqs
-        control_channels = control_channels[:20]
-
+@app.get("/api/rr/account")
+async def rr_account():
+    creds = rr_creds.load()
+    if not creds:
+        return {
+            "signed_in": False,
+            "app_key_set": bool(os.getenv("RR_APP_KEY")),
+        }
+    account = creds.get("account") or {}
     return {
-        "name": name,
-        "nac": nac,
-        "wacn": wacn,
-        "sysid": sysid,
-        "control_channels": control_channels,
+        "signed_in": True,
+        "username": creds["username"],
+        "sub_expires": account.get("sub_expires", ""),
+        "app_key_set": bool(creds.get("app_key")),
     }
 
 
-# ── Save config to trunk.tsv ──────────────────────────────────────────────────
+@app.post("/api/rr/account")
+async def rr_sign_in(body: RRLogin):
+    """Check the credentials against RadioReference, then store them locally."""
+    username = body.username.strip()
+    if not username or not body.password:
+        raise HTTPException(400, "Username and password are required")
+    stored = rr_creds.load() or {}
+    app_key = (body.app_key or "").strip() or os.getenv("RR_APP_KEY") or stored.get("app_key", "")
+    creds = {"username": username, "password": body.password, "app_key": app_key}
+    account = await _rr(rr_client.get_user, creds)
+    rr_creds.save(username, body.password, (body.app_key or "").strip() or stored.get("app_key", ""), account)
+    return {"signed_in": True, "username": account["username"], "sub_expires": account["sub_expires"]}
+
+
+@app.delete("/api/rr/account")
+async def rr_sign_out():
+    rr_creds.clear()
+    return {"signed_in": False}
+
+
+class RRImport(BaseModel):
+    system: str   # RR system id, or a radioreference.com/db/sid/N link
+
+
+@app.post("/api/rr/import")
+async def rr_import(body: RRImport):
+    """Download a trunked system from RadioReference and save it locally (re-run to refresh)."""
+    try:
+        sid = parse_system_id(body.system)
+    except RRError as e:
+        raise HTTPException(e.status, str(e))
+    data = await _rr(rr_client.fetch_system, _rr_creds(), sid)
+    if not data["sites"]:
+        raise HTTPException(404, f"RadioReference returned no sites for system {sid}")
+    system_id = store.upsert_rr_system(data)
+    return store.get_system(system_id)
+
+
+# ── Saved systems ────────────────────────────────────────────────────────────
+
+@app.get("/api/systems")
+async def list_systems():
+    return store.list_systems()
+
+
+def _system_or_404(system_id: int) -> dict:
+    system = store.get_system(system_id)
+    if not system:
+        raise HTTPException(404, "System not found")
+    return system
+
+
+@app.get("/api/systems/{system_id}")
+async def get_system(system_id: int):
+    return _system_or_404(system_id)
+
+
+@app.get("/api/systems/{system_id}/talkgroups")
+async def get_system_talkgroups(system_id: int):
+    _system_or_404(system_id)
+    return store.list_talkgroups(system_id)
+
+
+class SystemUpdate(BaseModel):
+    name: Optional[str] = None
+    modulation: Optional[str] = None
+
+
+@app.patch("/api/systems/{system_id}")
+async def update_system(system_id: int, body: SystemUpdate):
+    _system_or_404(system_id)
+    if body.modulation is not None and body.modulation not in ("cqpsk", "c4fm"):
+        raise HTTPException(400, "modulation must be cqpsk or c4fm")
+    name = _sanitize_tsv(body.name) if body.name is not None else None
+    if name == "":
+        raise HTTPException(400, "Name cannot be empty")
+    store.update_system(system_id, name=name, modulation=body.modulation)
+    return store.get_system(system_id)
+
+
+class TalkgroupUpdate(BaseModel):
+    priority: Optional[int] = None
+    lockout: Optional[bool] = None
+
+
+@app.patch("/api/systems/{system_id}/talkgroups/{tgid}")
+async def update_system_talkgroup(system_id: int, tgid: int, body: TalkgroupUpdate):
+    if body.priority is not None and not 1 <= body.priority <= 9:
+        raise HTTPException(400, "priority must be 1-9")
+    if not store.update_talkgroup(system_id, tgid, body.priority, body.lockout):
+        raise HTTPException(404, "Talkgroup not found")
+    return {"ok": True}
+
+
+@app.delete("/api/systems/{system_id}")
+async def delete_system(system_id: int):
+    if not store.delete_system(system_id):
+        raise HTTPException(404, "System not found")
+    return {"ok": True}
+
+
+class Activate(BaseModel):
+    site_id: Optional[int] = None
+
+
+@app.post("/api/systems/{system_id}/activate")
+async def activate_system(system_id: int, body: Activate):
+    """Write trunk.tsv (plus talkgroup tags) for one site of a saved system."""
+    system = _system_or_404(system_id)
+    sites = system["sites"]
+    if not sites:
+        raise HTTPException(400, "This system has no sites")
+    site = next((s for s in sites if s["id"] == body.site_id), None) if body.site_id else sites[0]
+    if not site:
+        raise HTTPException(404, "Site not found in this system")
+    if not Store.control_channels(site):
+        raise HTTPException(400, "This site has no control channels listed")
+    path = write_op25_config(system, site)
+    store.set_setting(ACTIVE_SYSTEM, str(system_id))
+    store.set_setting(ACTIVE_SITE, str(site["id"]))
+    return {"ok": True, "path": str(path), "system_id": system_id, "site_id": site["id"]}
+
+
+# ── trunk.tsv for OP25 (boatbod) ─────────────────────────────────────────────
+
+TRUNK_HEADER = ["Sysname", "Control Channel List", "Offset", "NAC", "Modulation",
+                "TGID Tags File", "Whitelist", "Blacklist", "Center Frequency"]
+
+
+def _sanitize_tsv(value: str) -> str:
+    """Strip characters that would corrupt a TSV field."""
+    return value.replace("\t", " ").replace("\r", "").replace("\n", " ").replace('"', "'").strip()
+
+
+def _hex_field(val: Optional[str]) -> str:
+    """RR shows NAC/WACN/SYSID in hex without a prefix. OP25 wants 0x-prefixed hex, or 0 for auto."""
+    v = (val or "").strip().lower()
+    if v.startswith("0x"):
+        v = v[2:]
+    if not v or not re.fullmatch(r"[0-9a-f]+", v) or int(v, 16) == 0:
+        return "0"
+    return f"0x{int(v, 16):x}"
+
+
+def _mhz(f: float) -> str:
+    # OP25 treats a value without '.' as Hz, so always keep the decimal point.
+    return f"{f:.6f}".rstrip("0").rstrip(".") if f % 1 else f"{f:.1f}"
+
+
+def write_op25_config(system: dict, site: dict) -> Path:
+    CONFIG_DIR.mkdir(exist_ok=True)
+    talkgroups = store.list_talkgroups(system["id"])
+
+    tags_name = ""
+    if talkgroups:
+        tags_name = "squelch_tags.tsv"
+        lines = [f"{t['tgid']}\t{_sanitize_tsv(t['alpha'] or t['description'] or str(t['tgid']))}\t{t['priority']}"
+                 for t in talkgroups]
+        (CONFIG_DIR / tags_name).write_text("\n".join(lines) + "\n")
+
+    blacklist_name = ""
+    locked = [str(t["tgid"]) for t in talkgroups if t["lockout"]]
+    if locked:
+        blacklist_name = "squelch_blacklist.tsv"
+        (CONFIG_DIR / blacklist_name).write_text("\n".join(locked) + "\n")
+
+    row = [
+        _sanitize_tsv(system["name"]) or "Squelch",
+        ",".join(_mhz(f) for f in Store.control_channels(site)),
+        "0",
+        _hex_field(site.get("nac")),
+        system.get("modulation") or "cqpsk",
+        tags_name,
+        "",
+        blacklist_name,
+        "",
+    ]
+    quote = lambda v: f'"{v}"'
+    text = "\t".join(map(quote, TRUNK_HEADER)) + "\n" + "\t".join(map(quote, row)) + "\n"
+    path = CONFIG_DIR / "trunk.tsv"
+    path.write_text(text)
+    # Rebuild the multi_rx config (config/op25.json) from the new trunk.tsv.
+    # op25.service also rebuilds it on start; an error here is logged, not fatal.
+    err = regenerate_op25_config()
+    if err:
+        print(f"op25_config: {err}", flush=True)
+    return path
+
+
+# ── Manual entry (kept for systems not on RadioReference) ────────────────────
 
 class TrunkConfig(BaseModel):
     name: str
@@ -320,42 +609,30 @@ class TrunkConfig(BaseModel):
     sysid: Optional[str] = "0"
 
 
-def _sanitize_tsv(value: str) -> str:
-    """Strip characters that would corrupt a TSV field."""
-    return value.replace("\t", " ").replace("\r", "").replace("\n", " ").strip()
-
-
 @app.post("/api/config")
 async def save_config(cfg: TrunkConfig):
-    tsv_path = Path(__file__).parent.parent / "config" / "trunk.tsv"
-    tsv_path.parent.mkdir(exist_ok=True)
-
-    # Convert NAC/WACN/SYSID to decimal for OP25.
-    # Accepts "0x293" (explicit hex) or "659" (plain decimal).
-    def to_dec(val: str) -> str:
-        val = val.strip()
-        if not val:
-            return "0"
+    """Save a hand-entered system to the local store and make it active."""
+    name = _sanitize_tsv(cfg.name)
+    if not name:
+        raise HTTPException(400, "System name is required")
+    freqs = []
+    for f in cfg.control_channels:
+        f = f.strip()
+        if not f:
+            continue
         try:
-            if val.lower().startswith("0x"):
-                return str(int(val, 16))
-            return str(int(val, 10))
+            freqs.append(float(f))
         except ValueError:
-            return "0"
-
-    nac_dec  = to_dec(cfg.nac)   if cfg.nac   else "0"
-    wacn_dec = to_dec(cfg.wacn)  if cfg.wacn  else "0"
-    sys_dec  = to_dec(cfg.sysid) if cfg.sysid else "0"
-
-    # Sanitize all user-supplied strings before writing to TSV
-    safe_name = _sanitize_tsv(cfg.name)
-    safe_freqs = ",".join(_sanitize_tsv(f) for f in cfg.control_channels if f.strip())
-
-    header = "Sys Name\tControl Channel List\tOffset\tNAC\tWACN\tSYSID\tSites File\tUnit Id File\tWhitelist\tBlacklist\tCenter Frequency"
-    row    = f"{safe_name}\t{safe_freqs}\t0\t{nac_dec}\t{wacn_dec}\t{sys_dec}"
-
-    tsv_path.write_text(f"{header}\n{row}\n")
-    return {"ok": True, "path": str(tsv_path)}
+            raise HTTPException(400, f"Not a frequency in MHz: {f!r}")
+    if not freqs:
+        raise HTTPException(400, "At least one control channel is required")
+    clean = lambda v: _hex_field(v).removeprefix("0x") if _hex_field(v) != "0" else ""
+    system_id = store.save_manual_system(name, freqs, clean(cfg.nac), clean(cfg.wacn), clean(cfg.sysid))
+    system = store.get_system(system_id)
+    path = write_op25_config(system, system["sites"][0])
+    store.set_setting(ACTIVE_SYSTEM, str(system_id))
+    store.set_setting(ACTIVE_SITE, str(system["sites"][0]["id"]))
+    return {"ok": True, "path": str(path), "system_id": system_id}
 
 
 # ── Service status & control ──────────────────────────────────────────────────
@@ -391,21 +668,16 @@ async def get_services():
         except Exception:
             pass
 
-    # RTL-SDR USB present? (vendor 0bda, product 2832 or 2838)
-    rtlsdr = False
-    try:
-        lsusb = await loop.run_in_executor(
-            None, lambda: subprocess.run(["lsusb"], capture_output=True, text=True, timeout=3)
-        )
-        rtlsdr = "0bda:2832" in lsusb.stdout or "0bda:2838" in lsusb.stdout
-    except Exception:
-        pass
+    # RTL-SDR on the USB bus? (read from sysfs; no lsusb needed)
+    rtlsdr = bool(find_rtl_dongles())
 
     return {
         "services": svc_statuses,
         "op25_api": op25_api,
         "ffmpeg": shutil.which("ffmpeg") is not None,
+        "audio": audio_hub.status(),
         "rtlsdr": rtlsdr,
+        "watchdog": watchdog.snapshot(),
         "recording": _rec_file is not None,
         "recording_file": _rec_file,
         "recording_duration": int(time.time() - _rec_start) if _rec_start else 0,
@@ -430,13 +702,54 @@ async def restart_service(name: str):
         raise HTTPException(500, str(e))
 
 
+# ── Watchdog ──────────────────────────────────────────────────────────────────
+
+@app.get("/api/watchdog")
+async def get_watchdog():
+    return watchdog.snapshot()
+
+
+@app.post("/api/watchdog/retry")
+async def retry_watchdog():
+    """Run the recovery ladder from the top now (restart, then USB reset)."""
+    if watchdog.state == "disabled":
+        raise HTTPException(400, "Watchdog is disabled")
+    if watchdog.busy:
+        raise HTTPException(409, "Recovery already in progress")
+    asyncio.create_task(watchdog.retry())
+    return {"ok": True}
+
+
 # ── Recording ─────────────────────────────────────────────────────────────────
+
+async def _record_to(filepath: Path, queue: asyncio.Queue) -> None:
+    try:
+        with open(filepath, "wb") as f:
+            while True:
+                f.write(await queue.get())
+    finally:
+        audio_hub.unsubscribe(queue)
+
+
+async def _stop_recording() -> Optional[str]:
+    global _rec_task, _rec_file, _rec_start
+    async with _rec_lock:
+        task, saved = _rec_task, _rec_file
+        _rec_task = _rec_file = _rec_start = None
+    if task:
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+    return saved
+
 
 @app.post("/api/record/start")
 async def record_start():
-    global _rec_proc, _rec_file, _rec_start
+    global _rec_task, _rec_file, _rec_start
     async with _rec_lock:
-        if _rec_proc is not None:
+        if _rec_task is not None:
             raise HTTPException(400, "Already recording")
 
         RECORDINGS_DIR.mkdir(exist_ok=True)
@@ -444,16 +757,7 @@ async def record_start():
         filename = f"squelch_{ts}.mp3"
         filepath = RECORDINGS_DIR / filename
 
-        _rec_proc = await asyncio.create_subprocess_exec(
-            "ffmpeg",
-            "-f", "s16le", "-ar", "8000", "-ac", "1",
-            "-i", f"{OP25_URL}/feed",
-            "-f", "mp3", "-ar", "22050", "-b:a", "32k",
-            "-loglevel", "quiet",
-            str(filepath),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        _rec_task  = asyncio.create_task(_record_to(filepath, audio_hub.subscribe()))
         _rec_file  = filename
         _rec_start = time.time()
 
@@ -462,23 +766,9 @@ async def record_start():
 
 @app.post("/api/record/stop")
 async def record_stop():
-    global _rec_proc, _rec_file, _rec_start
-    async with _rec_lock:
-        if _rec_proc is None:
-            raise HTTPException(400, "Not recording")
-
-        proc       = _rec_proc
-        saved      = _rec_file
-        _rec_proc  = None
-        _rec_file  = None
-        _rec_start = None
-
-    try:
-        proc.terminate()
-        await asyncio.wait_for(proc.wait(), timeout=5)
-    except Exception:
-        pass
-
+    if _rec_task is None:
+        raise HTTPException(400, "Not recording")
+    saved = await _stop_recording()
     return {"ok": True, "file": saved}
 
 

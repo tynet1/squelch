@@ -6,6 +6,10 @@ without real hardware or a GNU Radio installation.
 
 Run: python3 scripts/mock_op25.py
 Listens on: http://127.0.0.1:8080
+
+Watchdog testing:
+  GET /_mock/hang     freeze the control-channel counter (simulates a hung OP25)
+  GET /_mock/unhang   resume decoding
 """
 
 import json
@@ -44,7 +48,10 @@ state = {
     "ppm":        0.3,
     "rx_sys":     "Demo County P25",
     "phase2_tdma": True,
+    "tsbks":      0,          # control-channel message counter (watchdog liveness)
 }
+
+hung = False
 
 _last_rotate = time.time()
 
@@ -92,11 +99,18 @@ class MockOP25Handler(BaseHTTPRequestHandler):
         self._send_json({"ok": True})
 
     def do_GET(self):
+        global hung
         path = urlparse(self.path).path
         maybe_rotate()
 
         if path == "/status.json":
+            if not hung:
+                state["tsbks"] += random.randint(5, 15)
             self._send_json(dict(state))
+
+        elif path in ("/_mock/hang", "/_mock/unhang"):
+            hung = path == "/_mock/hang"
+            self._send_json({"hung": hung})
 
         elif path == "/talkgroups":
             self._send_json([
@@ -108,7 +122,8 @@ class MockOP25Handler(BaseHTTPRequestHandler):
             # Stream 8kHz mono s16le — keeps going until client disconnects
             self.send_response(200)
             self.send_header("Content-Type", "audio/x-raw-signed-int")
-            self.send_header("Transfer-Encoding", "chunked")
+            # No Content-Length and no chunked framing: an HTTP/1.0 body that
+            # runs until the connection closes.
             self.end_headers()
             try:
                 while True:
@@ -134,9 +149,43 @@ class MockOP25Handler(BaseHTTPRequestHandler):
 
         if path in ("/hold", "/skip", "/lockout", "/scan"):
             self._send_ok()
+        elif path == "/":
+            # boatbod multi_rx http terminal: JSON list of commands in, list out
+            maybe_rotate()
+            self._send_json(multi_rx_update())
         else:
             self.send_response(404)
             self.end_headers()
+
+
+def multi_rx_update():
+    """Imitate multi_rx's reply to [{"command": "update"}] with a pinned
+    control receiver (0) and a voice receiver (1) — the dual-dongle layout."""
+    cc = 851012500
+    in_call = int(time.time()) % 10 < 7
+    return [
+        {
+            "json_type": "trunk_update",
+            "0": {
+                "type": "p25", "system": state["rx_sys"], "rxchan": cc,
+                "nac": state["du_nac"], "wacn": state["du_wacn"], "sysid": state["du_sysid"],
+                "last_tsbk": time.time() - random.uniform(0, 0.5),
+                "top_line": "P25  NAC 293  CC 851.012500  tsbks 4242",
+            },
+            "nac": 0,
+        },
+        {
+            "json_type": "channel_update",
+            "channels": ["0", "1"],
+            "0": {"name": "Control", "freq": cc, "tgid": None, "tag": "Control Channel",
+                  "system": state["rx_sys"], "srcaddr": 0, "encrypted": 0, "msgqid": 0},
+            "1": {"name": "Voice", "freq": 852337500 if in_call else 0,
+                  "tgid": state["tgid"] if in_call else None,
+                  "tag": state["tgid_tag"] if in_call else "Idle",
+                  "system": state["rx_sys"], "srcaddr": state["src_addr"] if in_call else 0,
+                  "encrypted": 0, "msgqid": 1},
+        },
+    ]
 
 
 if __name__ == "__main__":

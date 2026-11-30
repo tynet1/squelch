@@ -8,49 +8,90 @@ let isPlaying = false;
 let wsReconnectTimer = null;
 let ws = null;
 
-// muteList: Map<tgid (number), tag (string)>  — persisted to localStorage
-const muteList = new Map(
-  JSON.parse(localStorage.getItem('op25_mute_list') || '[]')
-);
-function saveMuteList() {
-  localStorage.setItem('op25_mute_list', JSON.stringify([...muteList]));
+// Mute and lockout lists live on the server (config/lists.json) so every
+// browser shares them and auto-lockout runs with no tab open. These Maps are
+// a local mirror, refreshed by the server's "lists" WebSocket message.
+// Map<tgid (number), tag (string)>
+const muteList    = new Map();
+const lockoutList = new Map();
+let listsMigrated = false;
+
+function isMuted(tgid)     { return muteList.has(Number(tgid)); }
+function isLockedOut(tgid) { return lockoutList.has(Number(tgid)); }
+
+function applyLists({ mute = [], lockout = [] }) {
+  muteList.clear();
+  mute.forEach(({ tgid, tag }) => muteList.set(Number(tgid), tag));
+  lockoutList.clear();
+  lockout.forEach(({ tgid, tag }) => lockoutList.set(Number(tgid), tag));
+  onListsChanged();
+  if (!listsMigrated) migrateLocalLists();
 }
-function isMuted(tgid) { return muteList.has(Number(tgid)); }
-function toggleMute(tgid, tag) {
-  tgid = Number(tgid);
-  if (muteList.has(tgid)) {
-    muteList.delete(tgid);
-  } else {
-    muteList.set(tgid, tag || 'Unknown');
-  }
-  saveMuteList();
+
+function onListsChanged() {
   applyCurrentMute();
   renderMutedGroups();
   if (recentCalls.length) renderCallList();
-  refreshTgList();
+  renderTgList();
+  if (currentCall) {
+    const muted = isMuted(currentCall.tgid);
+    callBadge.textContent = muted ? 'MUTED' : 'ACTIVE';
+    callBadge.className   = muted ? 'call-badge muted' : 'call-badge active';
+    updateMuteBtn(currentCall.tgid, currentCall.tag, muted);
+  }
 }
 
-// lockoutList: Set<tgid (number)> with tag cache — persisted to localStorage
-const lockoutList = new Map(
-  JSON.parse(localStorage.getItem('op25_lockout_list') || '[]')
-);
-function saveLockoutList() {
-  localStorage.setItem('op25_lockout_list', JSON.stringify([...lockoutList]));
+// One-time move of lists this browser kept in localStorage before they
+// moved server-side. Merged, so it never overwrites what's already there.
+function migrateLocalLists() {
+  listsMigrated = true;
+  let mute = [], lockout = [];
+  try {
+    mute    = JSON.parse(localStorage.getItem('op25_mute_list')    || '[]');
+    lockout = JSON.parse(localStorage.getItem('op25_lockout_list') || '[]');
+  } catch (_) { return; }
+  if (!mute.length && !lockout.length) return;
+  fetch('/api/lists/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mute, lockout }),
+  }).then(r => {
+    if (!r.ok) return;
+    try {
+      localStorage.removeItem('op25_mute_list');
+      localStorage.removeItem('op25_lockout_list');
+    } catch (_) {}
+  }).catch(() => {});
 }
-function isLockedOut(tgid) { return lockoutList.has(Number(tgid)); }
+
+async function setListEntry(kind, tgid, tag, on) {
+  const list = kind === 'mute' ? muteList : lockoutList;
+  // Optimistic local update; the server's broadcast confirms it.
+  if (on) list.set(tgid, tag || 'Unknown'); else list.delete(tgid);
+  onListsChanged();
+  try {
+    const r = await fetch(`/api/lists/${kind}/${tgid}`, on
+      ? { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tag: tag || '' }) }
+      : { method: 'DELETE' });
+    if (r.ok) applyLists(await r.json());
+    else throw new Error(r.status);
+  } catch (e) {
+    console.warn('List update failed', kind, tgid, e);
+    // Roll back the optimistic change
+    if (on) list.delete(tgid); else list.set(tgid, tag || 'Unknown');
+    onListsChanged();
+  }
+}
+
+function toggleMute(tgid, tag) {
+  tgid = Number(tgid);
+  setListEntry('mute', tgid, tag, !muteList.has(tgid));
+}
+
 function toggleLockout(tgid, tag) {
   tgid = Number(tgid);
-  if (lockoutList.has(tgid)) {
-    lockoutList.delete(tgid);
-  } else {
-    lockoutList.set(tgid, tag || 'Unknown');
-  }
-  saveLockoutList();
-  refreshTgList();
-  // If current call is now locked out, fire immediately
-  if (currentCall && currentCall.tgid === tgid && lockoutList.has(tgid)) {
-    apiPost('/api/lockout');
-  }
+  // The server locks out the current call immediately if it matches.
+  setListEntry('lockout', tgid, tag, !lockoutList.has(tgid));
 }
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
@@ -93,7 +134,13 @@ function connectWS() {
   ws.onmessage = ({ data }) => {
     try {
       const status = JSON.parse(data);
-      if (status.error) {
+      if (status.type === 'watchdog') {
+        renderWatchdog(status);
+        return;
+      }
+      if (status.type === 'lists') {
+        applyLists(status);
+      } else if (status.error) {
         setConnectionState('error');
       } else {
         setConnectionState('live');
@@ -111,8 +158,17 @@ function connectWS() {
 }
 
 function setConnectionState(state) {
+  lastConnState = state;
   statusDot.className = 'status-dot';
-  if (state === 'live') {
+  // A watchdog problem outranks the plain connection state in the header.
+  const wd = wdState && wdState.state;
+  if (state !== 'disconnected' && wd === 'replug_needed') {
+    statusDot.classList.add('error');
+    statusLabel.textContent = 'REPLUG SDR';
+  } else if (state !== 'disconnected' && (wd === 'stalled' || wd === 'recovering')) {
+    statusDot.classList.add('warn');
+    statusLabel.textContent = 'RECOVERING';
+  } else if (state === 'live') {
     statusDot.classList.add('live');
     statusLabel.textContent = 'LIVE';
   } else if (state === 'error') {
@@ -122,6 +178,87 @@ function setConnectionState(state) {
     statusLabel.textContent = 'CONNECTING';
   }
 }
+
+// ── Watchdog ──────────────────────────────────────────────────────────────────
+let wdState = null;
+let lastConnState = 'connecting';
+
+const WD_LABELS = {
+  ok: 'decoding',
+  waiting: 'waiting for first decode',
+  stalled: 'not decoding',
+  recovering: 'recovering',
+  replug_needed: 'replug needed',
+  op25_stopped: 'OP25 stopped',
+  paused: 'paused for analog',
+  disabled: 'disabled',
+};
+
+const WD_EVENTS = {
+  restart: 'Restarted OP25',
+  usb_reset: 'USB reset',
+  usb_reset_skipped: 'Skipped USB reset',
+  dongle_lost: 'Dongle unplugged',
+  dongle_back: 'Dongle plugged back in',
+  recovered: 'Decoding again',
+  gave_up: 'Gave up; replug needed',
+  manual_retry: 'Manual recovery',
+  armed: 'Watching decode',
+  error: 'Watchdog error',
+};
+
+function renderWatchdog(wd) {
+  wdState = wd;
+  setConnectionState(lastConnState);
+
+  // Banner
+  const banner = $('wd-banner');
+  const show = ['replug_needed', 'stalled', 'recovering'].includes(wd.state);
+  banner.hidden = !show;
+  banner.classList.toggle('danger', wd.state === 'replug_needed');
+  if (show) {
+    $('wd-banner-title').textContent = wd.message;
+    $('wd-banner-detail').textContent = wd.detail || '';
+    // Retry only makes sense when the dongle is on the bus but recovery gave up.
+    $('wd-banner-retry').hidden = !(wd.state === 'replug_needed' && wd.dongle_present);
+  }
+
+  // Status tab card
+  const dot = $('wd-dot');
+  dot.className = 'svc-dot';
+  if (wd.state === 'ok') dot.classList.add('active');
+  else if (wd.state === 'replug_needed') dot.classList.add('failed');
+  else if (wd.state === 'stalled' || wd.state === 'recovering') dot.classList.add('warn');
+  else if (wd.state === 'op25_stopped') dot.classList.add('inactive');
+
+  let label = WD_LABELS[wd.state] || wd.state;
+  if (wd.state === 'ok' && wd.seconds_since_decode != null && wd.seconds_since_decode > 10) {
+    label += ` · last ${wd.seconds_since_decode}s ago`;
+  }
+  $('wd-state').textContent = label;
+  $('wd-detail').textContent = wd.detail || (wd.state === 'ok' ? '' : wd.message);
+  $('wd-retry').disabled = wd.state === 'disabled' || wd.state === 'paused' || wd.dongle_present === false;
+
+  $('wd-history').innerHTML = (wd.history || []).slice(-5).reverse().map(h => {
+    const t = new Date(h.t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const what = WD_EVENTS[h.event] || h.event;
+    return `<li>${t} ${escapeHtml(what)}${h.detail ? ' — ' + escapeHtml(h.detail) : ''}</li>`;
+  }).join('');
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function watchdogRetry(btn) {
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '…';
+  await apiPost('/api/watchdog/retry');
+  setTimeout(() => { btn.textContent = old; btn.disabled = false; }, 3000);
+}
+$('wd-retry').addEventListener('click', e => watchdogRetry(e.currentTarget));
+$('wd-banner-retry').addEventListener('click', e => watchdogRetry(e.currentTarget));
 
 // ── Status update ─────────────────────────────────────────────────────────────
 function updateStatus(s) {
@@ -178,10 +315,7 @@ function updateStatus(s) {
     rssiLabel.textContent = `Signal ${pct}%${ppmStr}`;
   }
 
-  // Auto-lockout: if this TG is in our lockout list, tell OP25 immediately
-  if (tgid && tgid !== 0 && isLockedOut(tgid)) {
-    apiPost('/api/lockout');
-  }
+  // Auto-lockout is enforced by the server (see _maybe_auto_lockout).
 
   // Keep Groups tab active dot in sync
   if (tgid) updateTgActiveState(tgid);
@@ -234,12 +368,13 @@ function renderMutedGroups() {
   });
 }
 
-$('muted-clear-btn').addEventListener('click', () => {
-  muteList.clear();
-  saveMuteList();
-  applyCurrentMute();
-  renderMutedGroups();
-  if (recentCalls.length) renderCallList();
+$('muted-clear-btn').addEventListener('click', async () => {
+  try {
+    const r = await fetch('/api/lists/mute', { method: 'DELETE' });
+    if (r.ok) applyLists(await r.json());
+  } catch (e) {
+    console.warn('Clear mute list failed', e);
+  }
 });
 
 // Render muted groups on sheet open
@@ -315,58 +450,158 @@ setInterval(() => {
 }, 10000);
 
 // ── Audio ─────────────────────────────────────────────────────────────────────
+// The player keeps itself connected: on an error, an ended stream, or no
+// playback progress for AUDIO_STALL_MS it reconnects with exponential backoff
+// (1s, 2s, 4s … capped at 30s, with jitter) until the user taps stop.
+const AUDIO_STALL_MS   = 12000;
+const AUDIO_STABLE_MS  = 15000;   // playing this long resets the backoff
+const AUDIO_MAX_BACKOFF = 30000;
+
+let wantAudio        = false;     // user intent: should audio be playing?
+let audioAttempt     = 0;         // consecutive failed attempts
+let audioRetryTimer  = null;
+let audioCountdown   = null;
+let audioStableTimer = null;
+let audioLastProgress = 0;
+let audioInternalPause = false;   // pause() calls we make ourselves
+
 playBtn.addEventListener('click', () => {
-  if (isPlaying) {
-    stopAudio();
-  } else {
-    startAudio();
-  }
+  if (wantAudio) stopAudio(); else startAudio();
 });
 
 function startAudio() {
-  // iOS Safari requires the audio src to be set after a user gesture
-  audioPlayer.src = '/stream';
-  audioPlayer.load();
-
-  const playPromise = audioPlayer.play();
-  if (playPromise !== undefined) {
-    playPromise
-      .then(() => setPlayingState(true))
-      .catch(() => {
-        audioStatus.textContent = 'Playback blocked — tap again';
-        setPlayingState(false);
-      });
-  }
+  wantAudio = true;
+  audioAttempt = 0;
+  setPlayingState(true);
+  connectAudio();
 }
 
 function stopAudio() {
-  audioPlayer.pause();
-  audioPlayer.src = '';
+  wantAudio = false;
+  clearAudioTimers();
+  resetAudioElement();
   setPlayingState(false);
+}
+
+function clearAudioTimers() {
+  clearTimeout(audioRetryTimer);   audioRetryTimer = null;
+  clearInterval(audioCountdown);   audioCountdown = null;
+  clearTimeout(audioStableTimer);  audioStableTimer = null;
+}
+
+function resetAudioElement() {
+  audioInternalPause = true;
+  audioPlayer.pause();
+  audioPlayer.removeAttribute('src');
+  audioPlayer.load();
+  audioInternalPause = false;
+}
+
+function connectAudio() {
+  clearAudioTimers();
+  if (!wantAudio) return;
+  audioStatus.textContent = audioAttempt ? 'Reconnecting…' : 'Connecting…';
+  audioLastProgress = Date.now();
+  // Cache-buster so Safari never reuses a dead connection.
+  audioPlayer.src = `/stream?t=${Date.now()}`;
+  audioPlayer.load();
+  const p = audioPlayer.play();
+  if (p !== undefined) {
+    p.catch(err => {
+      if (!wantAudio) return;
+      if (err && err.name === 'NotAllowedError') {
+        // Browser wants a fresh tap (e.g. iOS after a long background spell).
+        stopAudio();
+        audioStatus.textContent = 'Playback blocked — tap to resume';
+      } else if (err && err.name !== 'AbortError') {
+        scheduleAudioRetry();
+      }
+    });
+  }
+}
+
+function scheduleAudioRetry() {
+  if (!wantAudio || audioRetryTimer) return;
+  clearAudioTimers();
+  resetAudioElement();
+  const base  = Math.min(AUDIO_MAX_BACKOFF, 1000 * 2 ** audioAttempt);
+  const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+  audioAttempt++;
+  audioBars.classList.remove('active');
+
+  const due = Date.now() + delay;
+  const tick = () => {
+    const secs = Math.max(1, Math.ceil((due - Date.now()) / 1000));
+    audioStatus.textContent = `Stream lost — retrying in ${secs}s`;
+  };
+  tick();
+  audioCountdown  = setInterval(tick, 1000);
+  audioRetryTimer = setTimeout(() => { audioRetryTimer = null; connectAudio(); }, delay);
+}
+
+function retryAudioNow() {
+  if (!wantAudio) return;
+  audioAttempt = 0;
+  connectAudio();
 }
 
 function setPlayingState(playing) {
   isPlaying = playing;
-  if (playing) {
-    playBtn.classList.add('playing');
-    iconPlay.style.display = 'none';
-    iconPause.style.display = '';
-    audioStatus.textContent = 'Streaming live audio';
-    audioBars.classList.add('active');
-  } else {
-    playBtn.classList.remove('playing');
-    iconPlay.style.display = '';
-    iconPause.style.display = 'none';
+  playBtn.classList.toggle('playing', playing);
+  iconPlay.style.display  = playing ? 'none' : '';
+  iconPause.style.display = playing ? '' : 'none';
+  if (!playing) {
     audioStatus.textContent = 'Tap to start audio';
     audioBars.classList.remove('active');
   }
 }
 
-audioPlayer.addEventListener('ended', () => setPlayingState(false));
-audioPlayer.addEventListener('error', () => {
-  audioStatus.textContent = 'Stream error — tap to retry';
-  setPlayingState(false);
+audioPlayer.addEventListener('playing', () => {
+  if (!wantAudio) return;
+  audioLastProgress = Date.now();
+  audioStatus.textContent = 'Streaming live audio';
+  audioBars.classList.add('active');
+  clearTimeout(audioStableTimer);
+  audioStableTimer = setTimeout(() => { audioAttempt = 0; }, AUDIO_STABLE_MS);
 });
+audioPlayer.addEventListener('timeupdate', () => { audioLastProgress = Date.now(); });
+audioPlayer.addEventListener('waiting', () => {
+  if (wantAudio && !audioRetryTimer) audioStatus.textContent = 'Buffering…';
+});
+audioPlayer.addEventListener('ended', () => scheduleAudioRetry());
+audioPlayer.addEventListener('error', () => {
+  // Fires with an empty src after resetAudioElement(); ignore that case.
+  if (audioPlayer.getAttribute('src')) scheduleAudioRetry();
+});
+audioPlayer.addEventListener('pause', () => {
+  // A pause we didn't cause (lock-screen / Control Center) means the user
+  // wants it stopped, so don't fight them by reconnecting.
+  if (audioInternalPause || audioPlayer.ended || audioPlayer.error) return;
+  if (wantAudio && !audioRetryTimer) stopAudio();
+});
+
+// Watchdog: the element can sit "playing" forever on a dead socket.
+setInterval(() => {
+  if (wantAudio && !audioRetryTimer && Date.now() - audioLastProgress > AUDIO_STALL_MS) {
+    scheduleAudioRetry();
+  }
+}, 2000);
+
+// Network came back or the tab returned to the foreground: don't wait out the backoff.
+window.addEventListener('online', retryAudioNow);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && wantAudio && audioRetryTimer) retryAudioNow();
+});
+
+// Lock-screen / Control Center buttons
+if ('mediaSession' in navigator) {
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: 'Squelch', artist: 'Live scanner audio' });
+    navigator.mediaSession.setActionHandler('play',  () => { if (!wantAudio) startAudio(); });
+    navigator.mediaSession.setActionHandler('pause', () => { if (wantAudio) stopAudio(); });
+    navigator.mediaSession.setActionHandler('stop',  () => { if (wantAudio) stopAudio(); });
+  } catch (_) {}
+}
 
 // ── Control buttons ───────────────────────────────────────────────────────────
 $('btn-hold').addEventListener('click', () => apiPost('/api/hold'));
@@ -408,11 +643,41 @@ const cfgWacn     = $('cfg-wacn');
 const cfgSysid    = $('cfg-sysid');
 const cfgSaveBtn  = $('cfg-save-btn');
 const saveStatus  = $('save-status');
+const manualStatus = $('manual-status');
+const rrSignedIn  = $('rr-signed-in');
+const rrSigninForm = $('rr-signin-form');
+const rrAcctStatus = $('rr-account-status');
+const systemsList = $('systems-list');
+
+function escHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+function setStatus(el, cls, text) {
+  el.className = el.className.split(' ')[0] + (cls ? ' ' + cls : '');
+  el.textContent = text;
+}
+
+async function api(method, url, body) {
+  const r = await fetch(url, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let data = {};
+  try { data = await r.json(); } catch (_) { /* empty body */ }
+  if (!r.ok) throw new Error(data.detail || `Request failed (${r.status})`);
+  return data;
+}
 
 function openSheet() {
   configSheet.classList.add('open');
   backdrop.classList.add('open');
   configSheet.removeAttribute('aria-hidden');
+  loadRRAccount();
+  loadSystems();
 }
 
 function closeSheet() {
@@ -425,82 +690,215 @@ gearBtn.addEventListener('click', openSheet);
 sheetClose.addEventListener('click', closeSheet);
 backdrop.addEventListener('click', closeSheet);
 
-// RadioReference fetch
-rrFetchBtn.addEventListener('click', async () => {
-  const url = rrUrlInput.value.trim();
-  if (!url) return;
+// ── RadioReference account ──
+let rrAccount = { signed_in: false };
 
-  rrFetchBtn.disabled = true;
-  rrStatus.className = 'rr-status';
-  rrStatus.textContent = 'Fetching…';
+function renderRRAccount() {
+  rrSignedIn.hidden = !rrAccount.signed_in;
+  rrSigninForm.hidden = rrAccount.signed_in;
+  if (rrAccount.signed_in) {
+    $('rr-account-name').textContent = `Signed in as ${rrAccount.username}`;
+    $('rr-account-sub').textContent = rrAccount.sub_expires
+      ? `Premium until ${rrAccount.sub_expires}` : 'Premium account';
+  }
+  // The app key only needs typing once; leave the field blank to keep the saved one.
+  $('rr-appkey').placeholder = rrAccount.app_key_set ? 'API app key (saved)' : 'API app key';
+}
 
+async function loadRRAccount() {
   try {
-    const r = await fetch(`/api/rr/lookup?url=${encodeURIComponent(url)}`);
-    const data = await r.json();
-
-    if (!r.ok) {
-      rrStatus.className = 'rr-status error';
-      rrStatus.textContent = data.detail || 'Fetch failed';
-      return;
-    }
-
-    // Populate fields
-    if (data.name)             cfgName.value  = data.name;
-    if (data.control_channels?.length) cfgFreqs.value = data.control_channels.join('\n');
-    if (data.nac)              cfgNac.value   = data.nac;
-    if (data.wacn)             cfgWacn.value  = data.wacn;
-    if (data.sysid)            cfgSysid.value = data.sysid;
-
-    const count = data.control_channels?.length ?? 0;
-    rrStatus.className = 'rr-status success';
-    rrStatus.textContent = `Found ${count} control channel${count !== 1 ? 's' : ''}`;
+    rrAccount = await api('GET', '/api/rr/account');
+    renderRRAccount();
   } catch (e) {
-    rrStatus.className = 'rr-status error';
-    rrStatus.textContent = 'Network error — check server';
+    setStatus(rrAcctStatus, 'error', e.message);
+  }
+}
+
+rrSigninForm.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = $('rr-signin-btn');
+  btn.disabled = true;
+  setStatus(rrAcctStatus, '', 'Checking with RadioReference…');
+  try {
+    await api('POST', '/api/rr/account', {
+      username: $('rr-user').value.trim(),
+      password: $('rr-pass').value,
+      app_key:  $('rr-appkey').value.trim() || null,
+    });
+    $('rr-pass').value = '';
+    $('rr-appkey').value = '';
+    setStatus(rrAcctStatus, 'success', 'Signed in');
+    await loadRRAccount();
+  } catch (e) {
+    setStatus(rrAcctStatus, 'error', e.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('rr-signout-btn').addEventListener('click', async () => {
+  try {
+    await api('DELETE', '/api/rr/account');
+    setStatus(rrAcctStatus, '', 'Signed out');
+  } catch (e) {
+    setStatus(rrAcctStatus, 'error', e.message);
+  }
+  loadRRAccount();
+});
+
+// ── Import a trunked system ──
+async function importSystem(system, statusEl = rrStatus) {
+  setStatus(statusEl, '', 'Downloading from RadioReference…');
+  const s = await api('POST', '/api/rr/import', { system: String(system) });
+  setStatus(statusEl, 'success',
+    `Saved ${s.name}: ${s.sites.length} site${s.sites.length !== 1 ? 's' : ''}, ` +
+    `${s.talkgroup_count} talkgroup${s.talkgroup_count !== 1 ? 's' : ''}`);
+  await loadSystems();
+  return s;
+}
+
+rrFetchBtn.addEventListener('click', async () => {
+  const value = rrUrlInput.value.trim();
+  if (!value) return;
+  rrFetchBtn.disabled = true;
+  try {
+    await importSystem(value);
+    rrUrlInput.value = '';
+  } catch (e) {
+    setStatus(rrStatus, 'error', e.message);
   } finally {
     rrFetchBtn.disabled = false;
   }
 });
 
-// Save config
+// ── Saved systems ──
+function siteLabel(site) {
+  const cc = site.freqs.filter(f => f.use === 'd' || f.use === 'a').map(f => f.freq_mhz);
+  const num = [site.rfss, site.site_number].filter(Boolean).join('-');
+  const name = [num, site.description].filter(Boolean).join(' ') || 'Site';
+  return cc.length ? `${name} (${cc[0]}${cc.length > 1 ? ` +${cc.length - 1}` : ''})` : `${name} (no control channel)`;
+}
+
+async function loadSystems() {
+  let systems;
+  try {
+    systems = await api('GET', '/api/systems');
+  } catch (e) {
+    setStatus(saveStatus, 'error', e.message);
+    return;
+  }
+  if (!systems.length) {
+    systemsList.innerHTML = '<li class="muted-empty">No saved systems yet</li>';
+    return;
+  }
+  const details = await Promise.all(systems.map(s => api('GET', `/api/systems/${s.id}`).catch(() => null)));
+  systemsList.innerHTML = '';
+  details.filter(Boolean).forEach(sys => systemsList.appendChild(renderSystem(sys)));
+}
+
+function renderSystem(sys) {
+  const li = document.createElement('li');
+  li.className = 'system-card' + (sys.active ? ' active' : '');
+  const meta = [
+    sys.system_type,
+    sys.location,
+    `${sys.sites.length} site${sys.sites.length !== 1 ? 's' : ''}`,
+    `${sys.talkgroup_count} talkgroups`,
+    sys.source === 'manual' ? 'entered by hand' : `RR ${sys.rr_sid}`,
+  ].filter(Boolean).join(' · ');
+  const options = sys.sites.map(site =>
+    `<option value="${site.id}" ${site.id === sys.active_site_id ? 'selected' : ''}>${escHtml(siteLabel(site))}</option>`
+  ).join('');
+  li.innerHTML = `
+    <div class="system-head">
+      <span class="system-name">${escHtml(sys.name)}</span>
+      ${sys.active ? '<span class="system-badge">IN USE</span>' : ''}
+    </div>
+    <div class="system-meta">${escHtml(meta)}</div>
+    <div class="system-controls">
+      <select class="site-select" aria-label="Site">${options}</select>
+      <select class="mod-select" aria-label="Modulation">
+        <option value="cqpsk" ${sys.modulation === 'cqpsk' ? 'selected' : ''}>CQPSK</option>
+        <option value="c4fm" ${sys.modulation === 'c4fm' ? 'selected' : ''}>C4FM</option>
+      </select>
+    </div>
+    <div class="system-actions">
+      <button class="rr-fetch-btn use-btn">${sys.active ? 'Update trunk.tsv' : 'Use this system'}</button>
+      ${sys.rr_sid ? '<button class="rr-fetch-btn refresh-btn">Refresh from RR</button>' : ''}
+      <button class="muted-clear-btn delete-btn">Delete</button>
+    </div>`;
+
+  const siteSel = li.querySelector('.site-select');
+  li.querySelector('.mod-select').addEventListener('change', async (ev) => {
+    try {
+      await api('PATCH', `/api/systems/${sys.id}`, { modulation: ev.target.value });
+    } catch (e) {
+      setStatus(saveStatus, 'error', e.message);
+    }
+  });
+  li.querySelector('.use-btn').addEventListener('click', async (ev) => {
+    ev.target.disabled = true;
+    try {
+      await api('POST', `/api/systems/${sys.id}/activate`, { site_id: Number(siteSel.value) || null });
+      setStatus(saveStatus, 'success', `✓ ${sys.name} written to trunk.tsv — restart the op25 service to apply`);
+      await loadSystems();
+    } catch (e) {
+      setStatus(saveStatus, 'error', e.message);
+      ev.target.disabled = false;
+    }
+  });
+  li.querySelector('.refresh-btn')?.addEventListener('click', async (ev) => {
+    ev.target.disabled = true;
+    try {
+      await importSystem(sys.rr_sid, saveStatus);
+    } catch (e) {
+      setStatus(saveStatus, 'error', e.message);
+      ev.target.disabled = false;
+    }
+  });
+  li.querySelector('.delete-btn').addEventListener('click', async () => {
+    // Two-tap delete instead of confirm(), which blocks on iPad home-screen apps.
+    const btn = li.querySelector('.delete-btn');
+    if (btn.dataset.armed !== '1') {
+      btn.dataset.armed = '1';
+      btn.textContent = 'Tap again to delete';
+      setTimeout(() => { btn.dataset.armed = ''; btn.textContent = 'Delete'; }, 3000);
+      return;
+    }
+    try {
+      await api('DELETE', `/api/systems/${sys.id}`);
+      await loadSystems();
+    } catch (e) {
+      setStatus(saveStatus, 'error', e.message);
+    }
+  });
+  return li;
+}
+
+// ── Manual entry ──
 cfgSaveBtn.addEventListener('click', async () => {
   const name = cfgName.value.trim();
   const freqs = cfgFreqs.value.split('\n').map(f => f.trim()).filter(Boolean);
 
   if (!name || freqs.length === 0) {
-    saveStatus.className = 'save-status error';
-    saveStatus.textContent = 'System name and at least one frequency are required';
+    setStatus(manualStatus, 'error', 'System name and at least one frequency are required');
     return;
   }
 
   cfgSaveBtn.disabled = true;
-  saveStatus.className = 'save-status';
-  saveStatus.textContent = 'Saving…';
-
+  setStatus(manualStatus, '', 'Saving…');
   try {
-    const r = await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name,
-        control_channels: freqs,
-        nac:   cfgNac.value.trim()   || '0',
-        wacn:  cfgWacn.value.trim()  || '0',
-        sysid: cfgSysid.value.trim() || '0',
-      }),
+    await api('POST', '/api/config', {
+      name,
+      control_channels: freqs,
+      nac:   cfgNac.value.trim()   || '0',
+      wacn:  cfgWacn.value.trim()  || '0',
+      sysid: cfgSysid.value.trim() || '0',
     });
-    const data = await r.json();
-
-    if (!r.ok) {
-      saveStatus.className = 'save-status error';
-      saveStatus.textContent = data.detail || 'Save failed';
-    } else {
-      saveStatus.className = 'save-status success';
-      saveStatus.textContent = '✓ Saved — restart op25 service to apply';
-    }
+    setStatus(manualStatus, 'success', '✓ Saved — restart op25 service to apply');
+    loadSystems();
   } catch (e) {
-    saveStatus.className = 'save-status error';
-    saveStatus.textContent = 'Network error';
+    setStatus(manualStatus, 'error', e.message);
   } finally {
     cfgSaveBtn.disabled = false;
   }
@@ -595,7 +993,15 @@ async function refreshStatus() {
   // Dependencies
   setDep('dep-op25api', data.op25_api,  data.op25_api  ? 'Responding' : 'Unreachable');
   setDep('dep-ffmpeg',  data.ffmpeg,    data.ffmpeg    ? 'Available'  : 'Not found');
+  if (data.audio) {
+    const a = data.audio;
+    const label = !a.running ? 'Idle (no listeners)'
+      : a.upstream === 'live' ? `Live · ${a.listeners} listener${a.listeners !== 1 ? 's' : ''}`
+      : `${a.upstream === 'connecting' ? 'Connecting' : 'Reconnecting'}${a.last_error ? ` — ${a.last_error}` : ''}`;
+    setDep('dep-audio', !a.running || a.upstream === 'live', label);
+  }
   setDep('dep-rtlsdr',  data.rtlsdr,   data.rtlsdr   ? 'Detected'   : 'Not detected');
+  if (data.watchdog) renderWatchdog(data.watchdog);
 
   // Sync recording state from server (e.g. after page reload)
   if (data.recording && !isRecording) setRecordingState(true);

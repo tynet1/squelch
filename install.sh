@@ -91,22 +91,41 @@ fi
 # ── Systemd services ──────────────────────────────────────────────────────────
 echo -e "${YELLOW}[6/6] Installing systemd services...${NC}"
 CURRENT_USER=$(whoami)
-OP25_APP="$OP25_DIR/op25/gr-op25-headless/apps"
+# boatbod's apps live in gr-op25_repeater/apps. Squelch runs multi_rx.py with a
+# generated JSON config (config/op25.json) so one dongle can be pinned to the
+# control channel while a second follows voice (see config/sdr.json).
+OP25_APP="$OP25_DIR/op25/gr-op25_repeater/apps"
+if [ ! -f "$OP25_APP/multi_rx.py" ]; then
+    echo -e "${RED}Error: $OP25_APP/multi_rx.py not found — OP25 build layout changed?${NC}"
+    exit 1
+fi
+
+if [ ! -f "$SCRIPT_DIR/config/sdr.json" ]; then
+    # Default: one dongle, first one found. Edit in the web UI (Status → Receivers).
+    cat > "$SCRIPT_DIR/config/sdr.json" <<'EOF'
+{
+  "mode": "single",
+  "sample_rate": 1000000,
+  "control": {"serial": "", "gain": "LNA:39", "ppm": 0.0},
+  "voice":   {"serial": "", "gain": "LNA:39", "ppm": 0.0}
+}
+EOF
+fi
 
 sudo tee /etc/systemd/system/op25.service > /dev/null <<EOF
 [Unit]
-Description=Squelch — OP25 P25 Decoder
+Description=Squelch — OP25 P25 Decoder (multi_rx)
 After=network.target
 Wants=network.target
 
 [Service]
 Type=simple
 User=$CURRENT_USER
-WorkingDirectory=$SCRIPT_DIR/config
-ExecStart=/usr/bin/python3 $OP25_APP/rx.py \\
-    --nocursor -q -d 0 -N 0 -S 1000000 \\
-    --phase2-tdma -T trunk.tsv \\
-    -V -U -w -W 0.0.0.0
+WorkingDirectory=$OP25_APP
+Environment=PYTHONPATH=$SCRIPT_DIR/op25_ext
+# Rebuild config/op25.json from trunk.tsv + sdr.json on every start
+ExecStartPre=/bin/sh -c 'cd $SCRIPT_DIR && $SCRIPT_DIR/venv/bin/python -m server.op25_config'
+ExecStart=/usr/bin/python3 $OP25_APP/multi_rx.py -c $SCRIPT_DIR/config/op25.json -v 1
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
@@ -126,7 +145,7 @@ Wants=op25.service
 Type=simple
 User=$CURRENT_USER
 WorkingDirectory=$SCRIPT_DIR
-ExecStart=$SCRIPT_DIR/venv/bin/uvicorn server.main:app --host 0.0.0.0 --port 8888
+ExecStart=$SCRIPT_DIR/venv/bin/uvicorn server.main:app --host 0.0.0.0 --port 8888 --timeout-graceful-shutdown 3
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
@@ -139,15 +158,21 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl enable op25.service op25-web.service
 
-# ── Sudoers rule (allow web UI to restart services without password) ───────────
+# ── USB reset helper (used by the watchdog when the dongle wedges) ────────────
+sudo install -o root -g root -m 0755 "$SCRIPT_DIR/scripts/squelch-usb-reset" /usr/local/sbin/squelch-usb-reset
+
+# ── Sudoers rule (allow web UI and watchdog to manage OP25 without password) ──
 SUDOERS_FILE="/etc/sudoers.d/op25-web"
+SYSTEMCTL="$(command -v systemctl)"
 sudo tee "$SUDOERS_FILE" > /dev/null <<EOF
-# Allow op25-web service to restart OP25 services via the web UI
-$CURRENT_USER ALL=(ALL) NOPASSWD: /bin/systemctl restart op25
-$CURRENT_USER ALL=(ALL) NOPASSWD: /bin/systemctl restart op25-web
-# Analog listening pauses OP25 to borrow its dongle, then starts it again
-$CURRENT_USER ALL=(ALL) NOPASSWD: /bin/systemctl stop op25, /usr/bin/systemctl stop op25
-$CURRENT_USER ALL=(ALL) NOPASSWD: /bin/systemctl start op25, /usr/bin/systemctl start op25
+# Allow op25-web to restart OP25 services via the web UI, and let its
+# watchdog stop/start OP25 around a USB reset of the P25 dongle.
+# (Analog listening also uses stop/start to borrow the P25 dongle.)
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL restart op25
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL restart op25-web
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL stop op25
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL start op25
+$CURRENT_USER ALL=(ALL) NOPASSWD: /usr/local/sbin/squelch-usb-reset
 EOF
 sudo chmod 440 "$SUDOERS_FILE"
 # Validate the sudoers file before leaving it in place
