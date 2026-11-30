@@ -19,7 +19,11 @@ OP25_DIR="$SCRIPT_DIR/op25"
 
 die() { echo -e "${RED}$*${NC}" >&2; exit 1; }
 
-[ "$(id -u)" -ne 0 ] || die "Run update.sh as your normal user, not with sudo (it asks for sudo when it needs it)."
+# Run as the user the services run as (install.sh writes User=<whoever ran it>).
+UNIT_USER=$(sed -n 's/^User=//p' /etc/systemd/system/op25-web.service 2>/dev/null || true)
+if [ -n "$UNIT_USER" ] && [ "$UNIT_USER" != "$(whoami)" ]; then
+    die "Run update.sh as $UNIT_USER (the user Squelch runs as), without sudo. It asks for sudo when it needs it."
+fi
 [ -d "$SCRIPT_DIR/venv" ] || die "No venv here. This looks like a fresh checkout: run ./install.sh first."
 [ -d "$OP25_DIR/.git" ] || die "No op25/ checkout here. Run ./install.sh first."
 
