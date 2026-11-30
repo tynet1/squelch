@@ -201,6 +201,16 @@ Live systemd status for `op25` and `op25-web` with restart buttons. Dependency c
 
 ---
 
+## Backup
+
+**⚙ → Backup → Download backup** saves everything you set up as one JSON file: saved systems and sites, talkgroups (with your priority and lockout), mute and lockout lists, analog presets, and the dongle setup. **Restore…** loads such a file back (on this box or a new one); restart OP25 afterwards. Your current setup is saved as an automatic copy before a restore replaces it.
+
+Your RadioReference password is **not** in the file; sign in again after restoring on a new box.
+
+Squelch also keeps an automatic copy at most a day old in `config/backups/` (checked hourly, so a box that is off at night still gets one). `SQUELCH_BACKUP_KEEP` (default `14`) sets how many it keeps. Copy that folder off the box now and then if the SD card is the only place your setup lives.
+
+---
+
 ## Talkgroup management
 
 | Action | Effect |

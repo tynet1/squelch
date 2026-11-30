@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -24,6 +24,7 @@ from . import op25_client, op25_config
 from .lists import KINDS, TalkgroupLists
 from .watchdog import Actions, Watchdog, find_rtl_dongles
 from . import analog
+from . import backup
 from .security import RequestGuard
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, WEB_DIR
@@ -118,6 +119,7 @@ async def lifespan(app: FastAPI):
     tasks = [
         asyncio.create_task(_poll_status()),
         asyncio.create_task(watchdog.run()),
+        asyncio.create_task(backup.daily_loop(store)),
     ]
     yield
     for task in tasks:
@@ -818,6 +820,58 @@ async def record_delete(filename: str):
     except OSError as e:
         raise HTTPException(500, f"Could not delete file: {e}")
     return {"ok": True}
+
+
+# ── Settings backup ──────────────────────────────────────────────────────────
+
+@app.get("/api/backup")
+async def backup_download():
+    """Everything you set up, as one JSON file (see server/backup.py)."""
+    data = await asyncio.to_thread(backup.export, store)
+    name = f"squelch-backup-{time.strftime('%Y%m%d-%H%M')}.json"
+    return JSONResponse(data, headers={"Content-Disposition": f'attachment; filename="{name}"',
+                                       "Cache-Control": "no-store"})
+
+
+@app.get("/api/backup/status")
+async def backup_status():
+    return {
+        "dir": str(backup.BACKUP_DIR),
+        "keep": backup.KEEP,
+        "auto": [{"name": p.name, "mtime": p.stat().st_mtime, "size": p.stat().st_size}
+                 for p in backup.list_backups()],
+    }
+
+
+@app.post("/api/backup/restore")
+async def backup_restore(request: Request):
+    body = await request.body()
+    if len(body) > backup.MAX_BYTES:
+        raise HTTPException(413, "Backup file is too large")
+    try:
+        data = json.loads(body)
+    except ValueError:
+        raise HTTPException(400, "Not a Squelch backup file")
+    # Keep a copy of what is being replaced, in case the restore was a mistake.
+    try:
+        await asyncio.to_thread(backup.write_backup, store)
+    except OSError as e:
+        raise HTTPException(507, f"Could not save a copy of the current setup first: {e}")
+    try:
+        counts = await asyncio.to_thread(backup.restore, store, data)
+    except backup.BackupError as e:
+        raise HTTPException(400, str(e))
+    tg_lists.reload()
+    await _broadcast(_lists_message())
+    # Rewrite trunk.tsv / tags for the restored active system.
+    sys_id, site_id = store.get_setting(ACTIVE_SYSTEM), store.get_setting(ACTIVE_SITE)
+    system = store.get_system(int(sys_id)) if sys_id and sys_id.isdigit() else None
+    if system:
+        site = next((s for s in system["sites"] if str(s["id"]) == site_id), None) \
+            or (system["sites"][0] if system["sites"] else None)
+        if site and Store.control_channels(site):
+            write_op25_config(system, site)
+    return {"ok": True, "restored": counts, "created": data.get("created", "")}
 
 
 # ── Static web UI (must be last) ──────────────────────────────────────────────

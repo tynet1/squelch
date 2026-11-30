@@ -719,7 +719,42 @@ function openSheet() {
   configSheet.removeAttribute('aria-hidden');
   loadRRAccount();
   loadSystems();
+  loadBackupStatus();
 }
+
+// ── Backup ──
+const backupStatus = $('backup-status');
+
+async function loadBackupStatus() {
+  try {
+    const s = await api('GET', '/api/backup/status');
+    const latest = s.auto[0];
+    $('backup-auto').textContent = latest
+      ? `Automatic daily copy: last ${new Date(latest.mtime * 1000).toLocaleString()} (keeps ${s.keep} in ${s.dir}). Your RadioReference sign-in is not included.`
+      : 'Automatic daily copy: none yet. Your RadioReference sign-in is not included.';
+  } catch (_) {}
+}
+
+$('backup-file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  if (!confirm(`Replace all saved systems, talkgroups, lists, analog presets and dongle setup with "${file.name}"? Your current setup is kept as an automatic copy first.`)) return;
+  setStatus(backupStatus, '', 'Restoring…');
+  try {
+    const text = await file.text();
+    const r = await fetch('/api/backup/restore', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text,
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.detail || `Restore failed (${r.status})`);
+    setStatus(backupStatus, 'success', 'Restored. Restart OP25 (Status tab) to use it.');
+    loadSystems();
+    loadBackupStatus();
+  } catch (err) {
+    setStatus(backupStatus, 'error', err.message);
+  }
+});
 
 function closeSheet() {
   configSheet.classList.remove('open');
