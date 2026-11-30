@@ -29,7 +29,7 @@ from .calls import CallLog
 from . import alerts
 from .security import RequestGuard
 
-from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, WEB_DIR
+from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
 OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
 
@@ -105,9 +105,17 @@ async def _fetch_op25_status():
         return await op25_client.fetch_update(client, OP25_URL)
 
 
+# Radio unit names (units table), kept in memory for the 1 s status poll.
+_unit_tags: dict[int, str] = store.unit_tags()
+
+
 async def _get_status(client: httpx.AsyncClient, timeout: float = 3.0) -> Optional[dict]:
     """OP25 status in the Monitor tab's shape, or None if OP25 is unreachable."""
-    return op25_client.normalize_update(await op25_client.fetch_update(client, OP25_URL, timeout))
+    status = op25_client.normalize_update(await op25_client.fetch_update(client, OP25_URL, timeout))
+    if status and status.get("src_addr") and not status.get("src_tag"):
+        # OP25 only reads its unit names at start; ours apply at once.
+        status["src_tag"] = _unit_tags.get(int(status["src_addr"]), "")
+    return status
 
 
 def _status_payload(status: Optional[dict]) -> str:
@@ -896,6 +904,7 @@ async def backup_restore(request: Request):
     except backup.BackupError as e:
         raise HTTPException(400, str(e))
     tg_lists.reload()
+    _units_changed()
     await _broadcast(_lists_message())
     # Rewrite trunk.tsv / tags for the restored active system.
     sys_id, site_id = store.get_setting(ACTIVE_SYSTEM), store.get_setting(ACTIVE_SITE)
@@ -936,6 +945,50 @@ async def alerts_test():
                                tags="white_check_mark"):
         raise HTTPException(502, f"Could not reach ntfy: {notifier.last_error}")
     return notifier.settings()
+
+
+# ── Radio unit names ─────────────────────────────────────────────────────────
+
+class UnitName(BaseModel):
+    tag: str
+
+
+def _units_changed() -> None:
+    global _unit_tags
+    _unit_tags = store.unit_tags()
+    # Also give OP25 the names (it reads them when op25 restarts).
+    try:
+        if _unit_tags:
+            lines = [f"{rid}\t{_sanitize_tsv(tag)}" for rid, tag in sorted(_unit_tags.items())]
+            tmp = UNITS_TSV.with_suffix(".tmp")
+            tmp.write_text("\n".join(lines) + "\n")
+            tmp.replace(UNITS_TSV)
+        else:
+            UNITS_TSV.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"units: could not write {UNITS_TSV}: {e}", flush=True)
+
+
+@app.get("/api/units")
+async def units_list():
+    return store.list_units()
+
+
+@app.put("/api/units/{rid}")
+async def unit_set(rid: int, body: UnitName):
+    if not 1 <= rid <= 0xFFFFFF:
+        raise HTTPException(400, "Unit IDs are 1 to 16777215")
+    tag = _sanitize_tsv(body.tag)[:40]
+    store.set_unit(rid, tag)
+    _units_changed()
+    return {"rid": rid, "tag": tag}
+
+
+@app.delete("/api/units/{rid}")
+async def unit_delete(rid: int):
+    store.set_unit(rid, "")
+    _units_changed()
+    return {"ok": True}
 
 
 # ── Call log ─────────────────────────────────────────────────────────────────

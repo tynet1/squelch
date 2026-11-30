@@ -31,5 +31,7 @@ SDR_JSON       = CONFIG_DIR / "sdr.json"
 TRUNK_TSV      = CONFIG_DIR / "trunk.tsv"
 OP25_JSON      = CONFIG_DIR / "op25.json"
 ANALOG_JSON    = CONFIG_DIR / "analog.json"
+# Radio unit names for OP25 (rid_tags_file), written from the units table.
+UNITS_TSV      = CONFIG_DIR / "squelch_units.tsv"
 # Present only while analog listening has stopped OP25 to borrow its dongle.
 ANALOG_MARKER  = CONFIG_DIR / ".analog_active"

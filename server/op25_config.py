@@ -24,7 +24,7 @@ import json
 import sys
 from pathlib import Path
 
-from .paths import CONFIG_DIR, OP25_JSON, ROOT, SDR_JSON, TRUNK_TSV  # noqa: F401
+from .paths import CONFIG_DIR, OP25_JSON, ROOT, SDR_JSON, TRUNK_TSV, UNITS_TSV  # noqa: F401
 
 HTTP_PORT   = 8080     # OP25 http terminal (Squelch's server talks to this)
 AUDIO_PORT  = 23456    # OP25 voice audio out (UDP, s16le 8 kHz)
@@ -152,6 +152,9 @@ def load_trunk(path: Path = TRUNK_TSV) -> dict:
         "tgid_tags_file": config_file(get("tgid tags file")),
         "whitelist": config_file(get("whitelist")),
         "blacklist": config_file(get("blacklist")),
+        # Unit names Squelch keeps (⚙ unit names), next to trunk.tsv.
+        "rid_tags_file": str((path.parent / UNITS_TSV.name).resolve())
+                         if (path.parent / UNITS_TSV.name).exists() else "",
     }
 
 
@@ -230,7 +233,7 @@ def build_op25_config(system: dict, sdr: dict) -> dict:
         "whitelist": system.get("whitelist", ""),
         "blacklist": system.get("blacklist", ""),
         "tgid_tags_file": system.get("tgid_tags_file", ""),
-        "rid_tags_file": "",
+        "rid_tags_file": system.get("rid_tags_file", ""),
         "crypt_behavior": 2,
     }
 

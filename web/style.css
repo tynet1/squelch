@@ -1323,3 +1323,10 @@ select.config-input { width: auto; min-width: 96px; }
   color: #60a5fa;
 }
 .alert-btn { flex: 1; height: 44px; }
+
+/* ── Radio unit names ─────────────────────────────────────────────────────── */
+.meta-item.nameable { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.call-unit {
+  background: none; border: 0; padding: 0; font: inherit; color: inherit;
+  cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px;
+}
