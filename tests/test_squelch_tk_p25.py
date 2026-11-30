@@ -31,9 +31,10 @@ def tk():
     return squelch_tk_p25
 
 
-def make_rx(tk, dual=True):
+def make_rx(tk, dual=True, tags_file=""):
     from server import op25_config as oc
-    system = {"name": "Test", "control_channels": ["851.0125"], "nac": "0x293", "wacn": "0", "sysid": "0"}
+    system = {"name": "Test", "control_channels": ["851.0125"], "nac": "0x293", "wacn": "0", "sysid": "0",
+              "tgid_tags_file": tags_file}
     sdr = oc.normalize_sdr({"mode": "dual" if dual else "single",
                             "control": {"serial": "C"}, "voice": {"serial": "V"}})
     cfg = oc.build_op25_config(system, sdr)
@@ -110,3 +111,34 @@ def test_check_flags_renamed_internals(tk):
     assert any("p25_system is missing" in p for p in problems)
     assert any("p25_receiver.tune_cc is missing" in p for p in problems)
     assert any("rx_ctl.add_receiver" in p for p in problems)
+
+
+def test_priority_preempts_in_dual_mode(tk, tmp_path):
+    """Upstream preempts for a lower priority number; the pinned control
+    receiver keeps the grants coming while the voice receiver is busy."""
+    tags = tmp_path / "tags.tsv"
+    tags.write_text("100\tRoutine\t5\n200\tFire Dispatch\t1\n")
+    ctl, _ = make_rx(tk, tags_file=str(tags))
+    rx_cc, rx_v = ctl.systems["Test"]["receivers"]
+    grant(ctl, 100, 852_000_000)
+    assert rx_v.current_tgid == 100
+    grant(ctl, 200, 853_000_000)
+    assert rx_v.current_tgid == 200        # jumped to the priority-1 call
+    assert ctl.systems["Test"]["system"].cc_msgq_id == 0
+
+
+def test_reload_rereads_priorities(tk, tmp_path):
+    tags = tmp_path / "tags.tsv"
+    tags.write_text("100\tRoutine\t3\n200\tOther\t3\n")
+    ctl, _ = make_rx(tk, tags_file=str(tags))
+    system = ctl.systems["Test"]["system"]
+    rx_cc, rx_v = ctl.systems["Test"]["receivers"]
+    grant(ctl, 100, 852_000_000)
+    grant(ctl, 200, 853_000_000)
+    assert rx_v.current_tgid == 100        # same priority: no preempt
+
+    tags.write_text("100\tRoutine\t3\n200\tNow urgent\t1\n")
+    rx_v.ui_command("reload", 0, time.time())
+    assert system.talkgroups[200]["prio"] == 1 and system.talkgroups[200]["tag"] == "Now urgent"
+    grant(ctl, 200, 853_000_000)
+    assert rx_v.current_tgid == 200

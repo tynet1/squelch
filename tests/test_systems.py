@@ -174,3 +174,24 @@ def test_manual_entry_is_saved_and_nac_is_hex(app):
     assert len(app.get("/api/systems").json()) == 1
 
     assert app.post("/api/config", json={"name": "X", "control_channels": ["abc"]}).status_code == 400
+
+
+def test_set_priority_rewrites_tags_and_reloads(app, monkeypatch):
+    assert app.put("/api/talkgroups/100/priority", json={"priority": 1}).status_code == 400   # no system yet
+    app.post("/api/rr/account", json={"username": "u", "password": "right", "app_key": "k"})
+    sid = app.post("/api/rr/import", json={"system": "6643"}).json()["id"]
+    app.post(f"/api/systems/{sid}/activate", json={})
+    sent = []
+
+    async def fake_command(client, command, arg1=0):
+        sent.append(command)
+    monkeypatch.setattr(app.main, "_op25_command", fake_command)
+
+    r = app.put("/api/talkgroups/200/priority", json={"priority": 1})
+    assert r.status_code == 200 and r.json()["applied_now"]
+    assert sent == ["reload"]
+    tags = (app.dir / "squelch_tags.tsv").read_text().splitlines()
+    assert "200\tPD Tac\t1" in tags
+    assert {t["tgid"]: t["priority"] for t in app.get("/api/talkgroups").json()}[200] == 1
+    assert app.put("/api/talkgroups/999/priority", json={"priority": 1}).status_code == 404
+    assert app.put("/api/talkgroups/200/priority", json={"priority": 0}).status_code == 400

@@ -125,6 +125,21 @@ function toggleMute(tgid, tag) {
   setListEntry('mute', tgid, tag, !muteList.has(tgid));
 }
 
+// Priority 1 (highest) .. 9. With two dongles, OP25 leaves a call to take a
+// waiting talkgroup with a lower number.
+async function setPriority(tgid, current) {
+  const v = prompt(`Priority for talkgroup ${tgid}: 1 = highest, 9 = lowest (default 3).\n` +
+                   'With two dongles, Squelch jumps from a call to a waiting talkgroup with a lower number.', current);
+  if (v === null) return;
+  const priority = Number(v);
+  if (!Number.isInteger(priority) || priority < 1 || priority > 9) return alert('Use a number from 1 to 9');
+  try {
+    const r = await api('PUT', `/api/talkgroups/${tgid}/priority`, { priority });
+    if (!r.applied_now) groupsMeta.textContent = 'Saved. OP25 will use it after it restarts.';
+  } catch (e) { alert(e.message); }
+  refreshTgList();
+}
+
 function toggleAlert(tgid, tag) {
   tgid = Number(tgid);
   setListEntry('alert', tgid, tag, !alertList.has(tgid));
@@ -1330,6 +1345,9 @@ function renderTgList() {
         <span class="tg-tgid">${escapeHtml(tg.tgid)}</span>
         <span class="tg-name">${escapeHtml(tg.tag || 'Unknown')}</span>
         <div class="tg-actions">
+          <button class="tg-action-btn tg-prio-btn${(tg.priority ?? 3) < 3 ? ' prio-high' : ''}"
+            data-tgid="${escapeHtml(tg.tgid)}" data-prio="${escapeHtml(tg.priority ?? 3)}"
+            title="Priority (1 = highest)">P${escapeHtml(tg.priority ?? 3)}</button>
           <button class="tg-action-btn tg-alert-btn${alerting ? ' alert-on' : ''}"
             data-tgid="${escapeHtml(tg.tgid)}" data-tag="${escapeHtml(tg.tag || '')}"
             title="${alerting ? 'Stop alerts' : 'Alert me when active'}">
@@ -1353,6 +1371,13 @@ function renderTgList() {
     btn.addEventListener('click', e => {
       e.stopPropagation();
       toggleMute(btn.dataset.tgid, btn.dataset.tag);
+    });
+  });
+
+  tgListEl.querySelectorAll('.tg-prio-btn').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      setPriority(btn.dataset.tgid, btn.dataset.prio);
     });
   });
 
