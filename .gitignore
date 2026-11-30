@@ -13,3 +13,4 @@ config/rr_account.json
 config/rr_account.tmp
 config/squelch_tags.tsv
 config/squelch_blacklist.tsv
+config/lists.json
