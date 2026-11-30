@@ -30,6 +30,26 @@ const muteList    = new Map();
 const lockoutList = new Map();
 let listsMigrated = false;
 
+// Lock screen / Control Center "now playing": the talkgroup on the air.
+let p25NowPlaying = { title: 'Squelch', artist: 'Live scanner audio' };
+let nowPlayingKey = '';
+function setNowPlaying(title, artist) {
+  if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
+  const key = `${title}\n${artist}`;
+  if (key === nowPlayingKey) return;      // iOS redraws the lock screen on every set
+  nowPlayingKey = key;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title, artist, album: 'Squelch',
+      artwork: [
+        { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+        { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+      ],
+    });
+  } catch (_) {}
+}
+window.setNowPlaying = setNowPlaying;
+
 function isMuted(tgid)     { return muteList.has(Number(tgid)); }
 function isLockedOut(tgid) { return lockoutList.has(Number(tgid)); }
 
@@ -305,6 +325,11 @@ function updateStatus(s) {
     $('mute-tg-btn').style.display = 'none';
   }
   applyCurrentMute();
+  p25NowPlaying = tgid && tgid !== 0
+    ? { title: tgTag || `Talkgroup ${tgid}`,
+        artist: [isMuted(tgid) ? 'Muted' : '', systemName.textContent, `TG ${tgid}`].filter(Boolean).join(' · ') }
+    : { title: 'Scanning', artist: systemName.textContent || 'Squelch' };
+  if (wantAudio) setNowPlaying(p25NowPlaying.title, p25NowPlaying.artist);
 
   // Frequency
   if (s.du_freq || s.freq) {
@@ -490,6 +515,7 @@ playBtn.addEventListener('click', () => {
 
 function startAudio() {
   wantAudio = true;
+  setNowPlaying(p25NowPlaying.title, p25NowPlaying.artist);
   audioAttempt = 0;
   setPlayingState(true);
   connectAudio();
@@ -615,7 +641,7 @@ document.addEventListener('visibilitychange', () => {
 // Lock-screen / Control Center buttons
 if ('mediaSession' in navigator) {
   try {
-    navigator.mediaSession.metadata = new MediaMetadata({ title: 'Squelch', artist: 'Live scanner audio' });
+    setNowPlaying('Squelch', 'Live scanner audio');
     navigator.mediaSession.setActionHandler('play',  () => { if (!wantAudio) startAudio(); });
     navigator.mediaSession.setActionHandler('pause', () => { if (wantAudio) stopAudio(); });
     navigator.mediaSession.setActionHandler('stop',  () => { if (wantAudio) stopAudio(); });

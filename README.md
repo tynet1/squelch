@@ -159,6 +159,9 @@ RTL-SDR(s)
 
 ## UI
 
+### Home screen (iPad / iPhone)
+Open Squelch in Safari, tap **Share → Add to Home Screen**. It then opens full screen like an app, with its own icon. While audio plays, the lock screen and Control Center show the talkgroup on the air (or the analog frequency), with play/pause.
+
 ### Monitor tab
 Live call display with talkgroup ID, name, frequency, source unit, NAC, and RSSI bar. Tap the speaker icon to mute the current TG. HOLD / SKIP / LOCKOUT / SCAN controls. Recent calls list — tap any entry to hold it, tap the speaker to mute it.
 
