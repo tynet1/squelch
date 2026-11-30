@@ -172,6 +172,10 @@ function connectWS() {
         renderWatchdog(status);
         return;
       }
+      if (status.type === 'call') {
+        window.onCallLogged?.(status);
+        return;
+      }
       if (status.type === 'lists') {
         applyLists(status);
       } else if (status.error) {
@@ -514,6 +518,7 @@ playBtn.addEventListener('click', () => {
 });
 
 function startAudio() {
+  window.stopCallReplay?.();
   wantAudio = true;
   setNowPlaying(p25NowPlaying.title, p25NowPlaying.artist);
   audioAttempt = 0;

@@ -1,0 +1,192 @@
+"""Call log: cutting the shared stream into one file per call."""
+import asyncio
+import time
+
+import pytest
+
+from server.calls import CallLog
+from server.store import Store
+
+
+class FakeHub:
+    def __init__(self):
+        self.last_upstream_byte = None
+        self.muted_now = False
+
+    def subscribe(self):
+        return asyncio.Queue()
+
+    def unsubscribe(self, q):
+        pass
+
+
+class Harness:
+    """Drives CallLog.step with a fake clock and a fake OP25 status."""
+
+    def __init__(self, tmp_path, **kw):
+        self.store = Store(tmp_path / "squelch.db")
+        self.hub = FakeHub()
+        self.now = 1000.0
+        self.status = None            # (taken_at, info)
+        self.logged = []
+        self.log = CallLog(self.store, self.hub, tmp_path / "calls", self.info,
+                           self.logged.append, enabled=True, disk_free=lambda p: 10**12, **kw)
+
+    def info(self, since):
+        if self.status and self.status[0] >= since:
+            return self.status[1]
+        return None
+
+    def run(self, coro):
+        return asyncio.run(coro)
+
+    def tick(self, seconds=0.5, voice=True, chunk=b"x" * 100, tg=None):
+        self.now += seconds
+        if voice:
+            self.hub.last_upstream_byte = self.now
+        if tg is not None:
+            self.status = (self.now, {"tgid": tg, "tag": f"TG{tg}", "system": "County",
+                                      "src": 4455, "freq": 851e6})
+        asyncio.run(self.log.step(chunk, self.now))
+
+
+@pytest.fixture
+def h(tmp_path, monkeypatch):
+    harness = Harness(tmp_path)
+    monkeypatch.setattr(time, "monotonic", lambda: harness.now)
+    return harness
+
+
+def test_one_call_one_file(h, tmp_path):
+    h.tick(tg=None)          # voice starts before the status poll catches up
+    h.tick(tg=100)
+    for _ in range(4):
+        h.tick()
+    assert h.log.current is not None
+    for _ in range(5):
+        h.tick(voice=False)
+    assert h.log.current is None
+    [call] = h.store.list_calls()
+    assert call["tgid"] == 100 and call["tag"] == "TG100" and call["src"] == 4455
+    assert call["duration"] == pytest.approx(2.5)
+    path = h.log.path_of(call)
+    assert path.exists() and path.stat().st_size == call["size"] > 0
+    assert h.logged and h.logged[0]["id"] == call["id"]
+
+
+def test_stale_status_is_not_used(h):
+    h.status = (h.now - 5, {"tgid": 999, "tag": "old"})
+    h.tick()
+    h.tick(tg=200)
+    for _ in range(5):
+        h.tick(voice=False)
+    assert [c["tgid"] for c in h.store.list_calls()] == [200]
+
+
+def test_talkgroup_change_without_gap_splits(h):
+    h.tick(tg=100)
+    h.tick()
+    h.tick(tg=200)
+    h.tick()
+    for _ in range(5):
+        h.tick(voice=False)
+    assert sorted(c["tgid"] for c in h.store.list_calls()) == [100, 200]
+
+
+def test_muted_call_logged_without_audio(h):
+    h.hub.muted_now = True
+    h.tick(tg=300)
+    h.tick()
+    for _ in range(5):
+        h.tick(voice=False)
+    [call] = h.store.list_calls()
+    assert call["muted"] == 1 and call["file"] is None
+
+
+def test_audio_off_still_logs(h):
+    h.log.save_audio = False
+    h.tick(tg=100)
+    for _ in range(5):
+        h.tick(voice=False)
+    [call] = h.store.list_calls()
+    assert call["file"] is None
+
+
+def test_blip_without_talkgroup_is_dropped(h):
+    h.tick()
+    for _ in range(5):
+        h.tick(voice=False)
+    assert h.store.list_calls() == []
+
+
+def test_long_call_is_split(tmp_path, monkeypatch):
+    h = Harness(tmp_path, max_call=3.0)
+    monkeypatch.setattr(time, "monotonic", lambda: h.now)
+    h.tick(tg=100)
+    for _ in range(8):
+        h.tick()
+    for _ in range(5):
+        h.tick(voice=False)
+    calls = h.store.list_calls()
+    assert len(calls) == 2 and all(c["tgid"] == 100 for c in calls)
+
+
+def test_prune_keeps_starred(h):
+    for tg in (1, 2, 3):
+        h.tick(tg=tg)
+        h.tick()
+        for _ in range(5):
+            h.tick(voice=False)
+    calls = h.store.list_calls()
+    starred = calls[-1]                                 # the oldest
+    h.store.set_call_keep(starred["id"], True)
+    h.log.keep_bytes = 0
+    h.log.prune()
+    left = {c["id"]: c for c in h.store.list_calls()}
+    assert left[starred["id"]]["file"] and h.log.path_of(left[starred["id"]]).exists()
+    assert all(c["file"] is None for i, c in left.items() if i != starred["id"])
+    # and age: everything unstarred older than keep_days goes
+    h.log.keep_days = -1
+    h.log.prune()
+    assert [c["id"] for c in h.store.list_calls()] == [starred["id"]]
+
+
+def test_search(tmp_path):
+    s = Store(tmp_path / "squelch.db")
+    s.add_call(started=1, tgid=100, tag="FD Dispatch")
+    s.add_call(started=2, tgid=200, tag="PD Tac", src=7788)
+    assert [c["tgid"] for c in s.list_calls(q="dispatch")] == [100]
+    assert [c["tgid"] for c in s.list_calls(q="778")] == [200]
+    assert [c["tgid"] for c in s.list_calls(tgid=100)] == [100]
+    assert [c["tgid"] for c in s.list_calls(before=2)] == [100]
+
+
+def test_api(tmp_path, monkeypatch):
+    import importlib
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("SQUELCH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("SQUELCH_RECORDINGS_DIR", str(tmp_path / "rec"))
+    import server.paths as paths
+    importlib.reload(paths)
+    import server.main as main
+    main = importlib.reload(main)
+    try:
+        with TestClient(main.app) as c:
+            f = tmp_path / "rec" / "calls" / "2026-11-30" / "a.mp3"
+            f.parent.mkdir(parents=True)
+            f.write_bytes(b"ID3fake")
+            cid = main.store.add_call(started=time.time(), duration=3, tgid=100, tag="FD",
+                                      file="2026-11-30/a.mp3", size=7)
+            [row] = c.get("/api/calls").json()
+            assert row["id"] == cid
+            assert c.get(f"/api/calls/{cid}/audio").content == b"ID3fake"
+            assert c.patch(f"/api/calls/{cid}", json={"keep": True}).json()["keep"] == 1
+            assert c.put("/api/calls/settings", json={"save_audio": False}).json()["save_audio"] is False
+            assert c.delete(f"/api/calls/{cid}").status_code == 200
+            assert not f.exists()
+            assert c.get(f"/api/calls/{cid}/audio").status_code == 404
+            # a crafted file path can't escape the calls folder
+            bad = main.store.add_call(started=1, tgid=1, file="../../squelch.db", size=1)
+            assert c.get(f"/api/calls/{bad}/audio").status_code == 404
+    finally:
+        importlib.reload(paths)

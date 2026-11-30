@@ -117,6 +117,7 @@
     }
     const f = Number(el.freqIn.value);
     window.setNowPlaying?.(f ? `${f.toFixed(4)} MHz` : 'Analog', `Analog ${el.mode.value.toUpperCase()}`);
+    window.stopCallReplay?.();
     el.audio.src = `/stream/analog?t=${Date.now()}`;
     el.audio.load();
     const p = el.audio.play();
