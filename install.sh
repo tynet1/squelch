@@ -145,6 +145,9 @@ sudo tee "$SUDOERS_FILE" > /dev/null <<EOF
 # Allow op25-web service to restart OP25 services via the web UI
 $CURRENT_USER ALL=(ALL) NOPASSWD: /bin/systemctl restart op25
 $CURRENT_USER ALL=(ALL) NOPASSWD: /bin/systemctl restart op25-web
+# Analog listening pauses OP25 to borrow its dongle, then starts it again
+$CURRENT_USER ALL=(ALL) NOPASSWD: /bin/systemctl stop op25, /usr/bin/systemctl stop op25
+$CURRENT_USER ALL=(ALL) NOPASSWD: /bin/systemctl start op25, /usr/bin/systemctl start op25
 EOF
 sudo chmod 440 "$SUDOERS_FILE"
 # Validate the sudoers file before leaving it in place

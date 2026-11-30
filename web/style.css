@@ -1023,6 +1023,77 @@ header {
 .save-status.success { color: var(--accent); }
 .save-status.error   { color: var(--danger); }
 
+/* ── Analog page ─────────────────────────────────────────────────────────────── */
+.analog-page { padding-bottom: 24px; }
+
+.an-tuner {
+  padding: 24px 20px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.an-freq {
+  font-size: 36px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+.an-unit { font-size: 14px; color: var(--text-dim); align-self: flex-end; padding-bottom: 6px; }
+.an-mode {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--blue);
+}
+.rssi-label.an-error { color: var(--danger); }
+
+.an-form { padding: 8px 20px 16px; border-bottom: 1px solid var(--border); }
+.an-row { display: flex; gap: 12px; margin-top: 12px; align-items: flex-end; }
+.an-field { min-width: 0; }
+.an-grow { flex: 1; }
+.an-freq-input { font-size: 20px; font-variant-numeric: tabular-nums; }
+.an-gain { width: 90px; }
+select.config-input { width: auto; min-width: 96px; }
+.an-slider { width: 100%; accent-color: var(--accent); height: 44px; }
+
+.an-buttons {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr;
+  gap: 10px;
+  margin-top: 16px;
+}
+.an-save-form { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+.an-save-form[hidden] { display: none; }
+.an-save-form .config-input { flex: 1 1 140px; }
+.an-save-form .rr-fetch-btn { height: 46px; }
+
+.an-group {
+  padding: 10px 20px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--blue);
+  list-style: none;
+}
+.an-preset .call-tgid { min-width: 84px; font-variant-numeric: tabular-nums; }
+.an-del { color: var(--text-dim); font-size: 14px; }
+
+.an-settings { margin-top: 8px; }
+.an-settings summary { cursor: pointer; list-style: none; position: static; }
+.an-settings summary::-webkit-details-marker { display: none; }
+.an-settings summary::after { content: " ▸"; }
+.an-settings[open] summary::after { content: " ▾"; }
+.an-settings-body { padding: 0 20px 8px; }
+.an-toggle {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  margin-top: 16px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.an-toggle input { width: 22px; height: 22px; accent-color: var(--accent); flex-shrink: 0; margin-top: 1px; }
+.an-toggle small { color: var(--text-dim); font-size: 12px; }
+
 /* ── iPad / tablet optimizations ───────────────────────────────────────────── */
 @media (min-width: 768px) {
   body {

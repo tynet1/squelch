@@ -18,6 +18,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from server import analog
+
 OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
 WEB_DIR        = Path(__file__).parent.parent / "web"
 RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
@@ -33,6 +35,7 @@ _rec_lock   = asyncio.Lock()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await analog.recover_after_crash()
     task = asyncio.create_task(_broadcast_status())
     yield
     task.cancel()
@@ -40,10 +43,12 @@ async def lifespan(app: FastAPI):
         await task
     except asyncio.CancelledError:
         pass
+    await analog.tuner.stop()   # give a borrowed dongle back to OP25
 
 
 # TODO: add token auth middleware if ever exposed beyond a private Tailscale network
 app = FastAPI(title="Squelch", lifespan=lifespan)
+app.include_router(analog.router)
 
 
 async def _broadcast_status():
