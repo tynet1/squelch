@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            server/requirements.txt
+            requirements-dev.txt
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Fetch the pinned OP25 source (for the squelch_tk_p25 tests)
+        run: |
+          ref=$(sed -n 's/^OP25_REF="\${OP25_REF:-\([0-9a-f]*\)}"$/\1/p' install.sh)
+          test -n "$ref"
+          git init -q op25 && git -C op25 fetch -q --depth 1 https://github.com/boatbod/op25.git "$ref"
+          git -C op25 checkout -q FETCH_HEAD
+      - run: pip install -r server/requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -q -rs
+      - run: bash -n install.sh
+      - run: for f in web/*.js; do node --check "$f"; done
