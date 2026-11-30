@@ -133,7 +133,7 @@ def configured_serials(sdr_json: Path) -> list[str]:
         return [s.strip() for s in env.split(",") if s.strip()]
     try:
         from .op25_config import owned_serials   # the two-SDR config module, when present
-        return [s for s in owned_serials() if s]
+        return [s for s in owned_serials(sdr_json) if s]
     except Exception:
         pass
     try:
