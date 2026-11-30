@@ -370,6 +370,19 @@
   <!-- ── CALLS page ───────────────────────────────────────────────────────── -->
   <main id="page-calls" class="page">
     <div class="groups-page">
+      <div class="calls-views" role="tablist">
+        <button class="calls-view active" data-view="log" role="tab">Log</button>
+        <button class="calls-view" data-view="activity" role="tab">Activity</button>
+      </div>
+      <div class="calls-activity" id="calls-activity" hidden>
+        <div class="calls-views calls-range">
+          <button class="calls-view active" data-days="1">Last 24 hours</button>
+          <button class="calls-view" data-days="7">Last 7 days</button>
+        </div>
+        <div class="groups-meta" id="activity-meta"></div>
+        <ul class="tg-list" id="activity-list"></ul>
+      </div>
+      <div class="calls-log" id="calls-log">
       <div class="groups-search-wrap calls-toolbar">
         <input id="calls-search" class="groups-search" type="search"
           placeholder="Search name, TGID or unit…"
@@ -382,6 +395,7 @@
         <li class="call-item-empty">Loading calls…</li>
       </ul>
       <button class="calls-more" id="calls-more" hidden>Load older calls</button>
+      </div>
       <div class="calls-footer">
         <label class="calls-toggle"><input type="checkbox" id="calls-save-audio" /> Save call audio</label>
         <div class="config-hint" id="calls-usage"></div>

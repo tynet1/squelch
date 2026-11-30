@@ -1334,3 +1334,23 @@ select.config-input { width: auto; min-width: 96px; }
 /* ── Talkgroup priority ───────────────────────────────────────────────────── */
 .tg-prio-btn { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .tg-prio-btn.prio-high { color: #f87171; border-color: #f87171; background: rgba(248,113,113,0.1); }
+
+/* ── Calls: Log / Activity ────────────────────────────────────────────────── */
+.calls-views { display: flex; gap: 6px; padding: 12px 16px 0; flex-shrink: 0; }
+.calls-view {
+  flex: 1; padding: 8px; border-radius: 8px; font: inherit; font-size: 13px; font-weight: 600;
+  border: 1px solid var(--border); background: var(--surface2); color: var(--text-dim); cursor: pointer;
+}
+.calls-view.active { color: var(--accent); border-color: var(--accent); background: var(--accent-dim); }
+.calls-range { padding-top: 8px; padding-bottom: 8px; }
+.calls-range .calls-view { font-size: 12px; padding: 6px; }
+.calls-log, .calls-activity { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.calls-log[hidden], .calls-activity[hidden] { display: none; }
+.act-row { align-items: flex-start; }
+.act-name { cursor: default; }
+.act-bars { display: flex; align-items: flex-end; gap: 2px; height: 28px; margin-top: 6px; }
+.act-bar {
+  flex: 1; min-width: 2px; background: var(--accent); border-radius: 2px 2px 0 0; opacity: 0.85;
+  box-shadow: 0 1px 0 var(--border);
+}
+.act-row .tg-action-btn { width: auto; padding: 0 10px; font-size: 12px; }
