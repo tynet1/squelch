@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Write op25.service, op25-web.service, the USB reset helper and the sudoers
+# rule. Shared by install.sh and update.sh so both write the same units.
+# Usage: scripts/install-services.sh   (run as the user Squelch runs as)
+set -e
+
+RED='\033[0;31m'
+NC='\033[0m'
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OP25_DIR="$SCRIPT_DIR/op25"
+
+CURRENT_USER=$(whoami)
+# boatbod's apps live in gr-op25_repeater/apps. Squelch runs multi_rx.py with a
+# generated JSON config (config/op25.json) so one dongle can be pinned to the
+# control channel while a second follows voice (see config/sdr.json).
+OP25_APP="$OP25_DIR/op25/gr-op25_repeater/apps"
+if [ ! -f "$OP25_APP/multi_rx.py" ]; then
+    echo -e "${RED}Error: $OP25_APP/multi_rx.py not found — OP25 build layout changed?${NC}"
+    exit 1
+fi
+
+
+sudo tee /etc/systemd/system/op25.service > /dev/null <<EOF
+[Unit]
+Description=Squelch — OP25 P25 Decoder (multi_rx)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=$CURRENT_USER
+WorkingDirectory=$OP25_APP
+Environment=PYTHONPATH=$SCRIPT_DIR/op25_ext
+Environment=SQUELCH_CONFIG_DIR=$SCRIPT_DIR/config
+EnvironmentFile=-$SCRIPT_DIR/squelch.env
+# Rebuild op25.json from trunk.tsv + sdr.json on every start
+ExecStartPre=/bin/sh -c 'cd $SCRIPT_DIR && $SCRIPT_DIR/venv/bin/python -m server.op25_config'
+ExecStart=/usr/bin/python3 $OP25_APP/multi_rx.py -c \${SQUELCH_CONFIG_DIR}/op25.json -v 1
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo tee /etc/systemd/system/op25-web.service > /dev/null <<EOF
+[Unit]
+Description=Squelch — Web Remote UI
+After=network.target op25.service
+Wants=op25.service
+
+[Service]
+Type=simple
+User=$CURRENT_USER
+WorkingDirectory=$SCRIPT_DIR
+Environment=SQUELCH_CONFIG_DIR=$SCRIPT_DIR/config
+Environment=SQUELCH_BIND=127.0.0.1
+Environment=SQUELCH_PORT=8888
+EnvironmentFile=-$SCRIPT_DIR/squelch.env
+# Localhost only: reach it through tailscale serve (see README).
+ExecStart=$SCRIPT_DIR/venv/bin/uvicorn server.main:app --host \${SQUELCH_BIND} --port \${SQUELCH_PORT} --timeout-graceful-shutdown 3
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable op25.service op25-web.service
+
+# ── USB reset helper (used by the watchdog when the dongle wedges) ────────────
+sudo install -o root -g root -m 0755 "$SCRIPT_DIR/scripts/squelch-usb-reset" /usr/local/sbin/squelch-usb-reset
+
+# ── Sudoers rule (allow web UI and watchdog to manage OP25 without password) ──
+SUDOERS_FILE="/etc/sudoers.d/op25-web"
+SYSTEMCTL="$(command -v systemctl)"
+sudo tee "$SUDOERS_FILE" > /dev/null <<EOF
+# Allow op25-web to restart OP25 services via the web UI, and let its
+# watchdog stop/start OP25 around a USB reset of the P25 dongle.
+# (Analog listening also uses stop/start to borrow the P25 dongle.)
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL restart op25
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL restart op25-web
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL stop op25
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL start op25
+$CURRENT_USER ALL=(ALL) NOPASSWD: /usr/local/sbin/squelch-usb-reset
+EOF
+sudo chmod 440 "$SUDOERS_FILE"
+# Validate the sudoers file before leaving it in place
+if ! sudo visudo -c -f "$SUDOERS_FILE" 2>/dev/null; then
+    echo -e "${RED}Warning: sudoers file failed validation — removing it.${NC}"
+    sudo rm -f "$SUDOERS_FILE"
+fi
+
