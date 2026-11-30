@@ -1,5 +1,19 @@
 'use strict';
 
+// ── LAN mode sign-in ──────────────────────────────────────────────────────────
+// On the go box's own Wi-Fi (LAN mode) the server answers 401 with
+// X-Squelch-Login once a sign-in expires; send the browser to the sign-in page.
+function goToSignIn() {
+  const next = location.pathname + location.search;
+  location.href = '/login?next=' + encodeURIComponent(next);
+}
+const _fetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const r = await _fetch(...args);
+  if (r.status === 401 && r.headers.get('X-Squelch-Login')) goToSignIn();
+  return r;
+};
+
 // ── State ─────────────────────────────────────────────────────────────────────
 const MAX_RECENT = 50;
 const recentCalls = [];
@@ -153,6 +167,8 @@ function connectWS() {
     clearInterval(_wsPingInterval);   // prevent interval stacking on reconnect
     _wsPingInterval = null;
     setConnectionState('disconnected');
+    // A refused upgrade looks like any other drop; ask whether we're signed out.
+    fetch('/login/status').catch(() => {});
     wsReconnectTimer = setTimeout(connectWS, 3000);
   };
 }
