@@ -112,28 +112,50 @@ def owned_serials(path: Path = SDR_JSON) -> list[str]:
 # ── trunk.tsv ─────────────────────────────────────────────────────────────────
 
 def load_trunk(path: Path = TRUNK_TSV) -> dict:
-    """Read the first system row of an OP25 trunk.tsv."""
+    """Read the first system row of an OP25 trunk.tsv.
+
+    Accepts both the quoted boatbod format Squelch writes from its saved
+    systems ("Sysname", "Modulation", "TGID Tags File", ...) and the older
+    unquoted one ("Sys Name", "WACN", "SYSID", ...).
+    """
     try:
         text = path.read_text()
     except FileNotFoundError:
-        raise ConfigError(f"{path} not found; save a system in the web UI first")
-    rows = [r for r in csv.reader(text.splitlines(), delimiter="\t") if any(c.strip() for c in r)]
+        raise ConfigError(f"{path} not found; pick a system in the web UI first")
+    rows = [r for r in csv.reader(text.splitlines(), delimiter="\t", quotechar='"')
+            if any(c.strip() for c in r)]
     if len(rows) < 2:
         raise ConfigError(f"{path} has no system row")
     hdr = [h.strip().lower() for h in rows[0]]
-    row = rows[1] + [""] * (len(hdr) - len(rows[1]))
-    get = lambda name, default="": (row[hdr.index(name)].strip() if name in hdr else default) or default
+    row = rows[1] + [""] * max(0, len(hdr) - len(rows[1]))
+
+    def get(*names, default=""):
+        for n in names:
+            if n in hdr and row[hdr.index(n)].strip():
+                return row[hdr.index(n)].strip()
+        return default
+
+    def config_file(name: str) -> str:
+        # multi_rx runs from the OP25 apps dir, so make side files absolute
+        if not name:
+            return ""
+        p = Path(name)
+        return str(p if p.is_absolute() else path.parent / p)
+
     ccs = [f.strip() for f in get("control channel list").split(",") if f.strip()]
     if not ccs:
         raise ConfigError("trunk.tsv has no control channels")
+    modulation = get("modulation", default="cqpsk").lower()
     return {
-        "name": get("sys name", "P25 System"),
+        "name": get("sysname", "sys name", default="P25 System"),
         "control_channels": ccs,
-        "nac": get("nac", "0"),
-        "wacn": get("wacn", "0"),
-        "sysid": get("sysid", "0"),
-        "whitelist": get("whitelist"),
-        "blacklist": get("blacklist"),
+        "nac": get("nac", default="0"),
+        "wacn": get("wacn", default="0"),
+        "sysid": get("sysid", default="0"),
+        "modulation": modulation if modulation in ("cqpsk", "c4fm") else "cqpsk",
+        "tgid_tags_file": config_file(get("tgid tags file")),
+        "whitelist": config_file(get("whitelist")),
+        "blacklist": config_file(get("blacklist")),
     }
 
 
@@ -153,12 +175,13 @@ def _device(name: str, dev: dict, rate: int) -> dict:
     }
 
 
-def _channel(name: str, device: str, sysname: str, role: str | None) -> dict:
+def _channel(name: str, device: str, sysname: str, role: str | None,
+             modulation: str = "cqpsk") -> dict:
     ch = {
         "name": name,
         "device": device,
         "trunking_sysname": sysname,
-        "demod_type": "cqpsk",
+        "demod_type": "fsk4" if modulation == "c4fm" else "cqpsk",
         "destination": f"udp://127.0.0.1:{AUDIO_PORT}",
         "meta_stream_name": "",
         "excess_bw": 0.2,
@@ -189,17 +212,18 @@ def _as_literal(v: str) -> str:
 def build_op25_config(system: dict, sdr: dict) -> dict:
     sysname = system["name"].strip() or "P25 System"
     rate = sdr["sample_rate"]
+    mod = system.get("modulation", "cqpsk")
 
     if sdr["mode"] == "dual":
         devices = [_device("sdr_control", sdr["control"], rate),
                    _device("sdr_voice", sdr["voice"], rate)]
         # Order matters: the control channel must be receiver 0 so that it is
         # the first idle receiver when OP25 assigns the control channel.
-        channels = [_channel("Control", "sdr_control", sysname, "control"),
-                    _channel("Voice", "sdr_voice", sysname, "voice")]
+        channels = [_channel("Control", "sdr_control", sysname, "control", mod),
+                    _channel("Voice", "sdr_voice", sysname, "voice", mod)]
     else:
         devices = [_device("sdr0", sdr["control"], rate)]
-        channels = [_channel("Voice", "sdr0", sysname, None)]
+        channels = [_channel("Voice", "sdr0", sysname, None, mod)]
 
     chan = {
         "sysname": sysname,
@@ -209,7 +233,7 @@ def build_op25_config(system: dict, sdr: dict) -> dict:
         "sysid": _as_literal(system.get("sysid", "0")),
         "whitelist": system.get("whitelist", ""),
         "blacklist": system.get("blacklist", ""),
-        "tgid_tags_file": "",
+        "tgid_tags_file": system.get("tgid_tags_file", ""),
         "rid_tags_file": "",
         "crypt_behavior": 2,
     }

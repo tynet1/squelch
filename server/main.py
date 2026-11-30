@@ -9,16 +9,16 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
 
 import httpx
-from bs4 import BeautifulSoup
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .receivers import router as receivers_router, regenerate_op25_config
+from .rr import CredentialStore, RRClient, RRError, parse_system_id
+from .store import ACTIVE_SITE, ACTIVE_SYSTEM, Store
 from .audio import AudioHub
 from .lists import KINDS, TalkgroupLists
 from .watchdog import Actions, Watchdog, find_rtl_dongles
@@ -26,6 +26,12 @@ from .watchdog import Actions, Watchdog, find_rtl_dongles
 OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
 WEB_DIR        = Path(__file__).parent.parent / "web"
 RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
+CONFIG_DIR     = Path(os.getenv("SQUELCH_CONFIG_DIR", str(Path(__file__).parent.parent / "config")))  # OP25 runs from here
+DATA_DIR       = Path(os.getenv("SQUELCH_DATA_DIR", str(CONFIG_DIR)))
+
+store      = Store(DATA_DIR / "squelch.db")
+rr_creds   = CredentialStore(DATA_DIR / "rr_account.json")
+rr_client  = RRClient()
 LISTS_FILE     = Path(os.getenv("SQUELCH_LISTS_FILE",
                                 str(Path(__file__).parent.parent / "config" / "lists.json")))
 
@@ -361,104 +367,235 @@ async def websocket_endpoint(websocket: WebSocket):
             ws_clients.remove(websocket)
 
 
-# ── RadioReference lookup ─────────────────────────────────────────────────────
+# ── RadioReference account (official API, Premium required) ─────────────────
 
-RR_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-    "Accept": "text/html,application/xhtml+xml",
-}
+class RRLogin(BaseModel):
+    username: str
+    password: str
+    app_key: Optional[str] = None
 
-@app.get("/api/rr/lookup")
-async def rr_lookup(url: str):
-    """
-    Fetch a RadioReference trunking system page and extract:
-      - system name
-      - NAC (hex)
-      - WACN / System ID
-      - control channel frequencies (MHz)
-    """
-    host = urlparse(url).hostname or ""
-    if host != "radioreference.com" and not host.endswith(".radioreference.com"):
-        raise HTTPException(400, "URL must be a radioreference.com link")
 
-    async with httpx.AsyncClient(follow_redirects=True, headers=RR_HEADERS) as client:
-        try:
-            r = await client.get(url, timeout=15.0)
-            r.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            raise HTTPException(502, f"RadioReference returned {e.response.status_code}")
-        except Exception as e:
-            raise HTTPException(502, f"Failed to fetch page: {e}")
+def _rr_creds() -> dict:
+    creds = rr_creds.load()
+    if not creds:
+        raise HTTPException(401, "Sign in to RadioReference first")
+    return creds
 
-    soup = BeautifulSoup(r.text, "lxml")
 
-    # ── System name ───────────────────────────────────────────────────────────
-    name = ""
-    h1 = soup.find("h1")
-    if h1:
-        name = h1.get_text(strip=True)
-    if not name:
-        title = soup.find("title")
-        if title:
-            name = title.get_text(strip=True).split("|")[0].strip()
+async def _rr(fn, *args):
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except RRError as e:
+        raise HTTPException(e.status, str(e))
 
-    # ── Scrape all table cells for known fields ────────────────────────────────
-    nac = ""
-    wacn = ""
-    sysid = ""
-    control_channels: list[str] = []
 
-    # Frequencies: any cell that looks like NNN.NNNN MHz in the 806-869 band
-    freq_pattern = re.compile(r'\b(7\d{2}|8[0-6]\d|86[0-9])\.\d{3,4}\b')
-
-    for row in soup.find_all("tr"):
-        cells = [td.get_text(" ", strip=True) for td in row.find_all(["td", "th"])]
-        if not cells:
-            continue
-        key = cells[0].lower()
-
-        if "nac" in key and len(cells) > 1:
-            m = re.search(r'0x[0-9a-fA-F]+|\b[0-9a-fA-F]{3,4}\b', cells[1])
-            if m:
-                nac = m.group(0)
-
-        if "wacn" in key and len(cells) > 1:
-            m = re.search(r'[0-9a-fA-F]+', cells[1])
-            if m:
-                wacn = m.group(0)
-
-        if ("system id" in key or "sys id" in key) and len(cells) > 1:
-            m = re.search(r'[0-9a-fA-F]+', cells[1])
-            if m:
-                sysid = m.group(0)
-
-        # Control channel rows typically have "Control Channel" or "CC" in first cell
-        if re.search(r'\bcc\b|control.?chan', key, re.I):
-            for cell in cells[1:]:
-                for m in freq_pattern.finditer(cell):
-                    f = m.group(0)
-                    if f not in control_channels:
-                        control_channels.append(f)
-
-    # Fallback: scrape every frequency on the page that looks like a CC range
-    if not control_channels:
-        for m in freq_pattern.finditer(r.text):
-            f = m.group(0)
-            if f not in control_channels:
-                control_channels.append(f)
-        # Limit fallback to first 20 to avoid pulling voice freqs
-        control_channels = control_channels[:20]
-
+@app.get("/api/rr/account")
+async def rr_account():
+    creds = rr_creds.load()
+    if not creds:
+        return {
+            "signed_in": False,
+            "app_key_set": bool(os.getenv("RR_APP_KEY")),
+        }
+    account = creds.get("account") or {}
     return {
-        "name": name,
-        "nac": nac,
-        "wacn": wacn,
-        "sysid": sysid,
-        "control_channels": control_channels,
+        "signed_in": True,
+        "username": creds["username"],
+        "sub_expires": account.get("sub_expires", ""),
+        "app_key_set": bool(creds.get("app_key")),
     }
 
 
-# ── Save config to trunk.tsv ──────────────────────────────────────────────────
+@app.post("/api/rr/account")
+async def rr_sign_in(body: RRLogin):
+    """Check the credentials against RadioReference, then store them locally."""
+    username = body.username.strip()
+    if not username or not body.password:
+        raise HTTPException(400, "Username and password are required")
+    stored = rr_creds.load() or {}
+    app_key = (body.app_key or "").strip() or os.getenv("RR_APP_KEY") or stored.get("app_key", "")
+    creds = {"username": username, "password": body.password, "app_key": app_key}
+    account = await _rr(rr_client.get_user, creds)
+    rr_creds.save(username, body.password, (body.app_key or "").strip() or stored.get("app_key", ""), account)
+    return {"signed_in": True, "username": account["username"], "sub_expires": account["sub_expires"]}
+
+
+@app.delete("/api/rr/account")
+async def rr_sign_out():
+    rr_creds.clear()
+    return {"signed_in": False}
+
+
+class RRImport(BaseModel):
+    system: str   # RR system id, or a radioreference.com/db/sid/N link
+
+
+@app.post("/api/rr/import")
+async def rr_import(body: RRImport):
+    """Download a trunked system from RadioReference and save it locally (re-run to refresh)."""
+    try:
+        sid = parse_system_id(body.system)
+    except RRError as e:
+        raise HTTPException(e.status, str(e))
+    data = await _rr(rr_client.fetch_system, _rr_creds(), sid)
+    if not data["sites"]:
+        raise HTTPException(404, f"RadioReference returned no sites for system {sid}")
+    system_id = store.upsert_rr_system(data)
+    return store.get_system(system_id)
+
+
+# ── Saved systems ────────────────────────────────────────────────────────────
+
+@app.get("/api/systems")
+async def list_systems():
+    return store.list_systems()
+
+
+def _system_or_404(system_id: int) -> dict:
+    system = store.get_system(system_id)
+    if not system:
+        raise HTTPException(404, "System not found")
+    return system
+
+
+@app.get("/api/systems/{system_id}")
+async def get_system(system_id: int):
+    return _system_or_404(system_id)
+
+
+@app.get("/api/systems/{system_id}/talkgroups")
+async def get_system_talkgroups(system_id: int):
+    _system_or_404(system_id)
+    return store.list_talkgroups(system_id)
+
+
+class SystemUpdate(BaseModel):
+    name: Optional[str] = None
+    modulation: Optional[str] = None
+
+
+@app.patch("/api/systems/{system_id}")
+async def update_system(system_id: int, body: SystemUpdate):
+    _system_or_404(system_id)
+    if body.modulation is not None and body.modulation not in ("cqpsk", "c4fm"):
+        raise HTTPException(400, "modulation must be cqpsk or c4fm")
+    name = _sanitize_tsv(body.name) if body.name is not None else None
+    if name == "":
+        raise HTTPException(400, "Name cannot be empty")
+    store.update_system(system_id, name=name, modulation=body.modulation)
+    return store.get_system(system_id)
+
+
+class TalkgroupUpdate(BaseModel):
+    priority: Optional[int] = None
+    lockout: Optional[bool] = None
+
+
+@app.patch("/api/systems/{system_id}/talkgroups/{tgid}")
+async def update_system_talkgroup(system_id: int, tgid: int, body: TalkgroupUpdate):
+    if body.priority is not None and not 1 <= body.priority <= 9:
+        raise HTTPException(400, "priority must be 1-9")
+    if not store.update_talkgroup(system_id, tgid, body.priority, body.lockout):
+        raise HTTPException(404, "Talkgroup not found")
+    return {"ok": True}
+
+
+@app.delete("/api/systems/{system_id}")
+async def delete_system(system_id: int):
+    if not store.delete_system(system_id):
+        raise HTTPException(404, "System not found")
+    return {"ok": True}
+
+
+class Activate(BaseModel):
+    site_id: Optional[int] = None
+
+
+@app.post("/api/systems/{system_id}/activate")
+async def activate_system(system_id: int, body: Activate):
+    """Write trunk.tsv (plus talkgroup tags) for one site of a saved system."""
+    system = _system_or_404(system_id)
+    sites = system["sites"]
+    if not sites:
+        raise HTTPException(400, "This system has no sites")
+    site = next((s for s in sites if s["id"] == body.site_id), None) if body.site_id else sites[0]
+    if not site:
+        raise HTTPException(404, "Site not found in this system")
+    if not Store.control_channels(site):
+        raise HTTPException(400, "This site has no control channels listed")
+    path = write_op25_config(system, site)
+    store.set_setting(ACTIVE_SYSTEM, str(system_id))
+    store.set_setting(ACTIVE_SITE, str(site["id"]))
+    return {"ok": True, "path": str(path), "system_id": system_id, "site_id": site["id"]}
+
+
+# ── trunk.tsv for OP25 (boatbod) ─────────────────────────────────────────────
+
+TRUNK_HEADER = ["Sysname", "Control Channel List", "Offset", "NAC", "Modulation",
+                "TGID Tags File", "Whitelist", "Blacklist", "Center Frequency"]
+
+
+def _sanitize_tsv(value: str) -> str:
+    """Strip characters that would corrupt a TSV field."""
+    return value.replace("\t", " ").replace("\r", "").replace("\n", " ").replace('"', "'").strip()
+
+
+def _hex_field(val: Optional[str]) -> str:
+    """RR shows NAC/WACN/SYSID in hex without a prefix. OP25 wants 0x-prefixed hex, or 0 for auto."""
+    v = (val or "").strip().lower()
+    if v.startswith("0x"):
+        v = v[2:]
+    if not v or not re.fullmatch(r"[0-9a-f]+", v) or int(v, 16) == 0:
+        return "0"
+    return f"0x{int(v, 16):x}"
+
+
+def _mhz(f: float) -> str:
+    # OP25 treats a value without '.' as Hz, so always keep the decimal point.
+    return f"{f:.6f}".rstrip("0").rstrip(".") if f % 1 else f"{f:.1f}"
+
+
+def write_op25_config(system: dict, site: dict) -> Path:
+    CONFIG_DIR.mkdir(exist_ok=True)
+    talkgroups = store.list_talkgroups(system["id"])
+
+    tags_name = ""
+    if talkgroups:
+        tags_name = "squelch_tags.tsv"
+        lines = [f"{t['tgid']}\t{_sanitize_tsv(t['alpha'] or t['description'] or str(t['tgid']))}\t{t['priority']}"
+                 for t in talkgroups]
+        (CONFIG_DIR / tags_name).write_text("\n".join(lines) + "\n")
+
+    blacklist_name = ""
+    locked = [str(t["tgid"]) for t in talkgroups if t["lockout"]]
+    if locked:
+        blacklist_name = "squelch_blacklist.tsv"
+        (CONFIG_DIR / blacklist_name).write_text("\n".join(locked) + "\n")
+
+    row = [
+        _sanitize_tsv(system["name"]) or "Squelch",
+        ",".join(_mhz(f) for f in Store.control_channels(site)),
+        "0",
+        _hex_field(site.get("nac")),
+        system.get("modulation") or "cqpsk",
+        tags_name,
+        "",
+        blacklist_name,
+        "",
+    ]
+    quote = lambda v: f'"{v}"'
+    text = "\t".join(map(quote, TRUNK_HEADER)) + "\n" + "\t".join(map(quote, row)) + "\n"
+    path = CONFIG_DIR / "trunk.tsv"
+    path.write_text(text)
+    # Rebuild the multi_rx config (config/op25.json) from the new trunk.tsv.
+    # op25.service also rebuilds it on start; an error here is logged, not fatal.
+    err = regenerate_op25_config()
+    if err:
+        print(f"op25_config: {err}", flush=True)
+    return path
+
+
+# ── Manual entry (kept for systems not on RadioReference) ────────────────────
 
 class TrunkConfig(BaseModel):
     name: str
@@ -468,44 +605,30 @@ class TrunkConfig(BaseModel):
     sysid: Optional[str] = "0"
 
 
-def _sanitize_tsv(value: str) -> str:
-    """Strip characters that would corrupt a TSV field."""
-    return value.replace("\t", " ").replace("\r", "").replace("\n", " ").strip()
-
-
 @app.post("/api/config")
 async def save_config(cfg: TrunkConfig):
-    tsv_path = Path(__file__).parent.parent / "config" / "trunk.tsv"
-    tsv_path.parent.mkdir(exist_ok=True)
-
-    # Convert NAC/WACN/SYSID to decimal for OP25.
-    # Accepts "0x293" (explicit hex) or "659" (plain decimal).
-    def to_dec(val: str) -> str:
-        val = val.strip()
-        if not val:
-            return "0"
+    """Save a hand-entered system to the local store and make it active."""
+    name = _sanitize_tsv(cfg.name)
+    if not name:
+        raise HTTPException(400, "System name is required")
+    freqs = []
+    for f in cfg.control_channels:
+        f = f.strip()
+        if not f:
+            continue
         try:
-            if val.lower().startswith("0x"):
-                return str(int(val, 16))
-            return str(int(val, 10))
+            freqs.append(float(f))
         except ValueError:
-            return "0"
-
-    nac_dec  = to_dec(cfg.nac)   if cfg.nac   else "0"
-    wacn_dec = to_dec(cfg.wacn)  if cfg.wacn  else "0"
-    sys_dec  = to_dec(cfg.sysid) if cfg.sysid else "0"
-
-    # Sanitize all user-supplied strings before writing to TSV
-    safe_name = _sanitize_tsv(cfg.name)
-    safe_freqs = ",".join(_sanitize_tsv(f) for f in cfg.control_channels if f.strip())
-
-    header = "Sys Name\tControl Channel List\tOffset\tNAC\tWACN\tSYSID\tSites File\tUnit Id File\tWhitelist\tBlacklist\tCenter Frequency"
-    row    = f"{safe_name}\t{safe_freqs}\t0\t{nac_dec}\t{wacn_dec}\t{sys_dec}"
-
-    tsv_path.write_text(f"{header}\n{row}\n")
-    # Keep the multi_rx config (config/op25.json) in step with trunk.tsv
-    op25_err = regenerate_op25_config()
-    return {"ok": True, "path": str(tsv_path), "op25_config_error": op25_err}
+            raise HTTPException(400, f"Not a frequency in MHz: {f!r}")
+    if not freqs:
+        raise HTTPException(400, "At least one control channel is required")
+    clean = lambda v: _hex_field(v).removeprefix("0x") if _hex_field(v) != "0" else ""
+    system_id = store.save_manual_system(name, freqs, clean(cfg.nac), clean(cfg.wacn), clean(cfg.sysid))
+    system = store.get_system(system_id)
+    path = write_op25_config(system, system["sites"][0])
+    store.set_setting(ACTIVE_SYSTEM, str(system_id))
+    store.set_setting(ACTIVE_SITE, str(system["sites"][0]["id"]))
+    return {"ok": True, "path": str(path), "system_id": system_id}
 
 
 # ── Service status & control ──────────────────────────────────────────────────

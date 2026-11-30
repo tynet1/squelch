@@ -46,46 +46,84 @@
       <button class="sheet-close" id="sheet-close">✕</button>
     </div>
 
+    <!-- RadioReference account (Premium + app key) -->
     <div class="config-section">
-      <label class="config-label">RadioReference URL</label>
+      <label class="config-label">RADIOREFERENCE ACCOUNT</label>
+      <div id="rr-signed-in" class="rr-account" hidden>
+        <div class="rr-account-text">
+          <div id="rr-account-name" class="rr-account-name"></div>
+          <div id="rr-account-sub" class="rr-account-sub"></div>
+        </div>
+        <button class="muted-clear-btn" id="rr-signout-btn">Sign out</button>
+      </div>
+      <form id="rr-signin-form" class="rr-signin" autocomplete="on">
+        <input id="rr-user" class="config-input" type="text" placeholder="Username"
+          autocomplete="username" autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <input id="rr-pass" class="config-input" type="password" placeholder="Password"
+          autocomplete="current-password" />
+        <input id="rr-appkey" class="config-input" type="text" placeholder="API app key"
+          autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <button class="rr-fetch-btn rr-signin-btn" id="rr-signin-btn" type="submit">Sign in</button>
+        <div class="config-hint">Needs a RadioReference Premium account and an API app key
+          (request one at radioreference.com/account/api/apply). Saved only on this server.</div>
+      </form>
+      <div class="rr-status" id="rr-account-status"></div>
+    </div>
+
+    <div class="config-section">
+      <label class="config-label">IMPORT TRUNKED SYSTEM</label>
       <div class="rr-input-row">
-        <input id="rr-url" class="config-input" type="url"
-          placeholder="https://www.radioreference.com/db/sid/XXXXX"
+        <input id="rr-url" class="config-input" type="text" inputmode="url"
+          placeholder="System ID or radioreference.com/db/sid/XXXX link"
           autocorrect="off" autocapitalize="off" spellcheck="false" />
-        <button class="rr-fetch-btn" id="rr-fetch-btn">Fetch</button>
+        <button class="rr-fetch-btn" id="rr-fetch-btn">Import</button>
       </div>
       <div class="rr-status" id="rr-status"></div>
     </div>
 
+    <!-- Saved systems -->
     <div class="config-section">
-      <label class="config-label">System Name</label>
-      <input id="cfg-name" class="config-input" type="text" placeholder="My P25 System" />
+      <label class="config-label">SAVED SYSTEMS</label>
+      <ul class="systems-list" id="systems-list">
+        <li class="muted-empty">No saved systems yet</li>
+      </ul>
+      <div class="save-status" id="save-status"></div>
     </div>
 
-    <div class="config-section">
-      <label class="config-label">Control Channels (MHz, one per line)</label>
-      <textarea id="cfg-freqs" class="config-textarea" rows="4"
-        placeholder="851.0125&#10;851.5125&#10;852.0125"
-        autocorrect="off" spellcheck="false"></textarea>
-    </div>
+    <!-- Manual entry -->
+    <details class="manual-entry">
+      <summary class="config-label">ENTER A SYSTEM BY HAND</summary>
 
-    <div class="config-row-3">
       <div class="config-section">
-        <label class="config-label">NAC (hex)</label>
-        <input id="cfg-nac" class="config-input" type="text" placeholder="0x293" autocorrect="off" />
+        <label class="config-label">System Name</label>
+        <input id="cfg-name" class="config-input" type="text" placeholder="My P25 System" />
       </div>
-      <div class="config-section">
-        <label class="config-label">WACN (hex)</label>
-        <input id="cfg-wacn" class="config-input" type="text" placeholder="0xBEE00" autocorrect="off" />
-      </div>
-      <div class="config-section">
-        <label class="config-label">SYS ID (hex)</label>
-        <input id="cfg-sysid" class="config-input" type="text" placeholder="0x1A3" autocorrect="off" />
-      </div>
-    </div>
 
-    <button class="save-btn" id="cfg-save-btn">Save to trunk.tsv</button>
-    <div class="save-status" id="save-status"></div>
+      <div class="config-section">
+        <label class="config-label">Control Channels (MHz, one per line)</label>
+        <textarea id="cfg-freqs" class="config-textarea" rows="4"
+          placeholder="851.0125&#10;851.5125&#10;852.0125"
+          autocorrect="off" spellcheck="false"></textarea>
+      </div>
+
+      <div class="config-row-3">
+        <div class="config-section">
+          <label class="config-label">NAC (hex)</label>
+          <input id="cfg-nac" class="config-input" type="text" placeholder="293" autocorrect="off" />
+        </div>
+        <div class="config-section">
+          <label class="config-label">WACN (hex)</label>
+          <input id="cfg-wacn" class="config-input" type="text" placeholder="BEE00" autocorrect="off" />
+        </div>
+        <div class="config-section">
+          <label class="config-label">SYS ID (hex)</label>
+          <input id="cfg-sysid" class="config-input" type="text" placeholder="1A3" autocorrect="off" />
+        </div>
+      </div>
+
+      <button class="save-btn" id="cfg-save-btn">Save and use</button>
+      <div class="save-status" id="manual-status"></div>
+    </details>
 
     <!-- Muted groups -->
     <div class="muted-section">

@@ -1079,6 +1079,57 @@ header {
   -webkit-tap-highlight-color: transparent;
 }
 .rx-setup .save-btn { margin-top: 16px; }
+/* ── RadioReference account & saved systems (config sheet) ─────────────────── */
+.rr-signin { display: grid; gap: 8px; }
+.rr-signin[hidden], .rr-account[hidden] { display: none; }
+.rr-signin-btn { height: 44px; }
+.config-hint { font-size: 12px; color: var(--text-dim); line-height: 1.4; }
+
+.rr-account {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+}
+.rr-account-text { flex: 1; min-width: 0; }
+.rr-account-name { font-size: 14px; font-weight: 600; }
+.rr-account-sub  { font-size: 12px; color: var(--text-dim); margin-top: 2px; }
+
+.systems-list {
+  list-style: none;
+  display: grid;
+  gap: 10px;
+}
+.system-card {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+}
+.system-card.active { border-color: var(--accent); }
+.system-head { display: flex; align-items: baseline; gap: 8px; }
+.system-name { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.system-badge {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.06em;
+  color: #000; background: var(--accent); border-radius: 6px; padding: 2px 6px;
+}
+.system-meta { font-size: 12px; color: var(--text-dim); margin-top: 4px; }
+.system-controls { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: 10px; }
+.system-controls select {
+  width: 100%; min-width: 0;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  color: var(--text); font-size: 13px; padding: 9px 10px; font-family: inherit;
+}
+.system-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.system-actions .rr-fetch-btn { height: 36px; padding: 0 14px; }
+.system-actions .muted-clear-btn { margin-left: auto; }
+
+.manual-entry { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border); }
+.manual-entry summary { cursor: pointer; margin: 0; }
+
 /* ── Watchdog ──────────────────────────────────────────────────────────────── */
 .wd-banner {
   display: flex;

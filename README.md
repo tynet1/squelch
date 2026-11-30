@@ -14,7 +14,8 @@ A headless OP25 P25 trunked radio remote — stream audio, monitor calls, and ma
 - **Auto-lockout** — mark a TG locked out and Squelch fires the OP25 lockout command the instant it goes active, even with no browser open
 - **Self-healing audio** — the player reconnects on its own with backoff, and the server rides out OP25 feed drops
 - **Record calls** server-side to MP3, download or delete from the Status tab
-- **RadioReference import** — paste a RR system URL and it fetches control channels, NAC, WACN, and system name automatically
+- **RadioReference import** — sign in with your RadioReference Premium account and import any trunked system by ID: every site, control channel and talkgroup, through RR's official API
+- **Saved systems** — imported and hand-entered systems are kept in a local database, so switching systems or sites is one tap and never needs a re-import
 - **Service dashboard** — live systemd status for `op25` and `op25-web` with one-tap restart buttons
 - **Three-tab UI** optimized for iPad: Monitor · Groups · Status
 
@@ -64,26 +65,36 @@ The install script will:
 
 ## Configure
 
-Before starting, edit `config/trunk.tsv` with your P25 system info.
+Pick a system in the web UI. Squelch writes `config/trunk.tsv` (and a talkgroup tags file) for OP25.
 
-**Option A — RadioReference import (easiest)**
+**Option A — RadioReference import (Premium)**
 
-1. Start `op25-web` first: `sudo systemctl start op25-web`
-2. Open Squelch in your browser, tap **⚙ → Fetch** and paste your RadioReference system URL
-3. Verify the populated fields and tap **Save to trunk.tsv**
+This uses RadioReference's official web service, which needs two things:
+
+- a **RadioReference Premium** subscription, and
+- an **API app key**. Request one (free for scanner tools) at <https://www.radioreference.com/account/api/apply> while signed in. RR reviews requests by hand, so describe the use plainly, e.g. "personal OP25 remote that imports my local trunked systems."
+
+Then:
+
+1. Start `op25-web`: `sudo systemctl start op25-web`
+2. Open Squelch, tap **⚙**, and sign in with your RR username, password and app key. Squelch checks them with RR, then saves them in `config/rr_account.json`, readable only by the Squelch user and never committed. (You can also put the app key in the `RR_APP_KEY` environment variable instead.)
+3. Under **Import trunked system**, enter the system ID or paste its `radioreference.com/db/sid/…` link, and tap **Import**.
+4. The system appears under **Saved systems**. Choose a site and modulation, then tap **Use this system**, and restart the `op25` service.
+
+Saved systems live in `config/squelch.db` (SQLite). **Refresh from RR** re-downloads a system and keeps your local talkgroup priority and lockout settings.
 
 **Option B — Manual**
 
-Edit `config/trunk.tsv` directly. The format is tab-separated:
+Open **⚙ → Enter a system by hand**, or edit `config/trunk.tsv` directly. It uses OP25's tab-separated format:
 
 ```
-Sys Name	Control Channel List	Offset	NAC	WACN	SYSID	...
-My County P25	851.0125,851.5125,852.0125	0	659	782336	419
+"Sysname"	"Control Channel List"	"Offset"	"NAC"	"Modulation"	"TGID Tags File"	"Whitelist"	"Blacklist"	"Center Frequency"
+"My County P25"	"851.0125,851.5125,852.0125"	"0"	"0x293"	"cqpsk"	""	""	""	""
 ```
 
-- **Control Channel List** — comma-separated MHz frequencies
-- **NAC** — decimal (e.g. `0x293` hex = `659` decimal)
-- **WACN / SYSID** — from RadioReference system page; use `0` if unknown
+- **Control Channel List** — comma-separated MHz frequencies (keep the decimal point)
+- **NAC** — `0x`-prefixed hex as shown on RadioReference, or `0` to auto-detect
+- **Modulation** — `cqpsk` (simulcast) or `c4fm`
 
 ---
 
@@ -215,9 +226,11 @@ sudo journalctl -u op25 -n 50
 - If the status line says "Stream lost — retrying", the player is reconnecting on its own. The Status tab's **Audio feed** row shows what the server sees (e.g. `upstream: no audio for 15s`)
 - The server reconnects to OP25's feed after `SQUELCH_STALL_TIMEOUT` seconds (default 15) with no audio; listeners hear silence meanwhile instead of dropping
 
-**RadioReference fetch returns no channels**
-- Some RR pages require a login for full data — try pasting control channels manually
-- The parser targets the 700/800 MHz band; adjust `freq_pattern` in `server/main.py` for other bands
+**RadioReference sign-in or import fails**
+- "sign-in failed": check the username and password on radioreference.com
+- "Premium is required": the account's Premium subscription has lapsed
+- "rejected the app key": the key is missing, still pending review, or mistyped
+- The server must reach `api.radioreference.com` over the internet
 
 ---
 

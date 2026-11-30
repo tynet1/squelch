@@ -11,4 +11,9 @@ op25/
 config/sdr.json
 config/op25.json
 config/op25.json.tmp
+config/squelch.db*
+config/rr_account.json
+config/rr_account.tmp
+config/squelch_tags.tsv
+config/squelch_blacklist.tsv
 config/lists.json

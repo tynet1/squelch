@@ -643,11 +643,41 @@ const cfgWacn     = $('cfg-wacn');
 const cfgSysid    = $('cfg-sysid');
 const cfgSaveBtn  = $('cfg-save-btn');
 const saveStatus  = $('save-status');
+const manualStatus = $('manual-status');
+const rrSignedIn  = $('rr-signed-in');
+const rrSigninForm = $('rr-signin-form');
+const rrAcctStatus = $('rr-account-status');
+const systemsList = $('systems-list');
+
+function escHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+function setStatus(el, cls, text) {
+  el.className = el.className.split(' ')[0] + (cls ? ' ' + cls : '');
+  el.textContent = text;
+}
+
+async function api(method, url, body) {
+  const r = await fetch(url, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let data = {};
+  try { data = await r.json(); } catch (_) { /* empty body */ }
+  if (!r.ok) throw new Error(data.detail || `Request failed (${r.status})`);
+  return data;
+}
 
 function openSheet() {
   configSheet.classList.add('open');
   backdrop.classList.add('open');
   configSheet.removeAttribute('aria-hidden');
+  loadRRAccount();
+  loadSystems();
 }
 
 function closeSheet() {
@@ -660,82 +690,215 @@ gearBtn.addEventListener('click', openSheet);
 sheetClose.addEventListener('click', closeSheet);
 backdrop.addEventListener('click', closeSheet);
 
-// RadioReference fetch
-rrFetchBtn.addEventListener('click', async () => {
-  const url = rrUrlInput.value.trim();
-  if (!url) return;
+// ── RadioReference account ──
+let rrAccount = { signed_in: false };
 
-  rrFetchBtn.disabled = true;
-  rrStatus.className = 'rr-status';
-  rrStatus.textContent = 'Fetching…';
+function renderRRAccount() {
+  rrSignedIn.hidden = !rrAccount.signed_in;
+  rrSigninForm.hidden = rrAccount.signed_in;
+  if (rrAccount.signed_in) {
+    $('rr-account-name').textContent = `Signed in as ${rrAccount.username}`;
+    $('rr-account-sub').textContent = rrAccount.sub_expires
+      ? `Premium until ${rrAccount.sub_expires}` : 'Premium account';
+  }
+  // The app key only needs typing once; leave the field blank to keep the saved one.
+  $('rr-appkey').placeholder = rrAccount.app_key_set ? 'API app key (saved)' : 'API app key';
+}
 
+async function loadRRAccount() {
   try {
-    const r = await fetch(`/api/rr/lookup?url=${encodeURIComponent(url)}`);
-    const data = await r.json();
-
-    if (!r.ok) {
-      rrStatus.className = 'rr-status error';
-      rrStatus.textContent = data.detail || 'Fetch failed';
-      return;
-    }
-
-    // Populate fields
-    if (data.name)             cfgName.value  = data.name;
-    if (data.control_channels?.length) cfgFreqs.value = data.control_channels.join('\n');
-    if (data.nac)              cfgNac.value   = data.nac;
-    if (data.wacn)             cfgWacn.value  = data.wacn;
-    if (data.sysid)            cfgSysid.value = data.sysid;
-
-    const count = data.control_channels?.length ?? 0;
-    rrStatus.className = 'rr-status success';
-    rrStatus.textContent = `Found ${count} control channel${count !== 1 ? 's' : ''}`;
+    rrAccount = await api('GET', '/api/rr/account');
+    renderRRAccount();
   } catch (e) {
-    rrStatus.className = 'rr-status error';
-    rrStatus.textContent = 'Network error — check server';
+    setStatus(rrAcctStatus, 'error', e.message);
+  }
+}
+
+rrSigninForm.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = $('rr-signin-btn');
+  btn.disabled = true;
+  setStatus(rrAcctStatus, '', 'Checking with RadioReference…');
+  try {
+    await api('POST', '/api/rr/account', {
+      username: $('rr-user').value.trim(),
+      password: $('rr-pass').value,
+      app_key:  $('rr-appkey').value.trim() || null,
+    });
+    $('rr-pass').value = '';
+    $('rr-appkey').value = '';
+    setStatus(rrAcctStatus, 'success', 'Signed in');
+    await loadRRAccount();
+  } catch (e) {
+    setStatus(rrAcctStatus, 'error', e.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('rr-signout-btn').addEventListener('click', async () => {
+  try {
+    await api('DELETE', '/api/rr/account');
+    setStatus(rrAcctStatus, '', 'Signed out');
+  } catch (e) {
+    setStatus(rrAcctStatus, 'error', e.message);
+  }
+  loadRRAccount();
+});
+
+// ── Import a trunked system ──
+async function importSystem(system, statusEl = rrStatus) {
+  setStatus(statusEl, '', 'Downloading from RadioReference…');
+  const s = await api('POST', '/api/rr/import', { system: String(system) });
+  setStatus(statusEl, 'success',
+    `Saved ${s.name}: ${s.sites.length} site${s.sites.length !== 1 ? 's' : ''}, ` +
+    `${s.talkgroup_count} talkgroup${s.talkgroup_count !== 1 ? 's' : ''}`);
+  await loadSystems();
+  return s;
+}
+
+rrFetchBtn.addEventListener('click', async () => {
+  const value = rrUrlInput.value.trim();
+  if (!value) return;
+  rrFetchBtn.disabled = true;
+  try {
+    await importSystem(value);
+    rrUrlInput.value = '';
+  } catch (e) {
+    setStatus(rrStatus, 'error', e.message);
   } finally {
     rrFetchBtn.disabled = false;
   }
 });
 
-// Save config
+// ── Saved systems ──
+function siteLabel(site) {
+  const cc = site.freqs.filter(f => f.use === 'd' || f.use === 'a').map(f => f.freq_mhz);
+  const num = [site.rfss, site.site_number].filter(Boolean).join('-');
+  const name = [num, site.description].filter(Boolean).join(' ') || 'Site';
+  return cc.length ? `${name} (${cc[0]}${cc.length > 1 ? ` +${cc.length - 1}` : ''})` : `${name} (no control channel)`;
+}
+
+async function loadSystems() {
+  let systems;
+  try {
+    systems = await api('GET', '/api/systems');
+  } catch (e) {
+    setStatus(saveStatus, 'error', e.message);
+    return;
+  }
+  if (!systems.length) {
+    systemsList.innerHTML = '<li class="muted-empty">No saved systems yet</li>';
+    return;
+  }
+  const details = await Promise.all(systems.map(s => api('GET', `/api/systems/${s.id}`).catch(() => null)));
+  systemsList.innerHTML = '';
+  details.filter(Boolean).forEach(sys => systemsList.appendChild(renderSystem(sys)));
+}
+
+function renderSystem(sys) {
+  const li = document.createElement('li');
+  li.className = 'system-card' + (sys.active ? ' active' : '');
+  const meta = [
+    sys.system_type,
+    sys.location,
+    `${sys.sites.length} site${sys.sites.length !== 1 ? 's' : ''}`,
+    `${sys.talkgroup_count} talkgroups`,
+    sys.source === 'manual' ? 'entered by hand' : `RR ${sys.rr_sid}`,
+  ].filter(Boolean).join(' · ');
+  const options = sys.sites.map(site =>
+    `<option value="${site.id}" ${site.id === sys.active_site_id ? 'selected' : ''}>${escHtml(siteLabel(site))}</option>`
+  ).join('');
+  li.innerHTML = `
+    <div class="system-head">
+      <span class="system-name">${escHtml(sys.name)}</span>
+      ${sys.active ? '<span class="system-badge">IN USE</span>' : ''}
+    </div>
+    <div class="system-meta">${escHtml(meta)}</div>
+    <div class="system-controls">
+      <select class="site-select" aria-label="Site">${options}</select>
+      <select class="mod-select" aria-label="Modulation">
+        <option value="cqpsk" ${sys.modulation === 'cqpsk' ? 'selected' : ''}>CQPSK</option>
+        <option value="c4fm" ${sys.modulation === 'c4fm' ? 'selected' : ''}>C4FM</option>
+      </select>
+    </div>
+    <div class="system-actions">
+      <button class="rr-fetch-btn use-btn">${sys.active ? 'Update trunk.tsv' : 'Use this system'}</button>
+      ${sys.rr_sid ? '<button class="rr-fetch-btn refresh-btn">Refresh from RR</button>' : ''}
+      <button class="muted-clear-btn delete-btn">Delete</button>
+    </div>`;
+
+  const siteSel = li.querySelector('.site-select');
+  li.querySelector('.mod-select').addEventListener('change', async (ev) => {
+    try {
+      await api('PATCH', `/api/systems/${sys.id}`, { modulation: ev.target.value });
+    } catch (e) {
+      setStatus(saveStatus, 'error', e.message);
+    }
+  });
+  li.querySelector('.use-btn').addEventListener('click', async (ev) => {
+    ev.target.disabled = true;
+    try {
+      await api('POST', `/api/systems/${sys.id}/activate`, { site_id: Number(siteSel.value) || null });
+      setStatus(saveStatus, 'success', `✓ ${sys.name} written to trunk.tsv — restart the op25 service to apply`);
+      await loadSystems();
+    } catch (e) {
+      setStatus(saveStatus, 'error', e.message);
+      ev.target.disabled = false;
+    }
+  });
+  li.querySelector('.refresh-btn')?.addEventListener('click', async (ev) => {
+    ev.target.disabled = true;
+    try {
+      await importSystem(sys.rr_sid, saveStatus);
+    } catch (e) {
+      setStatus(saveStatus, 'error', e.message);
+      ev.target.disabled = false;
+    }
+  });
+  li.querySelector('.delete-btn').addEventListener('click', async () => {
+    // Two-tap delete instead of confirm(), which blocks on iPad home-screen apps.
+    const btn = li.querySelector('.delete-btn');
+    if (btn.dataset.armed !== '1') {
+      btn.dataset.armed = '1';
+      btn.textContent = 'Tap again to delete';
+      setTimeout(() => { btn.dataset.armed = ''; btn.textContent = 'Delete'; }, 3000);
+      return;
+    }
+    try {
+      await api('DELETE', `/api/systems/${sys.id}`);
+      await loadSystems();
+    } catch (e) {
+      setStatus(saveStatus, 'error', e.message);
+    }
+  });
+  return li;
+}
+
+// ── Manual entry ──
 cfgSaveBtn.addEventListener('click', async () => {
   const name = cfgName.value.trim();
   const freqs = cfgFreqs.value.split('\n').map(f => f.trim()).filter(Boolean);
 
   if (!name || freqs.length === 0) {
-    saveStatus.className = 'save-status error';
-    saveStatus.textContent = 'System name and at least one frequency are required';
+    setStatus(manualStatus, 'error', 'System name and at least one frequency are required');
     return;
   }
 
   cfgSaveBtn.disabled = true;
-  saveStatus.className = 'save-status';
-  saveStatus.textContent = 'Saving…';
-
+  setStatus(manualStatus, '', 'Saving…');
   try {
-    const r = await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name,
-        control_channels: freqs,
-        nac:   cfgNac.value.trim()   || '0',
-        wacn:  cfgWacn.value.trim()  || '0',
-        sysid: cfgSysid.value.trim() || '0',
-      }),
+    await api('POST', '/api/config', {
+      name,
+      control_channels: freqs,
+      nac:   cfgNac.value.trim()   || '0',
+      wacn:  cfgWacn.value.trim()  || '0',
+      sysid: cfgSysid.value.trim() || '0',
     });
-    const data = await r.json();
-
-    if (!r.ok) {
-      saveStatus.className = 'save-status error';
-      saveStatus.textContent = data.detail || 'Save failed';
-    } else {
-      saveStatus.className = 'save-status success';
-      saveStatus.textContent = '✓ Saved — restart op25 service to apply';
-    }
+    setStatus(manualStatus, 'success', '✓ Saved — restart op25 service to apply');
+    loadSystems();
   } catch (e) {
-    saveStatus.className = 'save-status error';
-    saveStatus.textContent = 'Network error';
+    setStatus(manualStatus, 'error', e.message);
   } finally {
     cfgSaveBtn.disabled = false;
   }
