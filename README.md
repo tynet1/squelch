@@ -10,8 +10,9 @@ A headless OP25 P25 trunked radio remote — stream audio, monitor calls, and ma
 
 - **Streams live P25 audio** to your browser via MP3 (iOS Safari compatible)
 - **Real-time status** via WebSocket — current talkgroup, frequency, RSSI, NAC, source unit
-- **Mute talkgroups** client-side per-TG, persisted across sessions
-- **Auto-lockout** — mark a TG locked out and Squelch fires the OP25 lockout command the instant it goes active
+- **Mute talkgroups** per-TG, shared by every browser
+- **Auto-lockout** — mark a TG locked out and Squelch fires the OP25 lockout command the instant it goes active, even with no browser open
+- **Self-healing audio** — the player reconnects on its own with backoff, and the server rides out OP25 feed drops
 - **Record calls** server-side to MP3, download or delete from the Status tab
 - **RadioReference import** — paste a RR system URL and it fetches control channels, NAC, WACN, and system name automatically
 - **Service dashboard** — live systemd status for `op25` and `op25-web` with one-tap restart buttons
@@ -109,7 +110,7 @@ RTL-SDR
               ├─ /talkgroups         FastAPI proxy
               ├─ /hold, /skip,       (port 8888)
               │   /lockout, /scan         │
-              └─ /feed (raw PCM) ──▶ ffmpeg ──▶ /stream (MP3)
+              └─ /feed (raw PCM) ──▶ one shared ffmpeg ──▶ /stream (MP3, all listeners + recorder)
                                          │
                                     Static web UI
                                   (iPad-optimized SPA)
@@ -120,7 +121,7 @@ RTL-SDR
 | Backend | Python · FastAPI · uvicorn |
 | Audio transcode | ffmpeg (PCM 8kHz → MP3 22kHz) |
 | Frontend | Vanilla JS · CSS custom properties |
-| Persistence | localStorage (mute/lockout lists) |
+| Persistence | `config/lists.json` on the server (mute/lockout lists) |
 | Transport | WebSocket (status) · HTTP streaming (audio) |
 
 ---
@@ -131,7 +132,7 @@ RTL-SDR
 Live call display with talkgroup ID, name, frequency, source unit, NAC, and RSSI bar. Tap the speaker icon to mute the current TG. HOLD / SKIP / LOCKOUT / SCAN controls. Recent calls list — tap any entry to hold it, tap the speaker to mute it.
 
 ### Groups tab
-Full talkgroup list from OP25, searchable. Per-row mute (🔇) and lockout (⊘) toggles. Active call tracked with a live green dot. Mute and lockout state persists in `localStorage`.
+Full talkgroup list from OP25, searchable. Per-row mute (🔇) and lockout (⊘) toggles. Active call tracked with a live green dot. Mute and lockout lists are stored on the server, so every device sees the same lists.
 
 ### Status tab
 Live systemd status for `op25` and `op25-web` with restart buttons. Dependency checks: OP25 API · ffmpeg · RTL-SDR USB. Recordings list with download and delete.
@@ -142,8 +143,8 @@ Live systemd status for `op25` and `op25-web` with restart buttons. Dependency c
 
 | Action | Effect |
 |--------|--------|
-| **Mute** | Silences audio in your browser when that TG is active. OP25 keeps decoding. Persists in localStorage. |
-| **Lockout** | Sends the OP25 lockout command the instant that TG goes active. OP25 skips to the next call. Persists in localStorage. |
+| **Mute** | Silences audio in your browser when that TG is active. OP25 keeps decoding. Stored on the server. |
+| **Lockout** | Sends the OP25 lockout command the instant that TG goes active. OP25 skips to the next call. Enforced by the server, so it works with no tab open. |
 | **Hold** | Tells OP25 to stay on the current TG. |
 | **Skip** | Tells OP25 to move to the next call. |
 
@@ -178,6 +179,8 @@ sudo journalctl -u op25 -n 50
 **Audio stream doesn't play on iPad**
 - iOS requires a user gesture to start audio — tap the play button, don't try to auto-play
 - Make sure you're accessing over HTTP (not a mixed-content HTTPS page)
+- If the status line says "Stream lost — retrying", the player is reconnecting on its own. The Status tab's **Audio feed** row shows what the server sees (e.g. `upstream: no audio for 15s`)
+- The server reconnects to OP25's feed after `SQUELCH_STALL_TIMEOUT` seconds (default 15) with no audio; listeners hear silence meanwhile instead of dropping
 
 **RadioReference fetch returns no channels**
 - Some RR pages require a login for full data — try pasting control channels manually

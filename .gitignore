@@ -8,3 +8,4 @@ config/trunk.tsv
 op25/
 *.log
 .DS_Store
+config/lists.json
