@@ -13,6 +13,13 @@ control-channel TSBK count, which climbs several times a second on a
 healthy trunked system). The stall detector only arms after progress has
 been seen once, so an OP25 that never answers does not cause a restart loop.
 
+Before the hardware rung (USB reset) it asks whether the radio itself is
+still alive: OP25's API answers and a receiver's frequency-error estimate
+(channel_update "error", computed from the samples) keeps moving. If so the
+dongle is fine and the control channel is what's missing (site down, control
+channel moved, signal faded), so it reports "lost control channel" and leaves
+the hardware alone until either decoding returns or the samples stop too.
+
 Dongle presence is read straight from sysfs, so no lsusb is needed.
 """
 
@@ -201,6 +208,25 @@ def extract_progress(status: Any) -> Optional[float]:
     return None
 
 
+def extract_rx_activity(status: Any) -> Optional[tuple]:
+    """
+    Per-receiver values that only change while samples are flowing: the
+    frequency-error estimate multi_rx puts in each channel_update entry.
+    Returns None when the payload has none (OP25 not multi_rx, all idle).
+    """
+    out = []
+    msgs = status if isinstance(status, list) else [status]
+    for msg in msgs:
+        if not isinstance(msg, dict) or msg.get("json_type") != "channel_update":
+            continue
+        for rid in msg.get("channels", []):
+            ch = msg.get(str(rid))
+            if isinstance(ch, dict) and isinstance(ch.get("error"), (int, float)) \
+                    and not isinstance(ch.get("error"), bool):
+                out.append((str(rid), float(ch["error"])))
+    return tuple(sorted(out)) or None
+
+
 # ── Default actions (real system) ─────────────────────────────────────────────
 
 def _run(cmd: list[str], timeout: float = 20) -> tuple[bool, str]:
@@ -261,6 +287,7 @@ WAITING       = "waiting"        # never seen a decode yet; only watching USB
 STALLED       = "stalled"        # decoding stopped, recovery about to run
 RECOVERING    = "recovering"     # a recovery step ran; waiting for decode
 REPLUG        = "replug_needed"  # dongle gone, or nothing helped
+LOST_CC       = "lost_control"   # radio receiving fine, but no control channel
 STOPPED       = "op25_stopped"   # op25 deliberately stopped; hands off
 PAUSED        = "paused"         # analog listening has the dongle; hands off
 DISABLED      = "disabled"
@@ -272,6 +299,7 @@ MESSAGES = {
     RECOVERING: "Recovering OP25.",
     STOPPED:    "OP25 is stopped. Start it from the Status tab.",
     PAUSED:     "Analog listening is using the dongle.",
+    LOST_CC:    "Lost the control channel.",
     DISABLED:   "Watchdog disabled.",
 }
 
@@ -318,6 +346,8 @@ class Watchdog:
         self.step = 0                      # next rung of LADDER to try
         self.settle_until = 0.0
         self.dongles: Optional[DongleCheck] = None
+        self.last_activity: Optional[tuple] = None      # see extract_rx_activity
+        self.last_activity_at: Optional[float] = None
         self.history: list[dict] = []      # recent recovery events
         self._lock = asyncio.Lock()
 
@@ -413,6 +443,7 @@ class Watchdog:
         # 3. Decode progress
         status = await self.a.fetch_status()
         progress = extract_progress(status) if status is not None else None
+        self._note_activity(status, now)
 
         if progress is not None and progress != self.last_progress:
             # The first sample after startup or a recovery step is only a
@@ -425,7 +456,7 @@ class Watchdog:
                     self._log("armed", "")
                 self.armed = True
                 if self.state != OK:
-                    if self.state in (RECOVERING, STALLED, REPLUG):
+                    if self.state in (RECOVERING, STALLED, REPLUG, LOST_CC):
                         self._log("recovered", "")
                     self.step = 0
                     self.settle_until = 0.0
@@ -469,6 +500,15 @@ class Watchdog:
             return
 
         action = self.LADDER[self.step]
+        if action == "usb_reset" and self._radio_alive():
+            # Samples are flowing, so the dongle isn't stuck: the control
+            # channel is gone. Resetting hardware won't help; keep watching.
+            if self.state != LOST_CC:
+                self._log("lost_control", reason)
+            await self._set(LOST_CC, "OP25 is running and the dongle is receiving, but there is no control "
+                                     "channel (site down, control channel moved, or weak signal). "
+                                     "Squelch will not reset the dongle while it is still receiving.")
+            return
         self.step += 1
         await self._set(STALLED, reason)
 
@@ -506,6 +546,22 @@ class Watchdog:
         self.settle_until = self.a.clock() + self.cfg.settle_seconds
         self.last_progress_at = self.a.clock()
         self.last_progress = None
+        self.last_activity = None
+        self.last_activity_at = None
+
+    def _note_activity(self, status: Any, now: float):
+        act = extract_rx_activity(status) if status is not None else None
+        if act is None:
+            return
+        if self.last_activity is not None and act != self.last_activity:
+            self.last_activity_at = now
+        self.last_activity = act
+
+    def _radio_alive(self) -> bool:
+        """Receiver data moved within the stall window: samples are flowing."""
+        if self.last_activity_at is None:
+            return False
+        return self.a.clock() - self.last_activity_at < self.cfg.stall_seconds
 
     # ── helpers ───────────────────────────────────────────────────────────────
 

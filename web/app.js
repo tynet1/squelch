@@ -189,6 +189,7 @@ const WD_LABELS = {
   stalled: 'not decoding',
   recovering: 'recovering',
   replug_needed: 'replug needed',
+  lost_control: 'no control channel',
   op25_stopped: 'OP25 stopped',
   paused: 'paused for analog',
   disabled: 'disabled',
@@ -201,6 +202,7 @@ const WD_EVENTS = {
   dongle_lost: 'Dongle unplugged',
   dongle_back: 'Dongle plugged back in',
   recovered: 'Decoding again',
+  lost_control: 'Lost control channel (dongle OK)',
   gave_up: 'Gave up; replug needed',
   manual_retry: 'Manual recovery',
   armed: 'Watching decode',
@@ -213,7 +215,7 @@ function renderWatchdog(wd) {
 
   // Banner
   const banner = $('wd-banner');
-  const show = ['replug_needed', 'stalled', 'recovering'].includes(wd.state);
+  const show = ['replug_needed', 'stalled', 'recovering', 'lost_control'].includes(wd.state);
   banner.hidden = !show;
   banner.classList.toggle('danger', wd.state === 'replug_needed');
   if (show) {
@@ -228,7 +230,7 @@ function renderWatchdog(wd) {
   dot.className = 'svc-dot';
   if (wd.state === 'ok') dot.classList.add('active');
   else if (wd.state === 'replug_needed') dot.classList.add('failed');
-  else if (wd.state === 'stalled' || wd.state === 'recovering') dot.classList.add('warn');
+  else if (['stalled', 'recovering', 'lost_control'].includes(wd.state)) dot.classList.add('warn');
   else if (wd.state === 'op25_stopped') dot.classList.add('inactive');
 
   let label = WD_LABELS[wd.state] || wd.state;
