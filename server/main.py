@@ -18,6 +18,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .receivers import router as receivers_router, regenerate_op25_config
+
 OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
 WEB_DIR        = Path(__file__).parent.parent / "web"
 RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
@@ -44,6 +46,7 @@ async def lifespan(app: FastAPI):
 
 # TODO: add token auth middleware if ever exposed beyond a private Tailscale network
 app = FastAPI(title="Squelch", lifespan=lifespan)
+app.include_router(receivers_router)
 
 
 async def _broadcast_status():
@@ -350,7 +353,9 @@ async def save_config(cfg: TrunkConfig):
     row    = f"{safe_name}\t{safe_freqs}\t0\t{nac_dec}\t{wacn_dec}\t{sys_dec}"
 
     tsv_path.write_text(f"{header}\n{row}\n")
-    return {"ok": True, "path": str(tsv_path)}
+    # Keep the multi_rx config (config/op25.json) in step with trunk.tsv
+    op25_err = regenerate_op25_config()
+    return {"ok": True, "path": str(tsv_path), "op25_config_error": op25_err}
 
 
 # ── Service status & control ──────────────────────────────────────────────────

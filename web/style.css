@@ -1041,3 +1041,41 @@ header {
 @media (min-width: 1024px) {
   body { max-width: 480px; }
 }
+
+/* ── Receivers (Status tab) ─────────────────────────────────────────────────── */
+#rx-cards { margin-bottom: 4px; }
+.rx-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.rx-detail {
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rx-system {
+  margin: 0 16px 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+  min-height: 16px;
+}
+.rx-system.warn { color: var(--warn); }
+.rx-hint {
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.4;
+  padding: 2px 4px;
+}
+.rx-setup {
+  margin: 8px 16px 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+}
+.rx-setup summary {
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.rx-setup .save-btn { margin-top: 16px; }

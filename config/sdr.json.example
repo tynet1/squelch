@@ -1,0 +1,6 @@
+{
+  "mode": "dual",
+  "sample_rate": 1000000,
+  "control": {"serial": "P25-NOOELEC", "gain": "LNA:39", "ppm": 0.0},
+  "voice":   {"serial": "P25-VOICE",   "gain": "LNA:39", "ppm": 0.0}
+}
