@@ -158,12 +158,20 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl enable op25.service op25-web.service
 
-# ── Sudoers rule (allow web UI to restart services without password) ───────────
+# ── USB reset helper (used by the watchdog when the dongle wedges) ────────────
+sudo install -o root -g root -m 0755 "$SCRIPT_DIR/scripts/squelch-usb-reset" /usr/local/sbin/squelch-usb-reset
+
+# ── Sudoers rule (allow web UI and watchdog to manage OP25 without password) ──
 SUDOERS_FILE="/etc/sudoers.d/op25-web"
+SYSTEMCTL="$(command -v systemctl)"
 sudo tee "$SUDOERS_FILE" > /dev/null <<EOF
-# Allow op25-web service to restart OP25 services via the web UI
-$CURRENT_USER ALL=(ALL) NOPASSWD: /bin/systemctl restart op25
-$CURRENT_USER ALL=(ALL) NOPASSWD: /bin/systemctl restart op25-web
+# Allow op25-web to restart OP25 services via the web UI, and let its
+# watchdog stop/start OP25 around a USB reset of the P25 dongle.
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL restart op25
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL restart op25-web
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL stop op25
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL start op25
+$CURRENT_USER ALL=(ALL) NOPASSWD: /usr/local/sbin/squelch-usb-reset
 EOF
 sudo chmod 440 "$SUDOERS_FILE"
 # Validate the sudoers file before leaving it in place

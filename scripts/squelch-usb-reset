@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Hard-reset one RTL-SDR dongle by de-authorizing and re-authorizing it in sysfs.
+# Installed root-owned to /usr/local/sbin and allowed via sudoers for the
+# Squelch user. Takes a sysfs USB device name (e.g. "1-1.2") and refuses
+# anything that isn't an RTL2832U-family dongle.
+set -euo pipefail
+
+dev="${1:-}"
+if [[ ! "$dev" =~ ^[0-9]+-[0-9.]+$ ]]; then
+    echo "usage: $0 <usb-sysfs-name, e.g. 1-1.2>" >&2
+    exit 2
+fi
+
+sys="/sys/bus/usb/devices/$dev"
+if [[ ! -d "$sys" ]]; then
+    echo "no such USB device: $dev" >&2
+    exit 1
+fi
+
+vendor="$(cat "$sys/idVendor")"
+product="$(cat "$sys/idProduct")"
+if [[ "$vendor" != "0bda" ]] || [[ ! "$product" =~ ^(2832|2838|2840)$ ]]; then
+    echo "refusing: $dev is $vendor:$product, not an RTL-SDR" >&2
+    exit 1
+fi
+
+echo 0 > "$sys/authorized"
+sleep 1
+echo 1 > "$sys/authorized"
+echo "reset $dev ($vendor:$product)"
