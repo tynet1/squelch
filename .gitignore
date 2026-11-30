@@ -8,3 +8,8 @@ config/trunk.tsv
 op25/
 *.log
 .DS_Store
+config/squelch.db*
+config/rr_account.json
+config/rr_account.tmp
+config/squelch_tags.tsv
+config/squelch_blacklist.tsv
