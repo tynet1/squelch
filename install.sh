@@ -105,6 +105,13 @@ if [ ! -f "$SCRIPT_DIR/squelch.env" ]; then
 #SQUELCH_BIND=127.0.0.1
 #SQUELCH_PORT=8888
 #
+# LAN mode for a go box with no internet (Tailscale can't sign in offline).
+# Set both lines, restart op25-web, then open http://<box-ip>:8888/ from a
+# phone on the box's Wi-Fi and sign in with this password (8+ characters).
+# Tailscale keeps working with no password. See README "Go box: LAN mode".
+#SQUELCH_BIND=0.0.0.0
+#SQUELCH_LAN_PASSWORD=
+#
 # Recording limits
 #SQUELCH_REC_MAX_MINUTES=120
 #SQUELCH_REC_KEEP_MB=2000

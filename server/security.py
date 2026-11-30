@@ -21,15 +21,34 @@ proxies to it. That alone keeps the LAN out. These guards cover the browser:
   server only listens on localhost.
 
 Set SQUELCH_ALLOWED_HOSTS="*" to turn the Host check off (not recommended).
+
+LAN mode (opt-in, for a go box with no internet)
+-------------------------------------------------
+Tailscale needs internet to log in, renew keys and issue certificates, so a go
+box in the field can lock you out of your own scanner. Set
+SQUELCH_LAN_PASSWORD (8+ characters) and SQUELCH_BIND=0.0.0.0, and a phone on
+the go box's Wi-Fi can open http://<box-ip>:8888/ and sign in with that
+password. Requests from this machine and from Tailscale addresses are trusted
+as before (tailscale serve keeps working, no password); every other peer must
+sign in, or send "Authorization: Bearer <password>". Sign-ins last 30 days;
+changing the password signs everyone out. With no password set, nothing about
+this applies.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import hmac
+import html
+import ipaddress
 import json
 import os
+import secrets
+import time
+from pathlib import Path
 from typing import Iterable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 DEFAULT_HOSTS = ("localhost", "127.0.0.1", "::1", "*.ts.net")
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -84,13 +103,180 @@ def origin_allowed(origin: str, hosts: Iterable[str], extra: Iterable[str]) -> b
     return any(parts.netloc == h.strip().lower() for h in hosts if h)
 
 
+# ── LAN mode ──────────────────────────────────────────────────────────────────
+
+LAN_COOKIE = "squelch_lan"
+LAN_SESSION_SECONDS = 30 * 24 * 3600
+LAN_MIN_PASSWORD = 8
+# Peers that never need the LAN password: this machine (tailscale serve
+# connects from 127.0.0.1) and Tailscale addresses. uvicorn replaces the peer
+# with X-Forwarded-For only when the proxy is 127.0.0.1, so a LAN client
+# cannot fake one of these.
+TRUSTED_NETS = [ipaddress.ip_network(n) for n in
+                ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
+# Paths a LAN peer may reach before signing in.
+LAN_OPEN_PATHS = {"/login", "/logout", "/login/status"}
+MAX_LOGIN_BODY = 4096
+
+
+def peer_trusted(client) -> bool:
+    if not client:
+        return True          # unix socket: only local processes
+    try:
+        addr = ipaddress.ip_address(client[0])
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in TRUSTED_NETS)
+
+
+def lan_host_ok(host: str) -> bool:
+    """Host names a phone on the go box's own network would use: an IP
+    address, a single-label name, or a .local/.lan/.home.arpa name. None of
+    these can be pointed at the box by someone else's DNS."""
+    name = _host_only(host)
+    if not name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return "." not in name or name.endswith((".local", ".lan", ".home.arpa"))
+
+
+class LanAuth:
+    """Password sign-in for LAN peers. Disabled unless a password is set."""
+
+    def __init__(self, password: str = "", secret_file: Optional[Path] = None,
+                 clock=time.time):
+        password = password or ""
+        self.too_short = 0 < len(password) < LAN_MIN_PASSWORD
+        self.enabled = len(password) >= LAN_MIN_PASSWORD
+        self._password = password.encode()
+        self._clock = clock
+        self._fails: dict[str, list[float]] = {}
+        secret = self._load_secret(secret_file) if self.enabled else b""
+        # Keyed on the password too, so changing it signs everyone out.
+        self._key = hashlib.sha256(secret + b"\0" + self._password).digest()
+
+    @staticmethod
+    def _load_secret(path: Optional[Path]) -> bytes:
+        if path is None:
+            return secrets.token_bytes(32)
+        try:
+            data = path.read_bytes()
+            if len(data) >= 32:
+                return data
+        except OSError:
+            pass
+        data = secrets.token_bytes(32)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        except OSError:
+            pass          # sessions then last until the next restart
+        return data
+
+    @classmethod
+    def from_env(cls) -> "LanAuth":
+        from .paths import DATA_DIR
+        auth = cls(os.getenv("SQUELCH_LAN_PASSWORD", ""), DATA_DIR / "lan_secret")
+        if auth.too_short:
+            print(f"security: SQUELCH_LAN_PASSWORD is shorter than {LAN_MIN_PASSWORD} "
+                  "characters; LAN mode stays off", flush=True)
+        return auth
+
+    def _sign(self, expires: int) -> str:
+        return hmac.new(self._key, str(expires).encode(), hashlib.sha256).hexdigest()
+
+    def new_session(self) -> str:
+        expires = int(self._clock()) + LAN_SESSION_SECONDS
+        return f"{expires}.{self._sign(expires)}"
+
+    def session_ok(self, value: str) -> bool:
+        try:
+            exp_s, sig = value.split(".", 1)
+            expires = int(exp_s)
+        except ValueError:
+            return False
+        return expires > self._clock() and hmac.compare_digest(sig, self._sign(expires))
+
+    def password_ok(self, password: str) -> bool:
+        return hmac.compare_digest(password.encode(), self._password)
+
+    def request_ok(self, headers: dict) -> bool:
+        auth = headers.get("authorization", "")
+        if auth[:7].lower() == "bearer " and self.password_ok(auth[7:].strip()):
+            return True
+        for part in headers.get("cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == LAN_COOKIE and self.session_ok(value):
+                return True
+        return False
+
+    # Five wrong passwords from one address, then a minute's wait.
+    def retry_after(self, ip: str) -> int:
+        now = self._clock()
+        recent = [t for t in self._fails.get(ip, []) if now - t < 60]
+        self._fails[ip] = recent
+        return int(60 - (now - recent[0])) + 1 if len(recent) >= 5 else 0
+
+    def record_failure(self, ip: str) -> None:
+        self._fails.setdefault(ip, []).append(self._clock())
+        if len(self._fails) > 1000:           # don't grow without bound
+            self._fails.pop(next(iter(self._fails)))
+
+    def clear_failures(self, ip: str) -> None:
+        self._fails.pop(ip, None)
+
+
+def _safe_next(value: str) -> str:
+    """Only same-site paths after sign-in (no //evil.com or schemes)."""
+    if not value.startswith("/") or value.startswith("//") or "\\" in value:
+        return "/"
+    return value
+
+
+LOGIN_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Squelch sign in</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+       background: #0d1117; color: #e6edf3; font: 16px -apple-system, system-ui, sans-serif; }}
+form {{ width: min(340px, calc(100% - 32px)); display: flex; flex-direction: column; gap: 12px; }}
+h1 {{ font-size: 22px; margin: 0 0 4px; letter-spacing: .08em; }}
+p {{ margin: 0; color: #8b949e; font-size: 14px; }}
+input, button {{ font: inherit; padding: 12px; border-radius: 10px; border: 1px solid #30363d; }}
+input {{ background: #161b22; color: inherit; }}
+button {{ background: #238636; color: #fff; border: 0; font-weight: 600; }}
+.err {{ color: #f85149; }}
+</style></head>
+<body><form method="post" action="/login">
+<h1>SQUELCH</h1>
+<p>Go box LAN mode. Enter the password from squelch.env.</p>
+{error}
+<input type="password" name="password" autocomplete="current-password" placeholder="Password" autofocus required>
+<input type="hidden" name="next" value="{next}">
+<button type="submit">Sign in</button>
+</form></body></html>
+"""
+
+
 class RequestGuard:
     """Pure ASGI middleware, so it covers WebSocket upgrades as well as HTTP."""
 
     def __init__(self, app, allowed_hosts: Optional[list[str]] = None,
                  allowed_origins: Optional[list[str]] = None,
-                 allowed_users: Optional[list[str]] = None):
+                 allowed_users: Optional[list[str]] = None,
+                 lan: Optional[LanAuth] = None):
         self.app = app
+        self.lan = lan if lan is not None else LanAuth.from_env()
         self.hosts = allowed_hosts if allowed_hosts is not None else allowed_hosts_from_env()
         self.origins = allowed_origins if allowed_origins is not None else allowed_origins_from_env()
         self.users = allowed_users if allowed_users is not None else allowed_users_from_env()
@@ -101,8 +287,14 @@ class RequestGuard:
 
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         host = headers.get("host", "")
+        lan_peer = self.lan.enabled and not peer_trusted(scope.get("client"))
+        path = scope.get("path", "")
 
-        reason = self._check(scope, headers, host)
+        reason = self._check(scope, headers, host, lan_peer)
+        if reason is None and self.lan.enabled and path in LAN_OPEN_PATHS and scope["type"] == "http":
+            return await self._lan_page(scope, receive, send, headers, lan_peer)
+        if reason is None and lan_peer and not self.lan.request_ok(headers):
+            reason = (401, "Sign in first")
         if reason is None:
             return await self.app(scope, receive, send)
 
@@ -111,17 +303,21 @@ class RequestGuard:
             await send({"type": "websocket.close", "code": 1008, "reason": reason[1]})
             return
         status, detail = reason
-        body = json.dumps({"detail": detail}).encode()
-        await send({"type": "http.response.start", "status": status,
-                    "headers": [(b"content-type", b"application/json"),
-                                (b"content-length", str(len(body)).encode())]})
-        await send({"type": "http.response.body", "body": body})
+        if status == 401:
+            if scope.get("method") == "GET" and "text/html" in headers.get("accept", ""):
+                target = path + ("?" + scope["query_string"].decode("latin-1") if scope.get("query_string") else "")
+                return await _respond(send, 303, b"", [(b"location", f"/login?next={quote(target)}".encode())])
+            return await _respond(send, 401, json.dumps({"detail": detail}).encode(),
+                                  [(b"content-type", b"application/json"), (b"x-squelch-login", b"1")])
+        await _respond(send, status, json.dumps({"detail": detail}).encode(),
+                       [(b"content-type", b"application/json")])
 
-    def _check(self, scope, headers: dict, host: str) -> Optional[tuple[int, str]]:
-        if not host_allowed(host, self.hosts):
+    def _check(self, scope, headers: dict, host: str, lan_peer: bool = False) -> Optional[tuple[int, str]]:
+        if not host_allowed(host, self.hosts) and not (lan_peer and lan_host_ok(host)):
             return 400, "Invalid host header"
 
-        if self.users:
+        # The Tailscale allowlist is about tailnet users; LAN peers sign in instead.
+        if self.users and not lan_peer:
             login = headers.get("tailscale-user-login", "").strip().lower()
             if login not in self.users:
                 return 403, "Not an allowed Tailscale user"
@@ -144,3 +340,72 @@ class RequestGuard:
         if site and site not in ("same-origin", "none"):
             return 403, "Cross-site request refused"
         return None
+
+    async def _lan_page(self, scope, receive, send, headers: dict, lan_peer: bool):
+        """/login, /logout and /login/status, answered here so they work before sign-in."""
+        path, method = scope["path"], scope.get("method", "GET").upper()
+        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        signed_in = not lan_peer or self.lan.request_ok(headers)
+
+        if path == "/login/status":
+            body = json.dumps({"lan_mode": True, "lan_peer": lan_peer, "signed_in": signed_in}).encode()
+            extra = [] if signed_in else [(b"x-squelch-login", b"1")]
+            return await _respond(send, 200 if signed_in else 401, body,
+                                  [(b"content-type", b"application/json"), *extra])
+
+        if path == "/logout":
+            if method != "POST":
+                return await _respond(send, 405, b"", [(b"allow", b"POST")])
+            return await _respond(send, 303, b"", [
+                (b"location", b"/login"),
+                (b"set-cookie", f"{LAN_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax".encode())])
+
+        # /login
+        nxt = _safe_next(query.get("next", ["/"])[0])
+        if method == "GET":
+            if signed_in:
+                return await _respond(send, 303, b"", [(b"location", nxt.encode())])
+            return await self._login_form(send, nxt, "")
+        if method != "POST":
+            return await _respond(send, 405, b"", [(b"allow", b"GET, POST")])
+
+        ip = (scope.get("client") or ("?",))[0]
+        wait = self.lan.retry_after(ip)
+        if wait:
+            return await self._login_form(send, nxt, f"Too many tries. Wait {wait} seconds.", 429)
+        form = parse_qs((await _read_body(receive)).decode("utf-8", "replace"))
+        nxt = _safe_next(form.get("next", [nxt])[0])
+        if not self.lan.password_ok(form.get("password", [""])[0]):
+            self.lan.record_failure(ip)
+            return await self._login_form(send, nxt, "Wrong password.", 401)
+        self.lan.clear_failures(ip)
+        cookie = (f"{LAN_COOKIE}={self.lan.new_session()}; Path=/; Max-Age={LAN_SESSION_SECONDS}; "
+                  "HttpOnly; SameSite=Lax")
+        return await _respond(send, 303, b"", [(b"location", nxt.encode()), (b"set-cookie", cookie.encode())])
+
+    @staticmethod
+    async def _login_form(send, nxt: str, error: str, status: int = 200):
+        err = f'<p class="err">{html.escape(error)}</p>' if error else ""
+        body = LOGIN_PAGE.format(error=err, next=html.escape(nxt, quote=True)).encode()
+        await _respond(send, status, body, [(b"content-type", b"text/html; charset=utf-8"),
+                                            (b"cache-control", b"no-store")])
+
+
+async def _read_body(receive) -> bytes:
+    body = b""
+    while True:
+        msg = await receive()
+        if msg["type"] != "http.request":
+            break
+        body += msg.get("body", b"")
+        if len(body) > MAX_LOGIN_BODY:
+            return b""
+        if not msg.get("more_body"):
+            break
+    return body
+
+
+async def _respond(send, status: int, body: bytes, headers: list) -> None:
+    await send({"type": "http.response.start", "status": status,
+                "headers": [*headers, (b"content-length", str(len(body)).encode())]})
+    await send({"type": "http.response.body", "body": body})

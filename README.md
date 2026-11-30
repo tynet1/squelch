@@ -237,7 +237,7 @@ To try it locally: run `scripts/mock_op25.py` (it speaks multi_rx's http termina
 
 ## Security
 
-Squelch has no passwords. Instead:
+Squelch has no passwords unless you turn on [LAN mode](#go-box-lan-mode). Instead:
 
 - **Localhost + `tailscale serve`.** The server listens on `127.0.0.1` only, and Tailscale publishes it to your tailnet over HTTPS (see [Start](#start)). Your LAN can't reach it.
 - **Host check.** Only requests for `localhost`, `127.0.0.1` or a `*.ts.net` name are served, which blocks DNS-rebinding attacks. Add names with `SQUELCH_ALLOWED_HOSTS` (comma separated; it replaces the default list).
@@ -245,7 +245,34 @@ Squelch has no passwords. Instead:
 - **Optional user allowlist.** Set `SQUELCH_ALLOWED_USERS=you@github` (Tailscale logins, comma separated) in `squelch.env` and only those tailnet users get in; `tailscale serve` supplies the `Tailscale-User-Login` header.
 - **RadioReference over HTTPS.** Your RR password goes with every API call, so the client only talks to the RR API over HTTPS.
 
-Settings for both services go in `squelch.env` next to `install.sh` (created on first install; restart `op25` and `op25-web` after editing). `SQUELCH_BIND=0.0.0.0` puts the server back on the LAN; don't.
+### Go box: LAN mode
+
+Tailscale needs the internet to sign in, renew node keys and renew the HTTPS certificate. In the field with no internet, that can lock you out of your own scanner. Two things help:
+
+1. In the Tailscale admin console, open the go box's **⋯** menu and choose **Disable key expiry**.
+2. Turn on LAN mode, so a phone on the go box's own Wi-Fi reaches Squelch with a password and no Tailscale at all.
+
+LAN mode is off unless you set a password. To turn it on, add these two lines to `squelch.env` (next to `install.sh`) and restart the web service:
+
+```bash
+SQUELCH_BIND=0.0.0.0
+SQUELCH_LAN_PASSWORD=pick-a-long-password
+```
+
+```bash
+sudo systemctl restart op25-web
+hostname -I        # the go box's addresses; use the one on its Wi-Fi
+```
+
+Then open `http://<that address>:8888/` on the phone and sign in. What changes and what doesn't:
+
+- **Tailscale is unchanged.** `https://<machine>.<tailnet>.ts.net/` still works with no password, because requests from this machine (`tailscale serve`) and from Tailscale addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) are trusted. `SQUELCH_ALLOWED_USERS` still applies to them.
+- **Everyone else must sign in.** Any other device on the LAN gets the sign-in page. A sign-in lasts 30 days; changing the password signs everyone out. Five wrong passwords from one address lock it out for a minute. Scripts can send `Authorization: Bearer <password>`.
+- **The LAN address is plain HTTP**, since the certificate belongs to the tailnet name. Use a password you don't use anywhere else, and only turn LAN mode on for a network you control (the go box's own hotspot or travel router).
+- The password must be at least 8 characters; a shorter one leaves LAN mode off (`journalctl -u op25-web` says so).
+- If Squelch runs in Docker or behind another proxy, every request arrives from that proxy's address and will be asked to sign in.
+
+Settings for both services go in `squelch.env` next to `install.sh` (created on first install; restart `op25` and `op25-web` after editing). `SQUELCH_BIND=0.0.0.0` puts the server on the LAN; only do that together with `SQUELCH_LAN_PASSWORD` (LAN mode).
 
 `SQUELCH_CONFIG_DIR` moves every config file (trunk.tsv, sdr.json, op25.json, lists.json, analog.json, `.analog_active`) together, for the web UI, the watchdog and OP25 alike. `SQUELCH_DATA_DIR` moves `squelch.db` and the RR credentials.
 
