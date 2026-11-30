@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
+from .paths import ANALOG_MARKER, SDR_JSON
+
 RTL_VENDOR   = "0bda"
 RTL_PRODUCTS = ("2832", "2838", "2840")
 SYSFS_USB    = Path("/sys/bus/usb/devices")
@@ -280,9 +282,9 @@ class WatchdogConfig:
     poll_seconds:   float = _env_float("SQUELCH_WD_POLL", 5)
     stall_seconds:  float = _env_float("SQUELCH_WD_STALL", 45)
     settle_seconds: float = _env_float("SQUELCH_WD_SETTLE", 60)
-    sdr_json:       Path  = Path(__file__).parent.parent / "config" / "sdr.json"
+    sdr_json:       Path  = SDR_JSON
     # Present while analog listening has stopped OP25 to borrow its dongle.
-    analog_marker:  Path  = Path(__file__).parent.parent / "config" / ".analog_active"
+    analog_marker:  Path  = ANALOG_MARKER
 
 
 @dataclass

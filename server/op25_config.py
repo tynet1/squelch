@@ -24,11 +24,7 @@ import json
 import sys
 from pathlib import Path
 
-ROOT        = Path(__file__).resolve().parent.parent
-CONFIG_DIR  = ROOT / "config"
-TRUNK_TSV   = CONFIG_DIR / "trunk.tsv"
-SDR_JSON    = CONFIG_DIR / "sdr.json"
-OP25_JSON   = CONFIG_DIR / "op25.json"
+from .paths import CONFIG_DIR, OP25_JSON, ROOT, SDR_JSON, TRUNK_TSV  # noqa: F401
 
 HTTP_PORT   = 8080     # OP25 http terminal (Squelch's server talks to this)
 AUDIO_PORT  = 23456    # OP25 voice audio out (UDP, s16le 8 kHz)

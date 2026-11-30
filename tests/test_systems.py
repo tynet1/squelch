@@ -52,6 +52,8 @@ class FakeRR:
 def app(tmp_path, monkeypatch):
     monkeypatch.setenv("SQUELCH_CONFIG_DIR", str(tmp_path))
     monkeypatch.delenv("RR_APP_KEY", raising=False)
+    import server.paths as paths
+    importlib.reload(paths)
     import server.main as main
     main = importlib.reload(main)
     main.rr_client = FakeRR()

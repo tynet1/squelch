@@ -63,14 +63,19 @@ EOF
 fi
 
 # ── Clone and build OP25 (boatbod fork) ──────────────────────────────────────
-echo -e "${YELLOW}[3/6] Cloning OP25 (boatbod fork)...${NC}"
+# Pinned: op25_ext/squelch_tk_p25.py patches tk_p25 internals, so an untested
+# upstream change can silently break two-dongle pinning. To try a newer
+# boatbod, run tests/test_squelch_tk_p25.py against it, then bump this (or
+# override once with OP25_REF=<commit> ./install.sh).
+OP25_REF="${OP25_REF:-a43e6cd8d78be991553a5db263f9280688679fb2}"
+echo -e "${YELLOW}[3/6] Fetching OP25 (boatbod fork) at ${OP25_REF:0:12}...${NC}"
 OP25_DIR="$SCRIPT_DIR/op25"
-if [ ! -d "$OP25_DIR" ]; then
+if [ ! -d "$OP25_DIR/.git" ]; then
     git clone https://github.com/boatbod/op25.git "$OP25_DIR"
 else
-    echo "  OP25 directory exists, pulling latest..."
-    git -C "$OP25_DIR" pull
+    git -C "$OP25_DIR" fetch origin
 fi
+git -C "$OP25_DIR" -c advice.detachedHead=false checkout "$OP25_REF"
 
 echo -e "${YELLOW}[4/6] Building and installing OP25 (this takes a few minutes)...${NC}"
 cd "$OP25_DIR"
@@ -84,6 +89,28 @@ python3 -m venv "$SCRIPT_DIR/venv"
 "$SCRIPT_DIR/venv/bin/pip" install -q -r "$SCRIPT_DIR/server/requirements.txt"
 
 # ── Config files ──────────────────────────────────────────────────────────────
+# Optional overrides for both services (SQUELCH_ALLOWED_USERS, SQUELCH_BIND,
+# SQUELCH_CONFIG_DIR, ...). Kept across re-installs.
+if [ ! -f "$SCRIPT_DIR/squelch.env" ]; then
+    cat > "$SCRIPT_DIR/squelch.env" <<'ENVEOF'
+# Squelch settings, read by op25.service and op25-web.service.
+# Restart both after editing:  sudo systemctl restart op25 op25-web
+#
+# Only these Tailscale users may use the web UI (comma separated logins,
+# as shown by `tailscale status`). Empty = anyone on your tailnet.
+#SQUELCH_ALLOWED_USERS=you@github
+#
+# Address the web server listens on. Keep 127.0.0.1 and reach it through
+# `tailscale serve` (HTTPS). 0.0.0.0 exposes it to your whole LAN.
+#SQUELCH_BIND=127.0.0.1
+#SQUELCH_PORT=8888
+#
+# Recording limits
+#SQUELCH_REC_MAX_MINUTES=120
+#SQUELCH_REC_KEEP_MB=2000
+ENVEOF
+fi
+
 if [ ! -f "$SCRIPT_DIR/config/trunk.tsv" ]; then
     cp "$SCRIPT_DIR/config/trunk.tsv.example" "$SCRIPT_DIR/config/trunk.tsv"
 fi
@@ -123,9 +150,11 @@ Type=simple
 User=$CURRENT_USER
 WorkingDirectory=$OP25_APP
 Environment=PYTHONPATH=$SCRIPT_DIR/op25_ext
-# Rebuild config/op25.json from trunk.tsv + sdr.json on every start
+Environment=SQUELCH_CONFIG_DIR=$SCRIPT_DIR/config
+EnvironmentFile=-$SCRIPT_DIR/squelch.env
+# Rebuild op25.json from trunk.tsv + sdr.json on every start
 ExecStartPre=/bin/sh -c 'cd $SCRIPT_DIR && $SCRIPT_DIR/venv/bin/python -m server.op25_config'
-ExecStart=/usr/bin/python3 $OP25_APP/multi_rx.py -c $SCRIPT_DIR/config/op25.json -v 1
+ExecStart=/usr/bin/python3 $OP25_APP/multi_rx.py -c \${SQUELCH_CONFIG_DIR}/op25.json -v 1
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
@@ -145,7 +174,12 @@ Wants=op25.service
 Type=simple
 User=$CURRENT_USER
 WorkingDirectory=$SCRIPT_DIR
-ExecStart=$SCRIPT_DIR/venv/bin/uvicorn server.main:app --host 0.0.0.0 --port 8888 --timeout-graceful-shutdown 3
+Environment=SQUELCH_CONFIG_DIR=$SCRIPT_DIR/config
+Environment=SQUELCH_BIND=127.0.0.1
+Environment=SQUELCH_PORT=8888
+EnvironmentFile=-$SCRIPT_DIR/squelch.env
+# Localhost only: reach it through tailscale serve (see README).
+ExecStart=$SCRIPT_DIR/venv/bin/uvicorn server.main:app --host \${SQUELCH_BIND} --port \${SQUELCH_PORT} --timeout-graceful-shutdown 3
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
@@ -181,6 +215,26 @@ if ! sudo visudo -c -f "$SUDOERS_FILE" 2>/dev/null; then
     sudo rm -f "$SUDOERS_FILE"
 fi
 
+# ── HTTPS on the tailnet via tailscale serve ──────────────────────────────────
+# The web server only listens on 127.0.0.1; tailscale serve publishes it to
+# your tailnet (not the LAN, not the internet) over HTTPS.
+SERVE_CMD="sudo tailscale serve --bg --https=443 http://127.0.0.1:8888"
+SERVE_URL=""
+if command -v tailscale >/dev/null 2>&1; then
+    echo -e "${YELLOW}Publishing the web UI on your tailnet with tailscale serve...${NC}"
+    if $SERVE_CMD >/dev/null 2>&1; then
+        TS_NAME=$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)
+        [ -n "$TS_NAME" ] && SERVE_URL="https://$TS_NAME/"
+    else
+        echo -e "${RED}  tailscale serve failed. Turn on HTTPS certificates for your tailnet"
+        echo -e "  (Tailscale admin console > DNS > HTTPS Certificates), then run:"
+        echo -e "    $SERVE_CMD${NC}"
+    fi
+else
+    echo -e "${RED}Tailscale not found. Install it, then run:"
+    echo -e "    $SERVE_CMD${NC}"
+fi
+
 echo -e "${GREEN}"
 echo "╔══════════════════════════════════════════════════════╗"
 echo "║            Squelch — Install Complete!               ║"
@@ -191,8 +245,9 @@ echo "║  1. Edit config/trunk.tsv with your P25 system info  ║"
 echo "║     (or use the gear icon in the web UI)             ║"
 echo "║  2. Reboot or re-login for udev group to take effect ║"
 echo "║  3. sudo systemctl start op25 op25-web               ║"
-echo "║  4. Access at http://<this-machine-ip>:8888          ║"
-echo "║     or via Tailscale at http://<tailscale-ip>:8888   ║"
+echo "║  4. Open https://<machine>.<tailnet>.ts.net/         ║"
+echo "║     (http://<ip>:8888 no longer works: the server    ║"
+echo "║      listens on 127.0.0.1 behind tailscale serve)    ║"
 echo "║                                                      ║"
 echo "║  LOGS:                                               ║"
 echo "║    sudo journalctl -u op25 -f                        ║"
@@ -200,3 +255,5 @@ echo "║    sudo journalctl -u op25-web -f                    ║"
 echo "║                                                      ║"
 echo "╚══════════════════════════════════════════════════════╝"
 echo -e "${NC}"
+[ -n "$SERVE_URL" ] && echo -e "${GREEN}Squelch is at $SERVE_URL${NC}"
+exit 0

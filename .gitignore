@@ -19,3 +19,4 @@ config/squelch_blacklist.tsv
 config/lists.json
 config/analog.json
 config/.analog_active
+squelch.env

@@ -39,10 +39,9 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-CONFIG_PATH = Path(__file__).parent.parent / "config" / "analog.json"
-# Exists only while analog has stopped OP25 to borrow its dongle. Anything that
-# auto-restarts OP25 (watchdogs) should leave it alone while this is present.
-PAUSE_MARKER = Path(__file__).parent.parent / "config" / ".analog_active"
+from .paths import ANALOG_JSON as CONFIG_PATH, ANALOG_MARKER as PAUSE_MARKER
+# PAUSE_MARKER exists only while analog has stopped OP25 to borrow its dongle.
+# Anything that auto-restarts OP25 (watchdogs) leaves it alone while present.
 RTL_FM_BIN  = os.getenv("RTL_FM_BIN", "rtl_fm")
 RTL_TEST_BIN = os.getenv("RTL_TEST_BIN", "rtl_test")
 OP25_SERVICE = "op25"

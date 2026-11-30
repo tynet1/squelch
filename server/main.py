@@ -24,18 +24,15 @@ from . import op25_client, op25_config
 from .lists import KINDS, TalkgroupLists
 from .watchdog import Actions, Watchdog, find_rtl_dongles
 from . import analog
+from .security import RequestGuard
+
+from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, WEB_DIR
 
 OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
-WEB_DIR        = Path(__file__).parent.parent / "web"
-RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
-CONFIG_DIR     = Path(os.getenv("SQUELCH_CONFIG_DIR", str(Path(__file__).parent.parent / "config")))  # OP25 runs from here
-DATA_DIR       = Path(os.getenv("SQUELCH_DATA_DIR", str(CONFIG_DIR)))
 
 store      = Store(DATA_DIR / "squelch.db")
 rr_creds   = CredentialStore(DATA_DIR / "rr_account.json")
 rr_client  = RRClient()
-LISTS_FILE     = Path(os.getenv("SQUELCH_LISTS_FILE",
-                                str(Path(__file__).parent.parent / "config" / "lists.json")))
 
 # Seconds of no upstream audio before the feed is considered stalled and reconnected.
 STALL_TIMEOUT  = float(os.getenv("SQUELCH_STALL_TIMEOUT", "15"))
@@ -117,8 +114,9 @@ async def lifespan(app: FastAPI):
     await analog.tuner.stop()   # give a borrowed dongle back to OP25
 
 
-# TODO: add token auth middleware if ever exposed beyond a private Tailscale network
 app = FastAPI(title="Squelch", lifespan=lifespan)
+# Host/Origin checks (and optional Tailscale identity); see server/security.py.
+app.add_middleware(RequestGuard)
 app.include_router(receivers_router)
 app.include_router(analog.router)
 
