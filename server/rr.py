@@ -24,10 +24,23 @@ from pathlib import Path
 from typing import Any, Optional
 
 WSDL_VERSION = os.getenv("RR_API_VERSION", "18")
+# HTTPS only: every call carries the RR username, password and app key.
 WSDL_URL = os.getenv(
     "RR_WSDL_URL",
-    f"http://api.radioreference.com/soap2/?wsdl&v={WSDL_VERSION}&s=rpc",
+    f"https://api.radioreference.com/soap2/?wsdl&v={WSDL_VERSION}&s=rpc",
 )
+
+
+def _require_https(url: str, what: str) -> None:
+    if not url.lower().startswith("https://"):
+        raise RRError(f"Refusing to send RadioReference credentials over plain HTTP ({what}: {url})", 500)
+
+
+def force_https(url: str) -> str:
+    """The WSDL advertises its own endpoint, which may be http://. Upgrade it."""
+    if url.lower().startswith("http://"):
+        return "https://" + url[len("http://"):]
+    return url
 
 
 class RRError(Exception):
@@ -214,8 +227,10 @@ def parse_system(sid: int, details: dict, sites: list, talkgroups: list, cats: l
 
 class RRClient:
     def __init__(self, wsdl_url: str = WSDL_URL):
+        _require_https(wsdl_url, "WSDL")
         self.wsdl_url = wsdl_url
         self._client = None
+        self._service = None
         self._lock = threading.Lock()
 
     def _soap(self):
@@ -227,13 +242,15 @@ class RRClient:
                 except ImportError as e:  # pragma: no cover
                     raise RRError("The zeep package is missing; re-run install.sh", 500) from e
                 try:
-                    self._client = Client(
+                    client = Client(
                         self.wsdl_url,
                         transport=Transport(timeout=30, operation_timeout=60),
                         settings=Settings(strict=False),
                     )
                 except Exception as e:
                     raise RRError(f"Could not reach the RadioReference API: {e}") from e
+                self._service = _https_service(client)
+                self._client = client
             return self._client
 
     def _auth(self, creds: dict):
@@ -253,7 +270,7 @@ class RRClient:
         client = self._soap()
         auth = self._auth(creds)
         try:
-            result = getattr(client.service, method)(*args, auth)
+            result = getattr(self._service, method)(*args, auth)
         except RRError:
             raise
         except Exception as e:
@@ -290,3 +307,21 @@ def _translate_fault(e: Exception) -> RRError:
     if "invalid" in low and ("sid" in low or "system" in low):
         return RRError(f"RadioReference has no such system: {msg}", 404)
     return RRError(f"RadioReference error: {msg}")
+
+
+def _https_service(client):
+    """A service proxy bound to the WSDL's endpoint, upgraded to HTTPS.
+
+    zeep's client.service posts to whatever address the WSDL lists, and RR's
+    WSDL has listed http:// in the past. Build the proxy ourselves so the
+    password can never go out in the clear, whatever the WSDL says.
+    """
+    for service in client.wsdl.services.values():
+        for port in service.ports.values():
+            address = port.binding_options.get("address") or ""
+            if not address:
+                continue
+            address = force_https(address)
+            _require_https(address, "endpoint")
+            return client.create_service(port.binding.name, address)
+    raise RRError("The RadioReference WSDL lists no endpoint")
