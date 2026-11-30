@@ -122,7 +122,8 @@ class MockOP25Handler(BaseHTTPRequestHandler):
             # Stream 8kHz mono s16le — keeps going until client disconnects
             self.send_response(200)
             self.send_header("Content-Type", "audio/x-raw-signed-int")
-            self.send_header("Transfer-Encoding", "chunked")
+            # No Content-Length and no chunked framing: an HTTP/1.0 body that
+            # runs until the connection closes.
             self.end_headers()
             try:
                 while True:

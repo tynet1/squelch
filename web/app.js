@@ -8,49 +8,90 @@ let isPlaying = false;
 let wsReconnectTimer = null;
 let ws = null;
 
-// muteList: Map<tgid (number), tag (string)>  — persisted to localStorage
-const muteList = new Map(
-  JSON.parse(localStorage.getItem('op25_mute_list') || '[]')
-);
-function saveMuteList() {
-  localStorage.setItem('op25_mute_list', JSON.stringify([...muteList]));
+// Mute and lockout lists live on the server (config/lists.json) so every
+// browser shares them and auto-lockout runs with no tab open. These Maps are
+// a local mirror, refreshed by the server's "lists" WebSocket message.
+// Map<tgid (number), tag (string)>
+const muteList    = new Map();
+const lockoutList = new Map();
+let listsMigrated = false;
+
+function isMuted(tgid)     { return muteList.has(Number(tgid)); }
+function isLockedOut(tgid) { return lockoutList.has(Number(tgid)); }
+
+function applyLists({ mute = [], lockout = [] }) {
+  muteList.clear();
+  mute.forEach(({ tgid, tag }) => muteList.set(Number(tgid), tag));
+  lockoutList.clear();
+  lockout.forEach(({ tgid, tag }) => lockoutList.set(Number(tgid), tag));
+  onListsChanged();
+  if (!listsMigrated) migrateLocalLists();
 }
-function isMuted(tgid) { return muteList.has(Number(tgid)); }
-function toggleMute(tgid, tag) {
-  tgid = Number(tgid);
-  if (muteList.has(tgid)) {
-    muteList.delete(tgid);
-  } else {
-    muteList.set(tgid, tag || 'Unknown');
-  }
-  saveMuteList();
+
+function onListsChanged() {
   applyCurrentMute();
   renderMutedGroups();
   if (recentCalls.length) renderCallList();
-  refreshTgList();
+  renderTgList();
+  if (currentCall) {
+    const muted = isMuted(currentCall.tgid);
+    callBadge.textContent = muted ? 'MUTED' : 'ACTIVE';
+    callBadge.className   = muted ? 'call-badge muted' : 'call-badge active';
+    updateMuteBtn(currentCall.tgid, currentCall.tag, muted);
+  }
 }
 
-// lockoutList: Set<tgid (number)> with tag cache — persisted to localStorage
-const lockoutList = new Map(
-  JSON.parse(localStorage.getItem('op25_lockout_list') || '[]')
-);
-function saveLockoutList() {
-  localStorage.setItem('op25_lockout_list', JSON.stringify([...lockoutList]));
+// One-time move of lists this browser kept in localStorage before they
+// moved server-side. Merged, so it never overwrites what's already there.
+function migrateLocalLists() {
+  listsMigrated = true;
+  let mute = [], lockout = [];
+  try {
+    mute    = JSON.parse(localStorage.getItem('op25_mute_list')    || '[]');
+    lockout = JSON.parse(localStorage.getItem('op25_lockout_list') || '[]');
+  } catch (_) { return; }
+  if (!mute.length && !lockout.length) return;
+  fetch('/api/lists/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mute, lockout }),
+  }).then(r => {
+    if (!r.ok) return;
+    try {
+      localStorage.removeItem('op25_mute_list');
+      localStorage.removeItem('op25_lockout_list');
+    } catch (_) {}
+  }).catch(() => {});
 }
-function isLockedOut(tgid) { return lockoutList.has(Number(tgid)); }
+
+async function setListEntry(kind, tgid, tag, on) {
+  const list = kind === 'mute' ? muteList : lockoutList;
+  // Optimistic local update; the server's broadcast confirms it.
+  if (on) list.set(tgid, tag || 'Unknown'); else list.delete(tgid);
+  onListsChanged();
+  try {
+    const r = await fetch(`/api/lists/${kind}/${tgid}`, on
+      ? { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tag: tag || '' }) }
+      : { method: 'DELETE' });
+    if (r.ok) applyLists(await r.json());
+    else throw new Error(r.status);
+  } catch (e) {
+    console.warn('List update failed', kind, tgid, e);
+    // Roll back the optimistic change
+    if (on) list.delete(tgid); else list.set(tgid, tag || 'Unknown');
+    onListsChanged();
+  }
+}
+
+function toggleMute(tgid, tag) {
+  tgid = Number(tgid);
+  setListEntry('mute', tgid, tag, !muteList.has(tgid));
+}
+
 function toggleLockout(tgid, tag) {
   tgid = Number(tgid);
-  if (lockoutList.has(tgid)) {
-    lockoutList.delete(tgid);
-  } else {
-    lockoutList.set(tgid, tag || 'Unknown');
-  }
-  saveLockoutList();
-  refreshTgList();
-  // If current call is now locked out, fire immediately
-  if (currentCall && currentCall.tgid === tgid && lockoutList.has(tgid)) {
-    apiPost('/api/lockout');
-  }
+  // The server locks out the current call immediately if it matches.
+  setListEntry('lockout', tgid, tag, !lockoutList.has(tgid));
 }
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
@@ -97,7 +138,9 @@ function connectWS() {
         renderWatchdog(status);
         return;
       }
-      if (status.error) {
+      if (status.type === 'lists') {
+        applyLists(status);
+      } else if (status.error) {
         setConnectionState('error');
       } else {
         setConnectionState('live');
@@ -272,10 +315,7 @@ function updateStatus(s) {
     rssiLabel.textContent = `Signal ${pct}%${ppmStr}`;
   }
 
-  // Auto-lockout: if this TG is in our lockout list, tell OP25 immediately
-  if (tgid && tgid !== 0 && isLockedOut(tgid)) {
-    apiPost('/api/lockout');
-  }
+  // Auto-lockout is enforced by the server (see _maybe_auto_lockout).
 
   // Keep Groups tab active dot in sync
   if (tgid) updateTgActiveState(tgid);
@@ -328,12 +368,13 @@ function renderMutedGroups() {
   });
 }
 
-$('muted-clear-btn').addEventListener('click', () => {
-  muteList.clear();
-  saveMuteList();
-  applyCurrentMute();
-  renderMutedGroups();
-  if (recentCalls.length) renderCallList();
+$('muted-clear-btn').addEventListener('click', async () => {
+  try {
+    const r = await fetch('/api/lists/mute', { method: 'DELETE' });
+    if (r.ok) applyLists(await r.json());
+  } catch (e) {
+    console.warn('Clear mute list failed', e);
+  }
 });
 
 // Render muted groups on sheet open
@@ -409,58 +450,158 @@ setInterval(() => {
 }, 10000);
 
 // ── Audio ─────────────────────────────────────────────────────────────────────
+// The player keeps itself connected: on an error, an ended stream, or no
+// playback progress for AUDIO_STALL_MS it reconnects with exponential backoff
+// (1s, 2s, 4s … capped at 30s, with jitter) until the user taps stop.
+const AUDIO_STALL_MS   = 12000;
+const AUDIO_STABLE_MS  = 15000;   // playing this long resets the backoff
+const AUDIO_MAX_BACKOFF = 30000;
+
+let wantAudio        = false;     // user intent: should audio be playing?
+let audioAttempt     = 0;         // consecutive failed attempts
+let audioRetryTimer  = null;
+let audioCountdown   = null;
+let audioStableTimer = null;
+let audioLastProgress = 0;
+let audioInternalPause = false;   // pause() calls we make ourselves
+
 playBtn.addEventListener('click', () => {
-  if (isPlaying) {
-    stopAudio();
-  } else {
-    startAudio();
-  }
+  if (wantAudio) stopAudio(); else startAudio();
 });
 
 function startAudio() {
-  // iOS Safari requires the audio src to be set after a user gesture
-  audioPlayer.src = '/stream';
-  audioPlayer.load();
-
-  const playPromise = audioPlayer.play();
-  if (playPromise !== undefined) {
-    playPromise
-      .then(() => setPlayingState(true))
-      .catch(() => {
-        audioStatus.textContent = 'Playback blocked — tap again';
-        setPlayingState(false);
-      });
-  }
+  wantAudio = true;
+  audioAttempt = 0;
+  setPlayingState(true);
+  connectAudio();
 }
 
 function stopAudio() {
-  audioPlayer.pause();
-  audioPlayer.src = '';
+  wantAudio = false;
+  clearAudioTimers();
+  resetAudioElement();
   setPlayingState(false);
+}
+
+function clearAudioTimers() {
+  clearTimeout(audioRetryTimer);   audioRetryTimer = null;
+  clearInterval(audioCountdown);   audioCountdown = null;
+  clearTimeout(audioStableTimer);  audioStableTimer = null;
+}
+
+function resetAudioElement() {
+  audioInternalPause = true;
+  audioPlayer.pause();
+  audioPlayer.removeAttribute('src');
+  audioPlayer.load();
+  audioInternalPause = false;
+}
+
+function connectAudio() {
+  clearAudioTimers();
+  if (!wantAudio) return;
+  audioStatus.textContent = audioAttempt ? 'Reconnecting…' : 'Connecting…';
+  audioLastProgress = Date.now();
+  // Cache-buster so Safari never reuses a dead connection.
+  audioPlayer.src = `/stream?t=${Date.now()}`;
+  audioPlayer.load();
+  const p = audioPlayer.play();
+  if (p !== undefined) {
+    p.catch(err => {
+      if (!wantAudio) return;
+      if (err && err.name === 'NotAllowedError') {
+        // Browser wants a fresh tap (e.g. iOS after a long background spell).
+        stopAudio();
+        audioStatus.textContent = 'Playback blocked — tap to resume';
+      } else if (err && err.name !== 'AbortError') {
+        scheduleAudioRetry();
+      }
+    });
+  }
+}
+
+function scheduleAudioRetry() {
+  if (!wantAudio || audioRetryTimer) return;
+  clearAudioTimers();
+  resetAudioElement();
+  const base  = Math.min(AUDIO_MAX_BACKOFF, 1000 * 2 ** audioAttempt);
+  const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+  audioAttempt++;
+  audioBars.classList.remove('active');
+
+  const due = Date.now() + delay;
+  const tick = () => {
+    const secs = Math.max(1, Math.ceil((due - Date.now()) / 1000));
+    audioStatus.textContent = `Stream lost — retrying in ${secs}s`;
+  };
+  tick();
+  audioCountdown  = setInterval(tick, 1000);
+  audioRetryTimer = setTimeout(() => { audioRetryTimer = null; connectAudio(); }, delay);
+}
+
+function retryAudioNow() {
+  if (!wantAudio) return;
+  audioAttempt = 0;
+  connectAudio();
 }
 
 function setPlayingState(playing) {
   isPlaying = playing;
-  if (playing) {
-    playBtn.classList.add('playing');
-    iconPlay.style.display = 'none';
-    iconPause.style.display = '';
-    audioStatus.textContent = 'Streaming live audio';
-    audioBars.classList.add('active');
-  } else {
-    playBtn.classList.remove('playing');
-    iconPlay.style.display = '';
-    iconPause.style.display = 'none';
+  playBtn.classList.toggle('playing', playing);
+  iconPlay.style.display  = playing ? 'none' : '';
+  iconPause.style.display = playing ? '' : 'none';
+  if (!playing) {
     audioStatus.textContent = 'Tap to start audio';
     audioBars.classList.remove('active');
   }
 }
 
-audioPlayer.addEventListener('ended', () => setPlayingState(false));
-audioPlayer.addEventListener('error', () => {
-  audioStatus.textContent = 'Stream error — tap to retry';
-  setPlayingState(false);
+audioPlayer.addEventListener('playing', () => {
+  if (!wantAudio) return;
+  audioLastProgress = Date.now();
+  audioStatus.textContent = 'Streaming live audio';
+  audioBars.classList.add('active');
+  clearTimeout(audioStableTimer);
+  audioStableTimer = setTimeout(() => { audioAttempt = 0; }, AUDIO_STABLE_MS);
 });
+audioPlayer.addEventListener('timeupdate', () => { audioLastProgress = Date.now(); });
+audioPlayer.addEventListener('waiting', () => {
+  if (wantAudio && !audioRetryTimer) audioStatus.textContent = 'Buffering…';
+});
+audioPlayer.addEventListener('ended', () => scheduleAudioRetry());
+audioPlayer.addEventListener('error', () => {
+  // Fires with an empty src after resetAudioElement(); ignore that case.
+  if (audioPlayer.getAttribute('src')) scheduleAudioRetry();
+});
+audioPlayer.addEventListener('pause', () => {
+  // A pause we didn't cause (lock-screen / Control Center) means the user
+  // wants it stopped, so don't fight them by reconnecting.
+  if (audioInternalPause || audioPlayer.ended || audioPlayer.error) return;
+  if (wantAudio && !audioRetryTimer) stopAudio();
+});
+
+// Watchdog: the element can sit "playing" forever on a dead socket.
+setInterval(() => {
+  if (wantAudio && !audioRetryTimer && Date.now() - audioLastProgress > AUDIO_STALL_MS) {
+    scheduleAudioRetry();
+  }
+}, 2000);
+
+// Network came back or the tab returned to the foreground: don't wait out the backoff.
+window.addEventListener('online', retryAudioNow);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && wantAudio && audioRetryTimer) retryAudioNow();
+});
+
+// Lock-screen / Control Center buttons
+if ('mediaSession' in navigator) {
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: 'Squelch', artist: 'Live scanner audio' });
+    navigator.mediaSession.setActionHandler('play',  () => { if (!wantAudio) startAudio(); });
+    navigator.mediaSession.setActionHandler('pause', () => { if (wantAudio) stopAudio(); });
+    navigator.mediaSession.setActionHandler('stop',  () => { if (wantAudio) stopAudio(); });
+  } catch (_) {}
+}
 
 // ── Control buttons ───────────────────────────────────────────────────────────
 $('btn-hold').addEventListener('click', () => apiPost('/api/hold'));
@@ -689,6 +830,13 @@ async function refreshStatus() {
   // Dependencies
   setDep('dep-op25api', data.op25_api,  data.op25_api  ? 'Responding' : 'Unreachable');
   setDep('dep-ffmpeg',  data.ffmpeg,    data.ffmpeg    ? 'Available'  : 'Not found');
+  if (data.audio) {
+    const a = data.audio;
+    const label = !a.running ? 'Idle (no listeners)'
+      : a.upstream === 'live' ? `Live · ${a.listeners} listener${a.listeners !== 1 ? 's' : ''}`
+      : `${a.upstream === 'connecting' ? 'Connecting' : 'Reconnecting'}${a.last_error ? ` — ${a.last_error}` : ''}`;
+    setDep('dep-audio', !a.running || a.upstream === 'live', label);
+  }
   setDep('dep-rtlsdr',  data.rtlsdr,   data.rtlsdr   ? 'Detected'   : 'Not detected');
   if (data.watchdog) renderWatchdog(data.watchdog);
 
