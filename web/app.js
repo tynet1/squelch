@@ -995,10 +995,13 @@ async function refreshStatus() {
   setDep('dep-ffmpeg',  data.ffmpeg,    data.ffmpeg    ? 'Available'  : 'Not found');
   if (data.audio) {
     const a = data.audio;
+    const who = `${a.listeners} listener${a.listeners !== 1 ? 's' : ''}`;
+    const healthy = !a.running || a.upstream === 'live' || a.upstream === 'listening';
     const label = !a.running ? 'Idle (no listeners)'
-      : a.upstream === 'live' ? `Live · ${a.listeners} listener${a.listeners !== 1 ? 's' : ''}`
+      : a.upstream === 'live' ? `Live · ${who}`
+      : a.upstream === 'listening' ? `Waiting for a call · ${who}`
       : `${a.upstream === 'connecting' ? 'Connecting' : 'Reconnecting'}${a.last_error ? ` — ${a.last_error}` : ''}`;
-    setDep('dep-audio', !a.running || a.upstream === 'live', label);
+    setDep('dep-audio', healthy, label);
   }
   setDep('dep-rtlsdr',  data.rtlsdr,   data.rtlsdr   ? 'Detected'   : 'Not detected');
   if (data.watchdog) renderWatchdog(data.watchdog);

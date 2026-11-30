@@ -1,13 +1,27 @@
 """
 Shared audio pipeline.
 
-One upstream connection to OP25's PCM feed and one ffmpeg encoder serve every
-listener (browser tabs and the recorder). The pipeline is:
+One upstream audio source and one ffmpeg encoder serve every listener
+(browser tabs and the recorder). The pipeline is:
 
-    OP25 /feed (s16le 8 kHz mono) ──► ffmpeg stdin ──► MP3 ──► fan-out queues
+    OP25 UDP audio (s16le 8 kHz mono) ──► ffmpeg stdin ──► MP3 ──► fan-out queues
+
+Upstream sources (SQUELCH_AUDIO_SOURCE):
+  udp://HOST:PORT  (default udp://127.0.0.1:23456) what boatbod multi_rx sends
+                   when a channel's "destination" is udp://HOST:PORT: one
+                   datagram per 20 ms voice frame (320 bytes = 160 samples of
+                   s16le 8 kHz mono), plus 2-byte control flags (0 = drain at
+                   end of call, 1 = drop) which are not audio and are skipped.
+                   OP25 only sends during calls, so silence between calls is
+                   normal ("listening"), not a fault.
+  http://.../feed  a raw PCM HTTP stream (older setups, or a relay).
 
 Robustness rules:
-  * If the upstream feed errors or delivers no bytes for STALL_TIMEOUT seconds,
+  * UDP: if the socket can't be bound (e.g. something else owns the port) or
+    errors, it is reopened with exponential backoff. If audio stops for
+    STALL_TIMEOUT seconds mid-call the state drops back to "listening" and the
+    socket is reopened once; a hung OP25 itself is the watchdog's job.
+  * HTTP: if the feed errors or delivers no bytes for STALL_TIMEOUT seconds,
     it is dropped and reconnected with exponential backoff.
   * While upstream is silent or reconnecting, digital silence is fed to ffmpeg
     in real time, so listeners keep receiving a valid MP3 stream instead of
@@ -23,6 +37,7 @@ import logging
 import time
 from collections import deque
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -36,11 +51,27 @@ ENCODER_TIMEOUT  = 10.0                     # ffmpeg must emit something this of
 QUEUE_CHUNKS     = 64                       # per-listener buffer (~4 KB chunks)
 MAX_BACKOFF      = 30.0
 BURST_BYTES      = 12 * 1024                # recent audio sent on connect (~3s @ 32 kbps)
+UDP_QUEUE        = 500                      # datagrams buffered between socket and ffmpeg (~10s)
+LIVE_HOLD        = 2.0                      # "live" this long after the last UDP frame (s)
+DEFAULT_SOURCE   = "udp://127.0.0.1:23456"
+
+
+def parse_source(source: str) -> tuple[str, str, int]:
+    """("udp", host, port) or ("http", url, 0)."""
+    u = urlparse(source)
+    if u.scheme == "udp":
+        if not u.port:
+            raise ValueError(f"audio source {source!r} needs a port")
+        return "udp", u.hostname or "127.0.0.1", u.port
+    if u.scheme in ("http", "https"):
+        return "http", source, 0
+    raise ValueError(f"audio source {source!r} must be udp://host:port or http(s)://...")
 
 
 class AudioHub:
-    def __init__(self, feed_url: str, stall_timeout: float = 15.0, idle_grace: float = 10.0):
-        self.feed_url      = feed_url
+    def __init__(self, source: str = DEFAULT_SOURCE, stall_timeout: float = 15.0, idle_grace: float = 10.0):
+        self.source        = source
+        self.kind, self.feed_url, self.udp_port = parse_source(source)
         self.stall_timeout = stall_timeout
         self.idle_grace    = idle_grace
 
@@ -53,7 +84,7 @@ class AudioHub:
         self._stop_handle: Optional[asyncio.TimerHandle] = None
 
         # Observable state (exposed via /api/services)
-        self.upstream_state     = "idle"   # idle | connecting | live | reconnecting
+        self.upstream_state     = "idle"   # idle | connecting | listening | live | reconnecting
         self.upstream_restarts  = 0
         self.encoder_restarts   = 0
         self.last_upstream_byte: Optional[float] = None
@@ -107,6 +138,7 @@ class AudioHub:
         return {
             "running": self._task is not None and not self._task.done(),
             "listeners": self.listeners,
+            "source": self.source,
             "upstream": self.upstream_state,
             "upstream_restarts": self.upstream_restarts,
             "encoder_restarts": self.encoder_restarts,
@@ -165,7 +197,8 @@ class AudioHub:
             stderr=asyncio.subprocess.DEVNULL,
         )
         writer = _PcmWriter(proc.stdin)
-        feeder = asyncio.create_task(self._feed_upstream(writer))
+        feed = self._feed_udp if self.kind == "udp" else self._feed_upstream
+        feeder = asyncio.create_task(feed(writer))
         filler = asyncio.create_task(self._fill_silence(writer))
         try:
             while True:
@@ -218,6 +251,56 @@ class AudioHub:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, MAX_BACKOFF)
 
+    async def _feed_udp(self, writer: "_PcmWriter") -> None:
+        loop = asyncio.get_running_loop()
+        backoff = 1.0
+        while True:
+            self.upstream_state = "connecting" if self.upstream_restarts == 0 else "reconnecting"
+            queue: asyncio.Queue = asyncio.Queue(maxsize=UDP_QUEUE)
+            transport = None
+            try:
+                transport, _ = await loop.create_datagram_endpoint(
+                    lambda: _UdpAudio(queue), local_addr=(self.feed_url, self.udp_port))
+                self.upstream_state = "listening"
+                self.last_error = None
+                backoff = 1.0
+                while True:
+                    try:
+                        data = await asyncio.wait_for(queue.get(), LIVE_HOLD)
+                    except asyncio.TimeoutError:
+                        if self.upstream_state == "live":
+                            self.upstream_state = "listening"
+                        if (self.last_upstream_byte is not None and
+                                time.monotonic() - self.last_upstream_byte >= self.stall_timeout
+                                and writer.mid_call):
+                            # Audio stopped mid-call with no end-of-call flag:
+                            # reopen the socket once in case it went bad.
+                            writer.mid_call = False
+                            raise OSError(f"no audio for {self.stall_timeout:.0f}s mid-call")
+                        continue
+                    if isinstance(data, Exception):
+                        raise data
+                    if len(data) == 2:
+                        # OP25 control flag (0 = drain / end of call, 1 = drop)
+                        writer.drop_partial()
+                        writer.mid_call = False
+                        continue
+                    self.upstream_state = "live"
+                    self.last_upstream_byte = time.monotonic()
+                    writer.mid_call = True
+                    await writer.write_pcm(data)
+            except OSError as e:
+                self.last_error = f"upstream: udp {self.feed_url}:{self.udp_port}: {e}"
+            finally:
+                if transport is not None:
+                    transport.close()
+            writer.drop_partial()
+            self.upstream_restarts += 1
+            self.upstream_state = "reconnecting"
+            log.info("audio upstream lost (%s); retrying in %.0fs", self.last_error, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, MAX_BACKOFF)
+
     async def _fill_silence(self, writer: "_PcmWriter") -> None:
         """Keep ffmpeg fed with real-time silence whenever upstream is quiet."""
         last_tick = time.monotonic()
@@ -238,6 +321,7 @@ class _PcmWriter:
         self._stdin = stdin
         self._carry = b""
         self.last_write: Optional[float] = None
+        self.mid_call = False
 
     async def write_pcm(self, data: bytes) -> None:
         data = self._carry + data
@@ -257,3 +341,25 @@ class _PcmWriter:
     async def _write(self, data: bytes) -> None:
         self._stdin.write(data)
         await self._stdin.drain()
+
+
+class _UdpAudio(asyncio.DatagramProtocol):
+    """Hands OP25's datagrams to the feeder; drops the oldest if it falls behind."""
+
+    def __init__(self, queue: asyncio.Queue):
+        self.queue = queue
+
+    def _put(self, item) -> None:
+        if self.queue.full():
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        self.queue.put_nowait(item)
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        if data:
+            self._put(data)
+
+    def error_received(self, exc: Exception) -> None:
+        self._put(exc if isinstance(exc, OSError) else OSError(str(exc)))

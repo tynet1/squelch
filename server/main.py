@@ -19,7 +19,8 @@ from pydantic import BaseModel
 from .receivers import router as receivers_router, regenerate_op25_config
 from .rr import CredentialStore, RRClient, RRError, parse_system_id
 from .store import ACTIVE_SITE, ACTIVE_SYSTEM, Store
-from .audio import AudioHub
+from .audio import DEFAULT_SOURCE as DEFAULT_AUDIO_SOURCE, AudioHub
+from . import op25_client, op25_config
 from .lists import KINDS, TalkgroupLists
 from .watchdog import Actions, Watchdog, find_rtl_dongles
 from . import analog
@@ -43,7 +44,11 @@ LOCKOUT_REPEAT = 3.0
 
 ws_clients: list[WebSocket] = []
 
-audio_hub = AudioHub(f"{OP25_URL}/feed", stall_timeout=STALL_TIMEOUT)
+# Where OP25's decoded voice comes from. op25.json points every channel's
+# "destination" at udp://127.0.0.1:23456; an http(s):// URL is also accepted.
+AUDIO_SOURCE   = os.getenv("SQUELCH_AUDIO_SOURCE", DEFAULT_AUDIO_SOURCE)
+
+audio_hub = AudioHub(AUDIO_SOURCE, stall_timeout=STALL_TIMEOUT)
 tg_lists  = TalkgroupLists(LISTS_FILE)
 
 # Recording state (single active recording, fed from the shared audio hub)
@@ -54,31 +59,23 @@ _rec_lock   = asyncio.Lock()
 
 # Most recent status seen by the poller, and auto-lockout bookkeeping
 _last_tgid: Optional[int] = None
+_last_status: Optional[dict] = None
 _last_lockout: tuple[Optional[int], float] = (None, 0.0)
 
 
 async def _fetch_op25_status():
-    """
-    Status for the watchdog. Tries the REST-style /status.json first (the mock),
-    then OP25's own http terminal, which takes a POSTed command list and
-    answers with trunk_update / rx_update messages.
-    """
+    """Raw multi_rx update reply for the watchdog (it reads last_tsbk)."""
     async with httpx.AsyncClient() as client:
-        try:
-            r = await client.get(f"{OP25_URL}/status.json", timeout=3.0)
-            if r.status_code < 400:
-                return r.json()
-        except Exception:
-            pass
-        try:
-            r = await client.post(f"{OP25_URL}/",
-                                  json=[{"command": "update", "arg1": 0, "arg2": 0}],
-                                  timeout=3.0)
-            if r.status_code < 400:
-                return r.json()
-        except Exception:
-            pass
-    return None
+        return await op25_client.fetch_update(client, OP25_URL)
+
+
+async def _get_status(client: httpx.AsyncClient, timeout: float = 3.0) -> Optional[dict]:
+    """OP25 status in the Monitor tab's shape, or None if OP25 is unreachable."""
+    return op25_client.normalize_update(await op25_client.fetch_update(client, OP25_URL, timeout))
+
+
+def _status_payload(status: Optional[dict]) -> str:
+    return json.dumps(status if status is not None else {"error": "op25_unavailable"})
 
 
 async def _broadcast(payload: str):
@@ -135,8 +132,20 @@ def _status_tgid(status: dict) -> Optional[int]:
     return tgid or None
 
 
-async def _op25_command(client: httpx.AsyncClient, path: str) -> None:
-    await client.get(f"{OP25_URL}{path}", timeout=5.0)
+def _voice_msgqid() -> int:
+    """Receiver (multi_rx msgq id) that hold/skip/lockout act on."""
+    if _last_status and isinstance(_last_status.get("voice_msgqid"), int):
+        return _last_status["voice_msgqid"]
+    try:
+        # op25.json lists Control first in dual mode, so Voice is receiver 1.
+        return 1 if op25_config.load_sdr()["mode"] == "dual" else 0
+    except Exception:
+        return 0
+
+
+async def _op25_command(client: httpx.AsyncClient, command: str, arg1: int = 0) -> None:
+    await op25_client.post_commands(
+        client, OP25_URL, [{"command": command, "arg1": arg1, "arg2": _voice_msgqid()}], timeout=5.0)
 
 
 async def _maybe_auto_lockout(client: httpx.AsyncClient, tgid: Optional[int]) -> None:
@@ -150,7 +159,7 @@ async def _maybe_auto_lockout(client: httpx.AsyncClient, tgid: Optional[int]) ->
         return
     _last_lockout = (tgid, now)
     try:
-        await _op25_command(client, "/lockout")
+        await _op25_command(client, "lockout", tgid)
     except Exception:
         pass
 
@@ -160,24 +169,19 @@ async def _poll_status():
     Poll OP25 status every second. Pushes it to connected WebSocket clients and
     enforces the server-side lockout list, so auto-lockout works with no tab open.
     """
-    global _last_tgid
+    global _last_tgid, _last_status
     async with httpx.AsyncClient() as client:
         while True:
             if ws_clients or tg_lists.count("lockout"):
-                status = None
-                try:
-                    r = await client.get(f"{OP25_URL}/status.json", timeout=2.0)
-                    payload = r.text
-                    status = r.json()
-                except Exception:
-                    payload = json.dumps({"error": "op25_unavailable"})
+                status = await _get_status(client, timeout=2.0)
+                _last_status = status
 
                 if isinstance(status, dict):
                     _last_tgid = _status_tgid(status)
                     await _maybe_auto_lockout(client, _last_tgid)
 
                 if ws_clients:
-                    await _broadcast(payload)
+                    await _broadcast(_status_payload(status))
 
             await asyncio.sleep(1)
 
@@ -187,71 +191,80 @@ async def _poll_status():
 @app.get("/api/status")
 async def get_status():
     async with httpx.AsyncClient() as client:
+        status = await _get_status(client, timeout=5.0)
+    if status is None:
+        raise HTTPException(503, detail="OP25 not available")
+    return status
+
+
+def _tags_talkgroups() -> list[dict]:
+    """Talkgroups from the tags file OP25 was configured with (trunk.tsv)."""
+    try:
+        tags_file = op25_config.load_trunk(CONFIG_DIR / "trunk.tsv")["tgid_tags_file"]
+        lines = Path(tags_file).read_text().splitlines() if tags_file else []
+    except (op25_config.ConfigError, OSError):
+        return []
+    out = []
+    for line in lines:
+        cols = line.split("\t")
         try:
-            r = await client.get(f"{OP25_URL}/status.json", timeout=5.0)
-            return r.json()
-        except Exception:
-            raise HTTPException(503, detail="OP25 not available")
+            tgid = int(cols[0])
+        except (ValueError, IndexError):
+            continue
+        tag = cols[1].strip() if len(cols) > 1 else ""
+        out.append({"tgid": tgid, "tag": tag or str(tgid), "active": tgid == _last_tgid})
+    return out
 
 
 @app.get("/api/talkgroups")
 async def get_talkgroups():
+    # multi_rx has no talkgroup listing API; its tags come from our tags file.
+    return _tags_talkgroups()
+
+
+async def _command(command: str, arg1: int = 0):
     async with httpx.AsyncClient() as client:
         try:
-            r = await client.get(f"{OP25_URL}/talkgroups", timeout=5.0)
-            return r.json()
+            await _op25_command(client, command, arg1)
+            return {"ok": True}
         except Exception:
             raise HTTPException(503, detail="OP25 not available")
 
 
 @app.post("/api/hold")
 async def hold_current():
-    async with httpx.AsyncClient() as client:
-        try:
-            await client.get(f"{OP25_URL}/hold", timeout=5.0)
-            return {"ok": True}
-        except Exception:
-            raise HTTPException(503, detail="OP25 not available")
+    """Hold the current talkgroup (multi_rx toggles: a second hold releases it)."""
+    return await _command("hold", 0)
 
 
 @app.post("/api/hold/{tgid}")
 async def hold_talkgroup(tgid: int):
-    async with httpx.AsyncClient() as client:
-        try:
-            await client.get(f"{OP25_URL}/hold?tgid={tgid}", timeout=5.0)
-            return {"ok": True}
-        except Exception:
-            raise HTTPException(503, detail="OP25 not available")
+    return await _command("hold", tgid)
 
 
 @app.post("/api/skip")
 async def skip_call():
-    async with httpx.AsyncClient() as client:
-        try:
-            await client.get(f"{OP25_URL}/skip", timeout=5.0)
-            return {"ok": True}
-        except Exception:
-            raise HTTPException(503, detail="OP25 not available")
+    return await _command("skip")
 
 
 @app.post("/api/lockout")
 async def lockout_call():
-    async with httpx.AsyncClient() as client:
-        try:
-            await client.get(f"{OP25_URL}/lockout", timeout=5.0)
-            return {"ok": True}
-        except Exception:
-            raise HTTPException(503, detail="OP25 not available")
+    return await _command("lockout", 0)
 
 
 @app.post("/api/scan")
 async def resume_scan():
+    """Release a hold. multi_rx has no "scan" command: hold 0 while holding clears it."""
     async with httpx.AsyncClient() as client:
-        try:
-            await client.get(f"{OP25_URL}/scan", timeout=5.0)
-            return {"ok": True}
-        except Exception:
+        status = await _get_status(client)
+        if status is None:
             raise HTTPException(503, detail="OP25 not available")
+        if status.get("hold_tgid"):
+            try:
+                await _op25_command(client, "hold", 0)
+            except Exception:
+                raise HTTPException(503, detail="OP25 not available")
+    return {"ok": True}
 
 
 # ── Audio stream ──────────────────────────────────────────────────────────────
@@ -260,7 +273,7 @@ async def resume_scan():
 async def audio_stream():
     """
     Live MP3 stream (iOS Safari plays it natively). Every listener shares one
-    upstream OP25 connection and one ffmpeg encoder; see server/audio.py.
+    upstream OP25 audio source and one ffmpeg encoder; see server/audio.py.
     """
     queue = audio_hub.subscribe()
 
@@ -322,10 +335,24 @@ async def list_add(kind: str, tgid: int, entry: ListEntry):
     return await _lists_changed()
 
 
+async def _undo_op25_lockouts() -> None:
+    """multi_rx keeps a lockout until "reload" re-reads its blacklist file, so
+    un-locking a talkgroup here has to tell OP25 to forget the ones we sent."""
+    global _last_lockout
+    _last_lockout = (None, 0.0)
+    async with httpx.AsyncClient() as client:
+        try:
+            await _op25_command(client, "reload")
+        except Exception:
+            pass
+
+
 @app.delete("/api/lists/{kind}/{tgid}")
 async def list_remove(kind: str, tgid: int):
     _check_kind(kind)
     tg_lists.remove(kind, tgid)
+    if kind == "lockout":
+        await _undo_op25_lockouts()
     return await _lists_changed()
 
 
@@ -333,6 +360,8 @@ async def list_remove(kind: str, tgid: int):
 async def list_clear(kind: str):
     _check_kind(kind)
     tg_lists.clear(kind)
+    if kind == "lockout":
+        await _undo_op25_lockouts()
     return await _lists_changed()
 
 
@@ -354,11 +383,7 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.send_text(_lists_message())
         # Send current status immediately on connect
         async with httpx.AsyncClient() as client:
-            try:
-                r = await client.get(f"{OP25_URL}/status.json", timeout=3.0)
-                await websocket.send_text(r.text)
-            except Exception:
-                await websocket.send_text(json.dumps({"error": "op25_unavailable"}))
+            await websocket.send_text(_status_payload(await _get_status(client)))
         await websocket.send_text(json.dumps(watchdog.snapshot()))
 
         while True:
@@ -660,13 +685,8 @@ async def get_services():
         svc_statuses[name] = await loop.run_in_executor(None, _svc_status, name)
 
     # OP25 HTTP API reachable?
-    op25_api = False
     async with httpx.AsyncClient() as client:
-        try:
-            r = await client.get(f"{OP25_URL}/status.json", timeout=2.0)
-            op25_api = r.status_code < 400
-        except Exception:
-            pass
+        op25_api = await op25_client.fetch_update(client, OP25_URL, timeout=2.0) is not None
 
     # RTL-SDR on the USB bus? (read from sysfs; no lsusb needed)
     rtlsdr = bool(find_rtl_dongles())
