@@ -87,3 +87,26 @@ def test_single_mode_is_upstream_behaviour(tk):
     grant(ctl, 100, 852_000_000)
     assert rx.current_tgid == 100
     assert system.cc_msgq_id is None   # lone dongle left the CC for voice
+
+
+def test_upstream_matches_wrapper(tk):
+    import tk_p25
+    assert tk.check_upstream(tk_p25) == []
+
+
+def test_check_flags_renamed_internals(tk):
+    import types
+    import tk_p25
+
+    class p25_receiver(tk_p25.p25_receiver):
+        tune_cc = None                               # renamed upstream
+
+    class rx_ctl(tk_p25.rx_ctl):
+        def add_receiver(self, rx_id, cfg):           # signature changed
+            pass
+
+    fake = types.SimpleNamespace(p25_receiver=p25_receiver, rx_ctl=rx_ctl)
+    problems = tk.check_upstream(fake)
+    assert any("p25_system is missing" in p for p in problems)
+    assert any("p25_receiver.tune_cc is missing" in p for p in problems)
+    assert any("rx_ctl.add_receiver" in p for p in problems)
