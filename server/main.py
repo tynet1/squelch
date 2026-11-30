@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -16,6 +15,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .recorder import Recorder
 from .receivers import router as receivers_router, regenerate_op25_config
 from .rr import CredentialStore, RRClient, RRError, parse_system_id
 from .store import ACTIVE_SITE, ACTIVE_SYSTEM, Store
@@ -73,11 +73,8 @@ def _mute_gate(call_start: float) -> Optional[bool]:
 audio_hub = AudioHub(AUDIO_SOURCE, stall_timeout=STALL_TIMEOUT,
                      mute_gate=_mute_gate, on_call_start=_poll_soon)
 
-# Recording state (single active recording, fed from the shared audio hub)
-_rec_task:  Optional[asyncio.Task] = None
-_rec_file:  Optional[str]  = None
-_rec_start: Optional[float] = None
-_rec_lock   = asyncio.Lock()
+# Single active recording, fed from the shared audio hub (limits in recorder.py)
+recorder = Recorder(RECORDINGS_DIR, audio_hub)
 
 async def _fetch_op25_status():
     """Raw multi_rx update reply for the watchdog (it reads last_tsbk)."""
@@ -130,7 +127,7 @@ async def lifespan(app: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
-    await _stop_recording()
+    await recorder.stop("server shutting down")
     await audio_hub.shutdown()
     await analog.tuner.stop()   # give a borrowed dongle back to OP25
 
@@ -725,9 +722,7 @@ async def get_services():
         "audio": audio_hub.status(),
         "rtlsdr": rtlsdr,
         "watchdog": watchdog.snapshot(),
-        "recording": _rec_file is not None,
-        "recording_file": _rec_file,
-        "recording_duration": int(time.time() - _rec_start) if _rec_start else 0,
+        **recorder.status(),
     }
 
 
@@ -769,64 +764,28 @@ async def retry_watchdog():
 
 # ── Recording ─────────────────────────────────────────────────────────────────
 
-async def _record_to(filepath: Path, queue: asyncio.Queue) -> None:
-    try:
-        with open(filepath, "wb") as f:
-            while True:
-                f.write(await queue.get())
-    finally:
-        audio_hub.unsubscribe(queue)
-
-
-async def _stop_recording() -> Optional[str]:
-    global _rec_task, _rec_file, _rec_start
-    async with _rec_lock:
-        task, saved = _rec_task, _rec_file
-        _rec_task = _rec_file = _rec_start = None
-    if task:
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
-    return saved
-
-
 @app.post("/api/record/start")
 async def record_start():
-    global _rec_task, _rec_file, _rec_start
-    async with _rec_lock:
-        if _rec_task is not None:
-            raise HTTPException(400, "Already recording")
-
-        RECORDINGS_DIR.mkdir(exist_ok=True)
-        ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"squelch_{ts}.mp3"
-        filepath = RECORDINGS_DIR / filename
-
-        _rec_task  = asyncio.create_task(_record_to(filepath, audio_hub.subscribe()))
-        _rec_file  = filename
-        _rec_start = time.time()
-
-    return {"ok": True, "file": filename}
+    try:
+        filename = await recorder.start()
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    except OSError as e:
+        raise HTTPException(507, str(e))
+    return {"ok": True, "file": filename, "max_seconds": int(recorder.max_seconds)}
 
 
 @app.post("/api/record/stop")
 async def record_stop():
-    if _rec_task is None:
+    if not recorder.active:
         raise HTTPException(400, "Not recording")
-    saved = await _stop_recording()
+    saved = await recorder.stop()
     return {"ok": True, "file": saved}
 
 
 @app.get("/api/record/list")
 async def record_list():
-    RECORDINGS_DIR.mkdir(exist_ok=True)
-    files = sorted(
-        RECORDINGS_DIR.glob("*.mp3"),
-        key=lambda f: f.stat().st_mtime,
-        reverse=True,
-    )
+    files = recorder.recordings()
     return [
         {"name": f.name, "size": f.stat().st_size, "mtime": f.stat().st_mtime}
         for f in files[:30]
