@@ -45,20 +45,39 @@ ws_clients: list[WebSocket] = []
 # "destination" at udp://127.0.0.1:23456; an http(s):// URL is also accepted.
 AUDIO_SOURCE   = os.getenv("SQUELCH_AUDIO_SOURCE", DEFAULT_AUDIO_SOURCE)
 
-audio_hub = AudioHub(AUDIO_SOURCE, stall_timeout=STALL_TIMEOUT)
 tg_lists  = TalkgroupLists(LISTS_FILE)
+
+# Most recent status seen by the poller, and auto-lockout bookkeeping
+_last_tgid: Optional[int] = None
+_last_status: Optional[dict] = None
+_last_status_at: float = 0.0          # monotonic time the last status request was sent
+_last_lockout: tuple[Optional[int], float] = (None, 0.0)
+_poll_now: Optional[asyncio.Event] = None   # set to make the poller refresh now (made in lifespan)
+
+
+def _poll_soon() -> None:
+    if _poll_now is not None:
+        _poll_now.set()
+
+
+def _mute_gate(call_start: float) -> Optional[bool]:
+    """Is the call that started at call_start (monotonic) on the mute list?
+    None while we have no status taken after the call started."""
+    if not tg_lists.count("mute"):
+        return False
+    if _last_status_at < call_start or not _last_tgid:
+        return None
+    return tg_lists.has("mute", _last_tgid)
+
+
+audio_hub = AudioHub(AUDIO_SOURCE, stall_timeout=STALL_TIMEOUT,
+                     mute_gate=_mute_gate, on_call_start=_poll_soon)
 
 # Recording state (single active recording, fed from the shared audio hub)
 _rec_task:  Optional[asyncio.Task] = None
 _rec_file:  Optional[str]  = None
 _rec_start: Optional[float] = None
 _rec_lock   = asyncio.Lock()
-
-# Most recent status seen by the poller, and auto-lockout bookkeeping
-_last_tgid: Optional[int] = None
-_last_status: Optional[dict] = None
-_last_lockout: tuple[Optional[int], float] = (None, 0.0)
-
 
 async def _fetch_op25_status():
     """Raw multi_rx update reply for the watchdog (it reads last_tsbk)."""
@@ -96,6 +115,8 @@ watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status), on_change=_watchdo
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _poll_now
+    _poll_now = asyncio.Event()
     await analog.recover_after_crash()
     tasks = [
         asyncio.create_task(_poll_status()),
@@ -167,21 +188,29 @@ async def _poll_status():
     Poll OP25 status every second. Pushes it to connected WebSocket clients and
     enforces the server-side lockout list, so auto-lockout works with no tab open.
     """
-    global _last_tgid, _last_status
+    global _last_tgid, _last_status, _last_status_at
     async with httpx.AsyncClient() as client:
         while True:
-            if ws_clients or tg_lists.count("lockout"):
+            muting = audio_hub.listeners and tg_lists.count("mute")
+            if ws_clients or tg_lists.count("lockout") or muting:
+                _poll_now.clear()
+                sent_at = time.monotonic()
                 status = await _get_status(client, timeout=2.0)
                 _last_status = status
 
                 if isinstance(status, dict):
                     _last_tgid = _status_tgid(status)
+                    _last_status_at = sent_at
                     await _maybe_auto_lockout(client, _last_tgid)
 
                 if ws_clients:
                     await _broadcast(_status_payload(status))
 
-            await asyncio.sleep(1)
+            # Muting needs fresher status; a new call also wakes us at once.
+            try:
+                await asyncio.wait_for(_poll_now.wait(), 0.5 if muting else 1.0)
+            except asyncio.TimeoutError:
+                pass
 
 
 # ── OP25 API proxy ────────────────────────────────────────────────────────────
