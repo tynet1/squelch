@@ -18,19 +18,35 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .audio import AudioHub
+from .lists import KINDS, TalkgroupLists
 from .watchdog import Actions, Watchdog, find_rtl_dongles
 
 OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
 WEB_DIR        = Path(__file__).parent.parent / "web"
 RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
+LISTS_FILE     = Path(os.getenv("SQUELCH_LISTS_FILE",
+                                str(Path(__file__).parent.parent / "config" / "lists.json")))
+
+# Seconds of no upstream audio before the feed is considered stalled and reconnected.
+STALL_TIMEOUT  = float(os.getenv("SQUELCH_STALL_TIMEOUT", "15"))
+# Minimum seconds between repeated auto-lockout commands for the same talkgroup.
+LOCKOUT_REPEAT = 3.0
 
 ws_clients: list[WebSocket] = []
 
-# Recording state (single active recording)
-_rec_proc:  Optional[asyncio.subprocess.Process] = None
+audio_hub = AudioHub(f"{OP25_URL}/feed", stall_timeout=STALL_TIMEOUT)
+tg_lists  = TalkgroupLists(LISTS_FILE)
+
+# Recording state (single active recording, fed from the shared audio hub)
+_rec_task:  Optional[asyncio.Task] = None
 _rec_file:  Optional[str]  = None
 _rec_start: Optional[float] = None
 _rec_lock   = asyncio.Lock()
+
+# Most recent status seen by the poller, and auto-lockout bookkeeping
+_last_tgid: Optional[int] = None
+_last_lockout: tuple[Optional[int], float] = (None, 0.0)
 
 
 async def _fetch_op25_status():
@@ -79,7 +95,7 @@ watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status), on_change=_watchdo
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     tasks = [
-        asyncio.create_task(_broadcast_status()),
+        asyncio.create_task(_poll_status()),
         asyncio.create_task(watchdog.run()),
     ]
     yield
@@ -90,23 +106,66 @@ async def lifespan(app: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
+    await _stop_recording()
+    await audio_hub.shutdown()
 
 
 # TODO: add token auth middleware if ever exposed beyond a private Tailscale network
 app = FastAPI(title="Squelch", lifespan=lifespan)
 
 
-async def _broadcast_status():
-    """Poll OP25 status every second and push to all connected WebSocket clients."""
+def _status_tgid(status: dict) -> Optional[int]:
+    tgid = status.get("tgid") or status.get("curr_tgid")
+    try:
+        tgid = int(tgid)
+    except (TypeError, ValueError):
+        return None
+    return tgid or None
+
+
+async def _op25_command(client: httpx.AsyncClient, path: str) -> None:
+    await client.get(f"{OP25_URL}{path}", timeout=5.0)
+
+
+async def _maybe_auto_lockout(client: httpx.AsyncClient, tgid: Optional[int]) -> None:
+    """Tell OP25 to lock out the current call if its talkgroup is on our list."""
+    global _last_lockout
+    if not tgid or not tg_lists.has("lockout", tgid):
+        return
+    last_tgid, last_time = _last_lockout
+    now = time.monotonic()
+    if last_tgid == tgid and now - last_time < LOCKOUT_REPEAT:
+        return
+    _last_lockout = (tgid, now)
+    try:
+        await _op25_command(client, "/lockout")
+    except Exception:
+        pass
+
+
+async def _poll_status():
+    """
+    Poll OP25 status every second. Pushes it to connected WebSocket clients and
+    enforces the server-side lockout list, so auto-lockout works with no tab open.
+    """
+    global _last_tgid
     async with httpx.AsyncClient() as client:
         while True:
-            if ws_clients:
+            if ws_clients or tg_lists.count("lockout"):
+                status = None
                 try:
                     r = await client.get(f"{OP25_URL}/status.json", timeout=2.0)
                     payload = r.text
+                    status = r.json()
                 except Exception:
                     payload = json.dumps({"error": "op25_unavailable"})
-                await _broadcast(payload)
+
+                if isinstance(status, dict):
+                    _last_tgid = _status_tgid(status)
+                    await _maybe_auto_lockout(client, _last_tgid)
+
+                if ws_clients:
+                    await _broadcast(payload)
 
             await asyncio.sleep(1)
 
@@ -188,32 +247,17 @@ async def resume_scan():
 @app.get("/stream")
 async def audio_stream():
     """
-    Pull raw PCM from OP25's /feed (s16le, 8kHz, mono) and transcode
-    to MP3 via ffmpeg so iOS Safari can play it natively.
+    Live MP3 stream (iOS Safari plays it natively). Every listener shares one
+    upstream OP25 connection and one ffmpeg encoder; see server/audio.py.
     """
+    queue = audio_hub.subscribe()
+
     async def generate():
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg",
-            "-f", "s16le", "-ar", "8000", "-ac", "1",
-            "-i", f"{OP25_URL}/feed",
-            "-f", "mp3", "-ar", "22050", "-b:a", "32k",
-            "-loglevel", "quiet",
-            "pipe:1",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
         try:
             while True:
-                chunk = await proc.stdout.read(4096)
-                if not chunk:
-                    break
-                yield chunk
+                yield await queue.get()
         finally:
-            try:
-                proc.terminate()
-                await proc.wait()
-            except ProcessLookupError:
-                pass
+            audio_hub.unsubscribe(queue)
 
     return StreamingResponse(
         generate(),
@@ -225,6 +269,69 @@ async def audio_stream():
     )
 
 
+# ── Mute / lockout lists ──────────────────────────────────────────────────────
+
+class ListEntry(BaseModel):
+    tag: Optional[str] = ""
+
+
+class ListImport(BaseModel):
+    mute:    list[tuple[int, str]] = []
+    lockout: list[tuple[int, str]] = []
+
+
+def _lists_message() -> str:
+    return json.dumps({"type": "lists", **tg_lists.snapshot()})
+
+
+def _check_kind(kind: str) -> None:
+    if kind not in KINDS:
+        raise HTTPException(404, "Unknown list")
+
+
+async def _lists_changed() -> dict:
+    await _broadcast(_lists_message())
+    return tg_lists.snapshot()
+
+
+@app.get("/api/lists")
+async def get_lists():
+    return tg_lists.snapshot()
+
+
+@app.put("/api/lists/{kind}/{tgid}")
+async def list_add(kind: str, tgid: int, entry: ListEntry):
+    _check_kind(kind)
+    tg_lists.add(kind, tgid, entry.tag or "")
+    if kind == "lockout" and tgid == _last_tgid:
+        # Locked out the talkgroup that is on the air right now: act immediately.
+        async with httpx.AsyncClient() as client:
+            await _maybe_auto_lockout(client, tgid)
+    return await _lists_changed()
+
+
+@app.delete("/api/lists/{kind}/{tgid}")
+async def list_remove(kind: str, tgid: int):
+    _check_kind(kind)
+    tg_lists.remove(kind, tgid)
+    return await _lists_changed()
+
+
+@app.delete("/api/lists/{kind}")
+async def list_clear(kind: str):
+    _check_kind(kind)
+    tg_lists.clear(kind)
+    return await _lists_changed()
+
+
+@app.post("/api/lists/import")
+async def list_import(data: ListImport):
+    """Merge lists a browser kept in localStorage before they moved server-side."""
+    tg_lists.merge("mute", data.mute)
+    tg_lists.merge("lockout", data.lockout)
+    return await _lists_changed()
+
+
 # ── WebSocket ─────────────────────────────────────────────────────────────────
 
 @app.websocket("/ws")
@@ -232,6 +339,7 @@ async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     ws_clients.append(websocket)
     try:
+        await websocket.send_text(_lists_message())
         # Send current status immediately on connect
         async with httpx.AsyncClient() as client:
             try:
@@ -436,6 +544,7 @@ async def get_services():
         "services": svc_statuses,
         "op25_api": op25_api,
         "ffmpeg": shutil.which("ffmpeg") is not None,
+        "audio": audio_hub.status(),
         "rtlsdr": rtlsdr,
         "watchdog": watchdog.snapshot(),
         "recording": _rec_file is not None,
@@ -482,11 +591,34 @@ async def retry_watchdog():
 
 # ── Recording ─────────────────────────────────────────────────────────────────
 
+async def _record_to(filepath: Path, queue: asyncio.Queue) -> None:
+    try:
+        with open(filepath, "wb") as f:
+            while True:
+                f.write(await queue.get())
+    finally:
+        audio_hub.unsubscribe(queue)
+
+
+async def _stop_recording() -> Optional[str]:
+    global _rec_task, _rec_file, _rec_start
+    async with _rec_lock:
+        task, saved = _rec_task, _rec_file
+        _rec_task = _rec_file = _rec_start = None
+    if task:
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+    return saved
+
+
 @app.post("/api/record/start")
 async def record_start():
-    global _rec_proc, _rec_file, _rec_start
+    global _rec_task, _rec_file, _rec_start
     async with _rec_lock:
-        if _rec_proc is not None:
+        if _rec_task is not None:
             raise HTTPException(400, "Already recording")
 
         RECORDINGS_DIR.mkdir(exist_ok=True)
@@ -494,16 +626,7 @@ async def record_start():
         filename = f"squelch_{ts}.mp3"
         filepath = RECORDINGS_DIR / filename
 
-        _rec_proc = await asyncio.create_subprocess_exec(
-            "ffmpeg",
-            "-f", "s16le", "-ar", "8000", "-ac", "1",
-            "-i", f"{OP25_URL}/feed",
-            "-f", "mp3", "-ar", "22050", "-b:a", "32k",
-            "-loglevel", "quiet",
-            str(filepath),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        _rec_task  = asyncio.create_task(_record_to(filepath, audio_hub.subscribe()))
         _rec_file  = filename
         _rec_start = time.time()
 
@@ -512,23 +635,9 @@ async def record_start():
 
 @app.post("/api/record/stop")
 async def record_stop():
-    global _rec_proc, _rec_file, _rec_start
-    async with _rec_lock:
-        if _rec_proc is None:
-            raise HTTPException(400, "Not recording")
-
-        proc       = _rec_proc
-        saved      = _rec_file
-        _rec_proc  = None
-        _rec_file  = None
-        _rec_start = None
-
-    try:
-        proc.terminate()
-        await asyncio.wait_for(proc.wait(), timeout=5)
-    except Exception:
-        pass
-
+    if _rec_task is None:
+        raise HTTPException(400, "Not recording")
+    saved = await _stop_recording()
     return {"ok": True, "file": saved}
 
 
