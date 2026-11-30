@@ -189,6 +189,7 @@ const WD_LABELS = {
   stalled: 'not decoding',
   recovering: 'recovering',
   replug_needed: 'replug needed',
+  lost_control: 'no control channel',
   op25_stopped: 'OP25 stopped',
   paused: 'paused for analog',
   disabled: 'disabled',
@@ -201,6 +202,7 @@ const WD_EVENTS = {
   dongle_lost: 'Dongle unplugged',
   dongle_back: 'Dongle plugged back in',
   recovered: 'Decoding again',
+  lost_control: 'Lost control channel (dongle OK)',
   gave_up: 'Gave up; replug needed',
   manual_retry: 'Manual recovery',
   armed: 'Watching decode',
@@ -213,7 +215,7 @@ function renderWatchdog(wd) {
 
   // Banner
   const banner = $('wd-banner');
-  const show = ['replug_needed', 'stalled', 'recovering'].includes(wd.state);
+  const show = ['replug_needed', 'stalled', 'recovering', 'lost_control'].includes(wd.state);
   banner.hidden = !show;
   banner.classList.toggle('danger', wd.state === 'replug_needed');
   if (show) {
@@ -228,7 +230,7 @@ function renderWatchdog(wd) {
   dot.className = 'svc-dot';
   if (wd.state === 'ok') dot.classList.add('active');
   else if (wd.state === 'replug_needed') dot.classList.add('failed');
-  else if (wd.state === 'stalled' || wd.state === 'recovering') dot.classList.add('warn');
+  else if (['stalled', 'recovering', 'lost_control'].includes(wd.state)) dot.classList.add('warn');
   else if (wd.state === 'op25_stopped') dot.classList.add('inactive');
 
   let label = WD_LABELS[wd.state] || wd.state;
@@ -247,7 +249,7 @@ function renderWatchdog(wd) {
 }
 
 function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 async function watchdogRetry(btn) {
@@ -332,10 +334,11 @@ function updateStatus(s) {
 }
 
 // ── Mute helpers ──────────────────────────────────────────────────────────────
-function applyCurrentMute() {
-  const tgid = currentCall?.tgid;
-  audioPlayer.muted = tgid ? isMuted(tgid) : false;
-}
+// Muting happens on the server: it feeds silence into the shared stream (and
+// recordings) for muted talkgroups, in step with the audio. The browser only
+// shows which talkgroups are muted; flipping audioPlayer.muted here would act
+// seconds early or late because the stream runs behind the status updates.
+function applyCurrentMute() {}
 
 function updateMuteBtn(tgid, tag, muted) {
   const btn = $('mute-tg-btn');
@@ -360,7 +363,7 @@ function renderMutedGroups() {
   list.innerHTML = [...muteList.entries()].map(([tgid, tag]) => `
     <li class="muted-item">
       <span class="muted-item-tgid">${tgid}</span>
-      <span class="muted-item-name">${tag}</span>
+      <span class="muted-item-name">${escapeHtml(tag)}</span>
       <button class="unmute-btn" data-tgid="${tgid}">Unmute</button>
     </li>`).join('');
   list.querySelectorAll('.unmute-btn').forEach(btn => {
@@ -409,12 +412,12 @@ function renderCallList() {
     const age      = formatAge(call.time);
     const icon     = muted ? mutedPath : speakerPath;
     return `
-      <li class="call-item${muted ? ' is-muted' : ''}" data-tgid="${call.tgid}" data-tag="${call.tag || ''}">
+      <li class="call-item${muted ? ' is-muted' : ''}" data-tgid="${escapeHtml(call.tgid)}" data-tag="${escapeHtml(call.tag || '')}">
         <span class="call-dot${isActive ? ' active-call' : ''}"></span>
-        <span class="call-tgid">${call.tgid}</span>
-        <span class="call-name">${call.tag || 'Unknown'}</span>
+        <span class="call-tgid">${escapeHtml(call.tgid)}</span>
+        <span class="call-name">${escapeHtml(call.tag || 'Unknown')}</span>
         <span class="call-time">${age}</span>
-        <button class="call-mute-btn" data-tgid="${call.tgid}" data-tag="${call.tag || ''}" title="${muted ? 'Unmute' : 'Mute'}">
+        <button class="call-mute-btn" data-tgid="${escapeHtml(call.tgid)}" data-tag="${escapeHtml(call.tag || '')}" title="${muted ? 'Unmute' : 'Mute'}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${icon}</svg>
         </button>
       </li>`;
@@ -649,11 +652,7 @@ const rrSigninForm = $('rr-signin-form');
 const rrAcctStatus = $('rr-account-status');
 const systemsList = $('systems-list');
 
-function escHtml(v) {
-  return String(v ?? '').replace(/[&<>"']/g, c => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-  }[c]));
-}
+const escHtml = escapeHtml;
 
 function setStatus(el, cls, text) {
   el.className = el.className.split(' ')[0] + (cls ? ' ' + cls : '');
@@ -1034,13 +1033,13 @@ function renderRecordings(list) {
   }
   ul.innerHTML = list.map(f => {
     const sizeMB = (f.size / 1024 / 1024).toFixed(1);
-    const name   = f.name.replace('op25_', '').replace('.mp3', '').replace(/_/g, ' ');
+    const name   = f.name.replace(/^squelch_/, '').replace(/\.mp3$/, '').replace(/_/g, ' ');
     return `
       <li class="rec-item">
-        <span class="rec-item-name" title="${f.name}">${name}</span>
+        <span class="rec-item-name" title="${escapeHtml(f.name)}">${escapeHtml(name)}</span>
         <span class="rec-item-size">${sizeMB} MB</span>
-        <a class="rec-dl-btn" href="/api/record/download/${encodeURIComponent(f.name)}" download="${f.name}">↓</a>
-        <button class="rec-del-btn" data-file="${f.name}" title="Delete">✕</button>
+        <a class="rec-dl-btn" href="/api/record/download/${encodeURIComponent(f.name)}" download="${escapeHtml(f.name)}">↓</a>
+        <button class="rec-del-btn" data-file="${escapeHtml(f.name)}" title="Delete">✕</button>
       </li>`;
   }).join('');
 
@@ -1131,18 +1130,18 @@ function renderTgList() {
     const active  = currentCall && currentCall.tgid === tg.tgid;
     const classes = ['tg-item', active ? 'is-active' : '', muted ? 'is-muted' : '', locked ? 'is-lockedout' : ''].filter(Boolean).join(' ');
     return `
-      <li class="${classes}" data-tgid="${tg.tgid}" data-tag="${tg.tag || ''}">
+      <li class="${classes}" data-tgid="${escapeHtml(tg.tgid)}" data-tag="${escapeHtml(tg.tag || '')}">
         <span class="tg-active-dot"></span>
-        <span class="tg-tgid">${tg.tgid}</span>
-        <span class="tg-name">${tg.tag || 'Unknown'}</span>
+        <span class="tg-tgid">${escapeHtml(tg.tgid)}</span>
+        <span class="tg-name">${escapeHtml(tg.tag || 'Unknown')}</span>
         <div class="tg-actions">
           <button class="tg-action-btn tg-mute-btn${muted ? ' mute-on' : ''}"
-            data-tgid="${tg.tgid}" data-tag="${tg.tag || ''}"
+            data-tgid="${escapeHtml(tg.tgid)}" data-tag="${escapeHtml(tg.tag || '')}"
             title="${muted ? 'Unmute' : 'Mute'}">
             ${muted ? speakerOffSvg : speakerOnSvg}
           </button>
           <button class="tg-action-btn tg-lockout-btn${locked ? ' lockout-on' : ''}"
-            data-tgid="${tg.tgid}" data-tag="${tg.tag || ''}"
+            data-tgid="${escapeHtml(tg.tgid)}" data-tag="${escapeHtml(tg.tag || '')}"
             title="${locked ? 'Remove lockout' : 'Lockout'}">
             ${lockoutOffSvg}
           </button>

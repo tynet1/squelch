@@ -30,13 +30,23 @@ Robustness rules:
     connections stay open across the restart.
   * The pipeline starts with the first subscriber and stops IDLE_GRACE seconds
     after the last one leaves.
+
+Muting (server-side, so it lines up with the audio and covers recordings):
+  * mute_gate(call_start) is asked, per voice frame, whether the call that
+    started at call_start (monotonic) is muted. It answers True / False, or
+    None while it has no status newer than call_start.
+  * The first frames of a new call are held back (up to MUTE_DECIDE_MAX s)
+    until the gate can answer, then released as audio or as silence. While
+    they are held the silence filler stays off, so no latency is added.
+  * on_call_start() is called when a new call's first frame arrives, so the
+    status poller can refresh right away instead of on its next tick.
 """
 
 import asyncio
 import logging
 import time
 from collections import deque
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -54,6 +64,7 @@ BURST_BYTES      = 12 * 1024                # recent audio sent on connect (~3s 
 UDP_QUEUE        = 500                      # datagrams buffered between socket and ffmpeg (~10s)
 LIVE_HOLD        = 2.0                      # "live" this long after the last UDP frame (s)
 DEFAULT_SOURCE   = "udp://127.0.0.1:23456"
+MUTE_DECIDE_MAX  = 1.5                      # hold a new call's audio this long for a mute decision (s)
 
 
 def parse_source(source: str) -> tuple[str, str, int]:
@@ -69,8 +80,13 @@ def parse_source(source: str) -> tuple[str, str, int]:
 
 
 class AudioHub:
-    def __init__(self, source: str = DEFAULT_SOURCE, stall_timeout: float = 15.0, idle_grace: float = 10.0):
+    def __init__(self, source: str = DEFAULT_SOURCE, stall_timeout: float = 15.0, idle_grace: float = 10.0,
+                 mute_gate: Optional[Callable[[float], Optional[bool]]] = None,
+                 on_call_start: Optional[Callable[[], None]] = None):
         self.source        = source
+        self.mute_gate     = mute_gate
+        self.on_call_start = on_call_start
+        self.muted_now     = False         # the current call is being replaced by silence
         self.kind, self.feed_url, self.udp_port = parse_source(source)
         self.stall_timeout = stall_timeout
         self.idle_grace    = idle_grace
@@ -144,6 +160,7 @@ class AudioHub:
             "encoder_restarts": self.encoder_restarts,
             "seconds_since_upstream_audio": age,
             "last_error": self.last_error,
+            "muted": self.muted_now,
         }
 
     def _broadcast(self, chunk: bytes) -> None:
@@ -238,7 +255,7 @@ class AudioHub:
                                 self.upstream_state = "live"
                                 backoff = 1.0
                             self.last_upstream_byte = time.monotonic()
-                            await writer.write_pcm(chunk)
+                            await writer.write_pcm(self._gate_chunk(chunk))
                     self.last_error = "upstream: feed ended"
                 except httpx.ReadTimeout:
                     self.last_error = f"upstream: no audio for {self.stall_timeout:.0f}s"
@@ -254,6 +271,7 @@ class AudioHub:
     async def _feed_udp(self, writer: "_PcmWriter") -> None:
         loop = asyncio.get_running_loop()
         backoff = 1.0
+        call = _CallGate(self)
         while True:
             self.upstream_state = "connecting" if self.upstream_restarts == 0 else "reconnecting"
             queue: asyncio.Queue = asyncio.Queue(maxsize=UDP_QUEUE)
@@ -268,6 +286,7 @@ class AudioHub:
                     try:
                         data = await asyncio.wait_for(queue.get(), LIVE_HOLD)
                     except asyncio.TimeoutError:
+                        await call.flush(writer)     # undecided call went quiet
                         if self.upstream_state == "live":
                             self.upstream_state = "listening"
                         if (self.last_upstream_byte is not None and
@@ -282,13 +301,21 @@ class AudioHub:
                         raise data
                     if len(data) == 2:
                         # OP25 control flag (0 = drain / end of call, 1 = drop)
+                        await call.flush(writer)
                         writer.drop_partial()
                         writer.mid_call = False
                         continue
                     self.upstream_state = "live"
                     self.last_upstream_byte = time.monotonic()
+                    if not writer.mid_call:
+                        call.begin(self.last_upstream_byte)
+                        if self.on_call_start:
+                            try:
+                                self.on_call_start()
+                            except Exception:
+                                pass
                     writer.mid_call = True
-                    await writer.write_pcm(data)
+                    await call.frame(writer, data)
             except OSError as e:
                 self.last_error = f"upstream: udp {self.feed_url}:{self.udp_port}: {e}"
             finally:
@@ -301,6 +328,12 @@ class AudioHub:
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, MAX_BACKOFF)
 
+    def _gate_chunk(self, chunk: bytes) -> bytes:
+        """HTTP feeds carry no call boundaries: decide on the latest status."""
+        muted = bool(self.mute_gate and self.mute_gate(0.0))
+        self.muted_now = muted
+        return bytes(len(chunk)) if muted else chunk
+
     async def _fill_silence(self, writer: "_PcmWriter") -> None:
         """Keep ffmpeg fed with real-time silence whenever upstream is quiet."""
         last_tick = time.monotonic()
@@ -312,6 +345,50 @@ class AudioHub:
             if now - quiet_since >= SILENCE_AFTER:
                 n = int(min(elapsed, 1.0) * BYTES_PER_SEC) & ~1
                 await writer.write_silence(n)
+
+
+class _CallGate:
+    """Per-call mute decision for the UDP feed (see the module docstring)."""
+
+    def __init__(self, hub: "AudioHub"):
+        self.hub = hub
+        self.started = 0.0
+        self.decided: Optional[bool] = None
+        self.pending: list[bytes] = []
+
+    def begin(self, now: float) -> None:
+        self.started = now
+        self.decided = None if self.hub.mute_gate else False
+        self.pending = []
+
+    def _ask(self) -> Optional[bool]:
+        try:
+            return self.hub.mute_gate(self.started) if self.hub.mute_gate else False
+        except Exception:
+            return False
+
+    async def frame(self, writer: "_PcmWriter", data: bytes) -> None:
+        answer = self._ask()
+        if answer is not None:
+            self.decided = answer           # also picks up a mute toggled mid-call
+        elif self.decided is None:
+            if time.monotonic() - self.started < MUTE_DECIDE_MAX:
+                self.pending.append(data)
+                writer.last_write = time.monotonic()   # keep the silence filler off
+                return
+            self.decided = False            # no status in time: play it
+        await self.flush(writer)
+        self.hub.muted_now = self.decided
+        await writer.write_pcm(bytes(len(data)) if self.decided else data)
+
+    async def flush(self, writer: "_PcmWriter") -> None:
+        if not self.pending:
+            return
+        muted = self.decided if self.decided is not None else bool(self._ask())
+        pending, self.pending = self.pending, []
+        self.hub.muted_now = muted
+        for d in pending:
+            await writer.write_pcm(bytes(len(d)) if muted else d)
 
 
 class _PcmWriter:

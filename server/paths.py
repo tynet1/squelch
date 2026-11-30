@@ -1,0 +1,35 @@
+"""
+Where Squelch keeps its files. Every module reads paths from here so that
+SQUELCH_CONFIG_DIR moves all of them together (the web UI, the watchdog and
+op25.service's config builder must agree on the same sdr.json and trunk.tsv).
+
+  SQUELCH_CONFIG_DIR      trunk.tsv, sdr.json, op25.json, analog.json,
+                          lists.json, .analog_active     (default: ./config)
+  SQUELCH_DATA_DIR        squelch.db, rr_account.json    (default: CONFIG_DIR)
+  SQUELCH_RECORDINGS_DIR  recordings                     (default: ./recordings)
+  SQUELCH_LISTS_FILE      mute/lockout lists             (default: CONFIG_DIR/lists.json)
+"""
+
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _env_path(name: str, default: Path) -> Path:
+    v = os.getenv(name, "").strip()
+    return Path(v) if v else default
+
+
+CONFIG_DIR     = _env_path("SQUELCH_CONFIG_DIR", ROOT / "config")
+DATA_DIR       = _env_path("SQUELCH_DATA_DIR", CONFIG_DIR)
+RECORDINGS_DIR = _env_path("SQUELCH_RECORDINGS_DIR", ROOT / "recordings")
+LISTS_FILE     = _env_path("SQUELCH_LISTS_FILE", CONFIG_DIR / "lists.json")
+WEB_DIR        = ROOT / "web"
+
+SDR_JSON       = CONFIG_DIR / "sdr.json"
+TRUNK_TSV      = CONFIG_DIR / "trunk.tsv"
+OP25_JSON      = CONFIG_DIR / "op25.json"
+ANALOG_JSON    = CONFIG_DIR / "analog.json"
+# Present only while analog listening has stopped OP25 to borrow its dongle.
+ANALOG_MARKER  = CONFIG_DIR / ".analog_active"

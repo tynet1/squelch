@@ -55,10 +55,13 @@ chmod +x install.sh
 The install script will:
 
 1. Install system packages (`gnuradio`, `gr-osmosdr`, `rtl-sdr`, `ffmpeg`, etc.)
-2. Clone and build [boatbod/op25](https://github.com/boatbod/op25)
+2. Clone and build [boatbod/op25](https://github.com/boatbod/op25) at a pinned, tested commit (`OP25_REF` in `install.sh`)
 3. Set up RTL-SDR udev rules and add your user to `plugdev`
 4. Create a Python venv and install server dependencies
 5. Register `op25.service` and `op25-web.service` with systemd
+6. Publish the web UI on your tailnet over HTTPS with `tailscale serve`
+
+**Why OP25 is pinned:** `op25_ext/squelch_tk_p25.py` patches internals of upstream `tk_p25.py`. At startup it checks that every method it relies on still exists with the same parameters and refuses to start otherwise (look for `[squelch]` in `journalctl -u op25`). To move to a newer boatbod, run `OP25_APPS=op25/op25/gr-op25_repeater/apps pytest tests/test_squelch_tk_p25.py` against it, then bump `OP25_REF`.
 
 > ⚠️ The OP25 build takes a few minutes — gnuradio OOT modules require a full cmake compile.
 
@@ -105,7 +108,14 @@ Open **⚙ → Enter a system by hand**, or edit `config/trunk.tsv` directly. It
 sudo systemctl start op25 op25-web
 ```
 
-Then open `http://<your-machine-ip>:8888` — or `http://<tailscale-hostname>:8888` from your iPad.
+Then open `https://<machine>.<tailnet>.ts.net/` from your iPad (install.sh prints the exact address).
+
+The web server listens on `127.0.0.1:8888` only. `tailscale serve` publishes it to your tailnet with a real HTTPS certificate; nothing on your LAN or the internet can reach it. If `install.sh` couldn't set that up, turn on **HTTPS Certificates** in the Tailscale admin console (DNS page) and run:
+
+```bash
+sudo tailscale serve --bg --https=443 http://127.0.0.1:8888
+tailscale serve status        # shows the https:// address
+```
 
 ```bash
 # Follow logs
@@ -142,7 +152,7 @@ RTL-SDR(s)
 | Backend | Python · FastAPI · uvicorn |
 | Audio transcode | ffmpeg (PCM 8kHz → MP3 22kHz) |
 | Frontend | Vanilla JS · CSS custom properties |
-| Persistence | `config/lists.json` on the server (mute/lockout lists) |
+| Persistence | `config/squelch.db` (SQLite: saved systems, talkgroups, settings) · `config/lists.json` (mute/lockout lists) · `config/analog.json` (analog presets) · `config/sdr.json` (dongles) |
 | Transport | WebSocket (status) · HTTP streaming (audio) |
 
 ---
@@ -167,6 +177,8 @@ Analog uses `rtl_fm`, which needs a dongle to itself. Under **Receiver settings*
 
 Squelch refuses to tune a dongle that `config/sdr.json` assigns to OP25 unless pausing is on. While analog has borrowed OP25's dongle, `config/.analog_active` exists so watchdogs leave OP25 alone.
 
+If nobody is listening for 60 seconds (iPad locked, tab closed), analog stops itself and OP25 gets its dongle back, so P25 can't be left off by accident. `SQUELCH_ANALOG_IDLE` changes the 60.
+
 ### Status tab
 Live systemd status for `op25` and `op25-web` with restart buttons. Dependency checks: OP25 API · ffmpeg · RTL-SDR USB. Recordings list with download and delete.
 
@@ -176,7 +188,7 @@ Live systemd status for `op25` and `op25-web` with restart buttons. Dependency c
 
 | Action | Effect |
 |--------|--------|
-| **Mute** | Silences audio in your browser when that TG is active. OP25 keeps decoding. Stored on the server. |
+| **Mute** | The server replaces that TG's audio with silence in the stream (and in recordings), in step with the audio. OP25 keeps decoding. Stored on the server. |
 | **Lockout** | Sends the OP25 lockout command the instant that TG goes active. OP25 skips to the next call. Enforced by the server, so it works with no tab open. |
 | **Hold** | Tells OP25 to stay on the current TG. |
 | **Skip** | Tells OP25 to move to the next call. |
@@ -185,7 +197,17 @@ Live systemd status for `op25` and `op25-web` with restart buttons. Dependency c
 
 ## Recording
 
-Tap the red dot button (⏺) in the audio section to start recording. Audio is saved server-side to `recordings/squelch_YYYYMMDD_HHMMSS.mp3`. Download or delete recordings from the Status tab. A concurrent recording limit of one is enforced.
+Tap the red dot button (⏺) in the audio section to start recording. Audio is saved server-side to `recordings/squelch_YYYYMMDD_HHMMSS.mp3`. Download or delete recordings from the Status tab. One recording runs at a time.
+
+Only calls are written (quiet stretches and muted talkgroups are skipped), and limits keep a forgotten recording from filling the disk:
+
+| Env var | Default | |
+|---|---|---|
+| `SQUELCH_REC_MAX_MINUTES` | `120` | a recording stops itself after this long |
+| `SQUELCH_REC_KEEP_MB` | `2000` | oldest recordings are deleted past this total |
+| `SQUELCH_REC_MIN_FREE_MB` | `500` | won't start, or stops, below this much free disk |
+| `SQUELCH_REC_SKIP_SILENCE` | `1` | `0` records everything, silence included |
+| `SQUELCH_RECORDINGS_DIR` | `./recordings` | where recordings go |
 
 ---
 
@@ -194,7 +216,7 @@ Tap the red dot button (⏺) in the audio section to start recording. Audio is s
 `op25-web` watches OP25 and the P25 dongle and recovers on its own:
 
 1. **Decoding stops** (the control-channel message count stops moving for 45s): restart `op25`.
-2. **Still stuck after 60s:** stop `op25`, USB-reset the dongle, start `op25`.
+2. **Still stuck after 60s:** if the dongle is still receiving (OP25 answers and its frequency-error reading keeps moving), the problem is the control channel, not the hardware: the site is down, the control channel moved, or the signal faded. The UI shows **Lost the control channel** and the watchdog leaves the dongle alone until decoding comes back. Otherwise: stop `op25`, USB-reset the dongle, start `op25`.
 3. **Still stuck, or the dongle is gone from the USB bus:** a red **Replug the P25 dongle** banner appears in the UI. Once you replug it, OP25 is restarted automatically.
 
 It stays hands-off while `op25` is deliberately stopped, while analog listening holds the dongle (`config/.analog_active`), and until it has seen OP25 decode at least once, so a misconfigured OP25 can't cause a restart loop. The Status tab shows the watchdog's state, its last few actions, and a **Recover now** button.
@@ -213,9 +235,19 @@ The USB reset uses the `USBDEVFS_RESET` ioctl (allowed by the udev rule), fallin
 
 To try it locally: run `scripts/mock_op25.py` (it speaks multi_rx's http terminal on :8080 and sends UDP voice to :23456, like the real thing), then hit `http://127.0.0.1:8080/_mock/hang` to freeze decoding.
 
-## Security note
+## Security
 
-Squelch has **no authentication**. It's designed to run on a private Tailscale network — do not expose port 8888 to the public internet. If you need auth, add a Tailscale ACL or drop nginx in front with HTTP basic auth.
+Squelch has no passwords. Instead:
+
+- **Localhost + `tailscale serve`.** The server listens on `127.0.0.1` only, and Tailscale publishes it to your tailnet over HTTPS (see [Start](#start)). Your LAN can't reach it.
+- **Host check.** Only requests for `localhost`, `127.0.0.1` or a `*.ts.net` name are served, which blocks DNS-rebinding attacks. Add names with `SQUELCH_ALLOWED_HOSTS` (comma separated; it replaces the default list).
+- **Origin check.** Anything that changes state (POST/PUT/PATCH/DELETE, and the WebSocket) must come from a page on the same host, so a web page you open elsewhere can't start a recording or restart OP25 behind your back. Extra origins: `SQUELCH_ALLOWED_ORIGINS`.
+- **Optional user allowlist.** Set `SQUELCH_ALLOWED_USERS=you@github` (Tailscale logins, comma separated) in `squelch.env` and only those tailnet users get in; `tailscale serve` supplies the `Tailscale-User-Login` header.
+- **RadioReference over HTTPS.** Your RR password goes with every API call, so the client only talks to the RR API over HTTPS.
+
+Settings for both services go in `squelch.env` next to `install.sh` (created on first install; restart `op25` and `op25-web` after editing). `SQUELCH_BIND=0.0.0.0` puts the server back on the LAN; don't.
+
+`SQUELCH_CONFIG_DIR` moves every config file (trunk.tsv, sdr.json, op25.json, lists.json, analog.json, `.analog_active`) together, for the web UI, the watchdog and OP25 alike. `SQUELCH_DATA_DIR` moves `squelch.db` and the RR credentials.
 
 ---
 

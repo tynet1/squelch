@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -16,6 +15,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .recorder import Recorder
 from .receivers import router as receivers_router, regenerate_op25_config
 from .rr import CredentialStore, RRClient, RRError, parse_system_id
 from .store import ACTIVE_SITE, ACTIVE_SYSTEM, Store
@@ -24,18 +24,15 @@ from . import op25_client, op25_config
 from .lists import KINDS, TalkgroupLists
 from .watchdog import Actions, Watchdog, find_rtl_dongles
 from . import analog
+from .security import RequestGuard
+
+from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, WEB_DIR
 
 OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
-WEB_DIR        = Path(__file__).parent.parent / "web"
-RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
-CONFIG_DIR     = Path(os.getenv("SQUELCH_CONFIG_DIR", str(Path(__file__).parent.parent / "config")))  # OP25 runs from here
-DATA_DIR       = Path(os.getenv("SQUELCH_DATA_DIR", str(CONFIG_DIR)))
 
 store      = Store(DATA_DIR / "squelch.db")
 rr_creds   = CredentialStore(DATA_DIR / "rr_account.json")
 rr_client  = RRClient()
-LISTS_FILE     = Path(os.getenv("SQUELCH_LISTS_FILE",
-                                str(Path(__file__).parent.parent / "config" / "lists.json")))
 
 # Seconds of no upstream audio before the feed is considered stalled and reconnected.
 STALL_TIMEOUT  = float(os.getenv("SQUELCH_STALL_TIMEOUT", "15"))
@@ -48,20 +45,36 @@ ws_clients: list[WebSocket] = []
 # "destination" at udp://127.0.0.1:23456; an http(s):// URL is also accepted.
 AUDIO_SOURCE   = os.getenv("SQUELCH_AUDIO_SOURCE", DEFAULT_AUDIO_SOURCE)
 
-audio_hub = AudioHub(AUDIO_SOURCE, stall_timeout=STALL_TIMEOUT)
 tg_lists  = TalkgroupLists(LISTS_FILE)
-
-# Recording state (single active recording, fed from the shared audio hub)
-_rec_task:  Optional[asyncio.Task] = None
-_rec_file:  Optional[str]  = None
-_rec_start: Optional[float] = None
-_rec_lock   = asyncio.Lock()
 
 # Most recent status seen by the poller, and auto-lockout bookkeeping
 _last_tgid: Optional[int] = None
 _last_status: Optional[dict] = None
+_last_status_at: float = 0.0          # monotonic time the last status request was sent
 _last_lockout: tuple[Optional[int], float] = (None, 0.0)
+_poll_now: Optional[asyncio.Event] = None   # set to make the poller refresh now (made in lifespan)
 
+
+def _poll_soon() -> None:
+    if _poll_now is not None:
+        _poll_now.set()
+
+
+def _mute_gate(call_start: float) -> Optional[bool]:
+    """Is the call that started at call_start (monotonic) on the mute list?
+    None while we have no status taken after the call started."""
+    if not tg_lists.count("mute"):
+        return False
+    if _last_status_at < call_start or not _last_tgid:
+        return None
+    return tg_lists.has("mute", _last_tgid)
+
+
+audio_hub = AudioHub(AUDIO_SOURCE, stall_timeout=STALL_TIMEOUT,
+                     mute_gate=_mute_gate, on_call_start=_poll_soon)
+
+# Single active recording, fed from the shared audio hub (limits in recorder.py)
+recorder = Recorder(RECORDINGS_DIR, audio_hub)
 
 async def _fetch_op25_status():
     """Raw multi_rx update reply for the watchdog (it reads last_tsbk)."""
@@ -99,6 +112,8 @@ watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status), on_change=_watchdo
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _poll_now
+    _poll_now = asyncio.Event()
     await analog.recover_after_crash()
     tasks = [
         asyncio.create_task(_poll_status()),
@@ -112,13 +127,14 @@ async def lifespan(app: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
-    await _stop_recording()
+    await recorder.stop("server shutting down")
     await audio_hub.shutdown()
     await analog.tuner.stop()   # give a borrowed dongle back to OP25
 
 
-# TODO: add token auth middleware if ever exposed beyond a private Tailscale network
 app = FastAPI(title="Squelch", lifespan=lifespan)
+# Host/Origin checks (and optional Tailscale identity); see server/security.py.
+app.add_middleware(RequestGuard)
 app.include_router(receivers_router)
 app.include_router(analog.router)
 
@@ -169,21 +185,29 @@ async def _poll_status():
     Poll OP25 status every second. Pushes it to connected WebSocket clients and
     enforces the server-side lockout list, so auto-lockout works with no tab open.
     """
-    global _last_tgid, _last_status
+    global _last_tgid, _last_status, _last_status_at
     async with httpx.AsyncClient() as client:
         while True:
-            if ws_clients or tg_lists.count("lockout"):
+            muting = audio_hub.listeners and tg_lists.count("mute")
+            _poll_now.clear()
+            if ws_clients or tg_lists.count("lockout") or muting:
+                sent_at = time.monotonic()
                 status = await _get_status(client, timeout=2.0)
                 _last_status = status
 
                 if isinstance(status, dict):
                     _last_tgid = _status_tgid(status)
+                    _last_status_at = sent_at
                     await _maybe_auto_lockout(client, _last_tgid)
 
                 if ws_clients:
                     await _broadcast(_status_payload(status))
 
-            await asyncio.sleep(1)
+            # Muting needs fresher status; a new call also wakes us at once.
+            try:
+                await asyncio.wait_for(_poll_now.wait(), 0.5 if muting else 1.0)
+            except asyncio.TimeoutError:
+                pass
 
 
 # ── OP25 API proxy ────────────────────────────────────────────────────────────
@@ -698,9 +722,7 @@ async def get_services():
         "audio": audio_hub.status(),
         "rtlsdr": rtlsdr,
         "watchdog": watchdog.snapshot(),
-        "recording": _rec_file is not None,
-        "recording_file": _rec_file,
-        "recording_duration": int(time.time() - _rec_start) if _rec_start else 0,
+        **recorder.status(),
     }
 
 
@@ -742,64 +764,28 @@ async def retry_watchdog():
 
 # ── Recording ─────────────────────────────────────────────────────────────────
 
-async def _record_to(filepath: Path, queue: asyncio.Queue) -> None:
-    try:
-        with open(filepath, "wb") as f:
-            while True:
-                f.write(await queue.get())
-    finally:
-        audio_hub.unsubscribe(queue)
-
-
-async def _stop_recording() -> Optional[str]:
-    global _rec_task, _rec_file, _rec_start
-    async with _rec_lock:
-        task, saved = _rec_task, _rec_file
-        _rec_task = _rec_file = _rec_start = None
-    if task:
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
-    return saved
-
-
 @app.post("/api/record/start")
 async def record_start():
-    global _rec_task, _rec_file, _rec_start
-    async with _rec_lock:
-        if _rec_task is not None:
-            raise HTTPException(400, "Already recording")
-
-        RECORDINGS_DIR.mkdir(exist_ok=True)
-        ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"squelch_{ts}.mp3"
-        filepath = RECORDINGS_DIR / filename
-
-        _rec_task  = asyncio.create_task(_record_to(filepath, audio_hub.subscribe()))
-        _rec_file  = filename
-        _rec_start = time.time()
-
-    return {"ok": True, "file": filename}
+    try:
+        filename = await recorder.start()
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    except OSError as e:
+        raise HTTPException(507, str(e))
+    return {"ok": True, "file": filename, "max_seconds": int(recorder.max_seconds)}
 
 
 @app.post("/api/record/stop")
 async def record_stop():
-    if _rec_task is None:
+    if not recorder.active:
         raise HTTPException(400, "Not recording")
-    saved = await _stop_recording()
+    saved = await recorder.stop()
     return {"ok": True, "file": saved}
 
 
 @app.get("/api/record/list")
 async def record_list():
-    RECORDINGS_DIR.mkdir(exist_ok=True)
-    files = sorted(
-        RECORDINGS_DIR.glob("*.mp3"),
-        key=lambda f: f.stat().st_mtime,
-        reverse=True,
-    )
+    files = recorder.recordings()
     return [
         {"name": f.name, "size": f.stat().st_size, "mtime": f.stat().st_mtime}
         for f in files[:30]

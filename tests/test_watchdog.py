@@ -6,7 +6,7 @@ import pytest
 
 from server.watchdog import (
     Actions, Dongle, Watchdog, WatchdogConfig,
-    check_p25_dongles, configured_serials, extract_progress, find_rtl_dongles,
+    check_p25_dongles, configured_serials, extract_progress, extract_rx_activity, find_rtl_dongles,
 )
 
 P25 = Dongle("1-1.2", "2838", "P25-NOOELEC", 1, 5)
@@ -305,3 +305,70 @@ def test_stale_last_tsbk_from_multi_rx_triggers_recovery(box):
     box.decoding = False
     run_for(wd, box, 60)
     assert box.calls == ["restart"]
+
+
+def _multi_rx_box(box):
+    """Status like real multi_rx: last_tsbk plus a channel_update whose
+    frequency error wobbles while samples flow (box.samples)."""
+    state = {"last": 1700000000.0, "err": 0}
+    box.samples = True
+
+    async def status():
+        if box.decoding:
+            state["last"] += 1.0
+        if box.samples:
+            state["err"] = (state["err"] + 37) % 400 - 200
+        return [{"json_type": "trunk_update", "0": {"last_tsbk": state["last"]}},
+                {"json_type": "channel_update", "channels": ["0"],
+                 "0": {"freq": 851012500, "error": state["err"], "tgid": None}}]
+
+    box.fetch_status = status
+    return box
+
+
+def test_lost_control_channel_skips_usb_reset(box):
+    _multi_rx_box(box)
+    wd = make(box)
+    run_for(wd, box, 30)
+    assert wd.state == "ok"
+
+    box.decoding = False                       # site went off the air
+    run_for(wd, box, 600)
+    assert box.calls == ["restart"]            # software restart only
+    assert wd.state == "lost_control"
+    assert any(h["event"] == "lost_control" for h in wd.history)
+
+    box.decoding = True                        # site back
+    run_for(wd, box, 30)
+    assert wd.state == "ok"
+    assert box.calls == ["restart"]
+
+
+def test_stuck_dongle_still_gets_reset(box):
+    _multi_rx_box(box)
+    wd = make(box)
+    run_for(wd, box, 30)
+    box.decoding = False
+    box.samples = False                        # no samples: frequency error frozen
+    run_for(wd, box, 200)
+    assert box.calls[:4] == ["restart", "stop", "reset:P25-NOOELEC", "start"]
+
+
+def test_lost_control_then_samples_stop_resumes_ladder(box):
+    _multi_rx_box(box)
+    wd = make(box)
+    run_for(wd, box, 30)
+    box.decoding = False
+    run_for(wd, box, 300)
+    assert wd.state == "lost_control"
+    box.samples = False                        # now the dongle wedges too
+    run_for(wd, box, 120)
+    assert "reset:P25-NOOELEC" in box.calls
+
+
+def test_extract_rx_activity():
+    assert extract_rx_activity(None) is None
+    assert extract_rx_activity([{"json_type": "trunk_update"}]) is None
+    upd = [{"json_type": "channel_update", "channels": [0, 1],
+            "0": {"error": 12}, "1": {"error": None}}]
+    assert extract_rx_activity(upd) == (("0", 12.0),)

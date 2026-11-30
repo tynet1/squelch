@@ -16,6 +16,7 @@ Selected in the multi_rx config with:  "trunking": {"module": "squelch_tk_p25.py
 Requires this directory on PYTHONPATH (op25.service sets it).
 """
 
+import inspect
 import sys
 
 from tk_p25 import *          # noqa: F401,F403  re-export rx_ctl etc. for multi_rx
@@ -23,6 +24,73 @@ import tk_p25 as _upstream
 
 ROLE_KEY = "squelch_role"
 ROLE_CONTROL = "control"
+
+# Everything below leans on these upstream internals. install.sh pins a
+# boatbod commit they were tested against; if someone builds a different one
+# and an internal moved, refuse to start rather than silently lose pinning.
+#   class -> {method: [leading parameter names]}
+REQUIRED_METHODS = {
+    "p25_receiver": {
+        "scan_for_talkgroups": ["self", "curr_time"],
+        "tune_cc": ["self", "freq"],
+        "check_expired_hold": ["self", "curr_time"],
+        "idle_rx": ["self"],
+    },
+    "p25_system": {
+        "has_cc": ["self", "msgq_id"],
+        "release_cc": ["self", "msgq_id"],
+        "get_cc": ["self", "msgq_id"],
+    },
+    "rx_ctl": {
+        "add_receiver": ["self", "msgq_id", "config", "meta_q", "freq"],
+        "check_cc_assignments": ["self"],
+    },
+}
+#   class -> instance attributes this module reads or writes
+REQUIRED_ATTRS = {
+    "p25_receiver": ["self.config", "self.system", "self.msgq_id", "self.tuner_idle"],
+    "p25_system": ["self.cc_msgq_id"],
+    "rx_ctl": ["self.receivers", "self.systems"],
+}
+
+
+def check_upstream(module):
+    """List of reasons this wrapper can't safely patch `module` (empty = OK)."""
+    problems = []
+    for cls_name, methods in REQUIRED_METHODS.items():
+        cls = getattr(module, cls_name, None)
+        if cls is None:
+            problems.append("tk_p25.%s is missing" % cls_name)
+            continue
+        for meth, params in methods.items():
+            fn = getattr(cls, meth, None)
+            if not callable(fn):
+                problems.append("%s.%s is missing" % (cls_name, meth))
+                continue
+            try:
+                got = list(inspect.signature(fn).parameters)[:len(params)]
+            except (TypeError, ValueError):
+                continue
+            if got != params:
+                problems.append("%s.%s%s: expected (%s)" % (
+                    cls_name, meth, "(" + ", ".join(got) + ")", ", ".join(params)))
+        try:
+            src = inspect.getsource(cls)
+        except (OSError, TypeError):
+            continue
+        for attr in REQUIRED_ATTRS.get(cls_name, []):
+            if attr not in src:
+                problems.append("%s no longer uses %s" % (cls_name, attr))
+    return problems
+
+
+_problems = check_upstream(_upstream)
+if _problems:
+    msg = ("[squelch] squelch_tk_p25 does not match this OP25 build (tk_p25 at %s):\n  %s\n"
+           "Re-run install.sh to build the pinned boatbod commit, or update op25_ext/squelch_tk_p25.py."
+           % (getattr(_upstream, "__file__", "?"), "\n  ".join(_problems)))
+    sys.stderr.write(msg + "\n")
+    raise ImportError(msg)
 
 
 def is_control_receiver(rcvr):

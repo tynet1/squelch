@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
+             xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+             xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+             xmlns:tns="http://api.radioreference.com/soap2"
+             targetNamespace="http://api.radioreference.com/soap2">
+  <message name="getUserDataRequest"><part name="authInfo" type="xsd:string"/></message>
+  <message name="getUserDataResponse"><part name="return" type="xsd:string"/></message>
+  <portType name="RRWsdlPortType">
+    <operation name="getUserData">
+      <input message="tns:getUserDataRequest"/>
+      <output message="tns:getUserDataResponse"/>
+    </operation>
+  </portType>
+  <binding name="RRWsdlBinding" type="tns:RRWsdlPortType">
+    <soap:binding style="rpc" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <operation name="getUserData">
+      <soap:operation soapAction="getUserData"/>
+      <input><soap:body use="encoded" namespace="http://api.radioreference.com/soap2"/></input>
+      <output><soap:body use="encoded" namespace="http://api.radioreference.com/soap2"/></output>
+    </operation>
+  </binding>
+  <service name="RRWsdl">
+    <port name="RRWsdlPort" binding="tns:RRWsdlBinding">
+      <soap:address location="http://api.radioreference.com/soap2/index.php"/>
+    </port>
+  </service>
+</definitions>
