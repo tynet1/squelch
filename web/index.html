@@ -154,6 +154,26 @@
         Your RadioReference sign-in is not included.</div>
       <div class="rr-status" id="backup-status"></div>
     </div>
+
+    <!-- Alerts -->
+    <div class="config-section">
+      <label class="config-label">ALERTS (NTFY)</label>
+      <input id="alert-url" class="config-input" type="url" inputmode="url"
+        placeholder="https://ntfy.sh/your-secret-topic"
+        autocorrect="off" autocapitalize="off" spellcheck="false" />
+      <input id="alert-token" class="config-input" type="password" placeholder="Access token (optional)"
+        autocomplete="off" style="margin-top:8px" />
+      <label class="calls-toggle" style="margin-top:10px">
+        <input type="checkbox" id="alert-watchdog" checked /> Alert when the dongle needs a replug or the control channel is lost
+      </label>
+      <div class="rr-input-row" style="margin-top:8px">
+        <button class="rr-fetch-btn alert-btn" id="alert-save">Save</button>
+        <button class="rr-fetch-btn alert-btn" id="alert-test">Send test</button>
+      </div>
+      <div class="config-hint" id="alert-info">Install the ntfy app, subscribe to a hard-to-guess topic, and paste its address here.
+        Tap 🔔 on a talkgroup in Groups to be alerted when it goes active.</div>
+      <div class="rr-status" id="alert-status"></div>
+    </div>
   </div>
 
   <!-- ── MONITOR page ─────────────────────────────────────────────────────── -->

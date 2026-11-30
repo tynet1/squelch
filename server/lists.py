@@ -10,7 +10,7 @@ from pathlib import Path
 
 log = logging.getLogger("squelch.lists")
 
-KINDS = ("mute", "lockout")
+KINDS = ("mute", "lockout", "alert")   # alert: push a notification when it goes active
 
 
 class TalkgroupLists:

@@ -26,6 +26,7 @@ from .watchdog import Actions, Watchdog, find_rtl_dongles
 from . import analog
 from . import backup
 from .calls import CallLog
+from . import alerts
 from .security import RequestGuard
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, WEB_DIR
@@ -125,8 +126,12 @@ async def _broadcast(payload: str):
             ws_clients.remove(ws)
 
 
+notifier = alerts.Notifier(store)
+
+
 async def _watchdog_changed(snapshot: dict):
     await _broadcast(json.dumps(snapshot))
+    alerts.fire(notifier.watchdog(snapshot))
 
 
 watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status), on_change=_watchdog_changed)
@@ -214,13 +219,17 @@ async def _poll_status():
         while True:
             muting = audio_hub.listeners and tg_lists.count("mute")
             _poll_now.clear()
-            if ws_clients or tg_lists.count("lockout") or muting or call_log.enabled:
+            if (ws_clients or tg_lists.count("lockout") or muting or call_log.enabled
+                    or (tg_lists.count("alert") and notifier.url)):
                 sent_at = time.monotonic()
                 status = await _get_status(client, timeout=2.0)
                 _last_status = status
 
                 if isinstance(status, dict):
-                    _last_tgid = _status_tgid(status)
+                    prev_tgid, _last_tgid = _last_tgid, _status_tgid(status)
+                    if _last_tgid and _last_tgid != prev_tgid and tg_lists.has("alert", _last_tgid):
+                        alerts.fire(notifier.talkgroup(
+                            _last_tgid, status.get("tgid_tag") or "", status.get("rx_sys") or ""))
                     _last_status_at = sent_at
                     await _maybe_auto_lockout(client, _last_tgid)
 
@@ -897,6 +906,38 @@ async def backup_restore(request: Request):
         if site and Store.control_channels(site):
             write_op25_config(system, site)
     return {"ok": True, "restored": counts, "created": data.get("created", "")}
+# ── Alerts (ntfy) ────────────────────────────────────────────────────────────
+
+class AlertSettings(BaseModel):
+    url: Optional[str] = None
+    token: Optional[str] = None
+    watchdog: Optional[bool] = None
+    cooldown_min: Optional[float] = None
+
+
+@app.get("/api/alerts")
+async def alerts_get():
+    return notifier.settings()
+
+
+@app.put("/api/alerts")
+async def alerts_put(body: AlertSettings):
+    try:
+        return notifier.update(body.url, body.token, body.watchdog, body.cooldown_min)
+    except alerts.AlertError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/alerts/test")
+async def alerts_test():
+    if not notifier.url:
+        raise HTTPException(400, "Set an ntfy topic address first")
+    if not await notifier.send("Test alert from Squelch. Alerts are working.", title="Squelch test",
+                               tags="white_check_mark"):
+        raise HTTPException(502, f"Could not reach ntfy: {notifier.last_error}")
+    return notifier.settings()
+
+
 # ── Call log ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/calls")
