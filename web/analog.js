@@ -174,7 +174,8 @@
       el.badge.textContent = s.error ? 'ERROR' : 'OFF';
       el.badge.className = s.error ? 'call-badge muted' : 'call-badge';
       el.level.style.width = '0%';
-      el.msg.textContent = s.error || 'Not tuned';
+      el.msg.textContent = s.error ||
+        (s.stopped_idle ? `Stopped: nobody listened for ${Math.round(s.idle_timeout)} s, so P25 got the dongle back` : 'Not tuned');
       el.msg.classList.toggle('an-error', !!s.error);
       if (playing) stopAudio();
     }

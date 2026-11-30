@@ -84,3 +84,60 @@ def test_busy_dongle_reports_error(client):
     assert "busy" in r.json()["detail"].lower()
     # OP25 was handed back after the failure.
     assert client.calls[-1][0] == "start"
+
+
+def test_idle_timeout_stops_analog_and_restores_op25(tmp_path, monkeypatch):
+    """Nobody listening (iPad locked, tab closed): analog gives the dongle back."""
+    monkeypatch.setattr(analog, "PAUSE_MARKER", tmp_path / ".analog_active")
+    monkeypatch.setattr(analog, "RTL_FM_BIN", MOCK)
+    calls = []
+
+    async def fake_systemctl(action):
+        calls.append(action)
+        return True
+    monkeypatch.setattr(analog, "_systemctl", fake_systemctl)
+
+    async def scenario():
+        t = analog.AnalogTuner()
+        t.idle_timeout = 0.6
+        settings = {"device": "0", "share_with_op25": True, "ppm": 0}
+        await t.tune(analog.TuneRequest(freq_mhz=146.52), settings)
+        assert t.op25_paused and calls == ["stop"]
+
+        # A listener keeps it alive past the timeout...
+        q = asyncio.Queue()
+        t.add_listener(q)
+        await asyncio.sleep(1.0)
+        assert t.running and t.op25_paused
+
+        # ...and leaving starts the countdown.
+        t.remove_listener(q)
+        await asyncio.sleep(0.3)
+        assert t.running
+        await asyncio.sleep(0.8)
+        assert not t.running and not t.op25_paused
+        assert calls == ["stop", "start"]
+        assert t.status()["stopped_idle"] is True
+        assert not (tmp_path / ".analog_active").exists()
+        await t.stop()
+
+    asyncio.run(scenario())
+
+
+def test_idle_timeout_when_nobody_ever_listens(tmp_path, monkeypatch):
+    monkeypatch.setattr(analog, "PAUSE_MARKER", tmp_path / ".analog_active")
+    monkeypatch.setattr(analog, "RTL_FM_BIN", MOCK)
+
+    async def fake_systemctl(action):
+        return True
+    monkeypatch.setattr(analog, "_systemctl", fake_systemctl)
+
+    async def scenario():
+        t = analog.AnalogTuner()
+        t.idle_timeout = 0.3
+        await t.tune(analog.TuneRequest(freq_mhz=146.52), {"device": "0", "share_with_op25": True, "ppm": 0})
+        assert t.running
+        await asyncio.sleep(0.8)
+        assert not t.running and not t.op25_paused
+
+    asyncio.run(scenario())

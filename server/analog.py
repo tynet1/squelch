@@ -20,6 +20,14 @@ config/analog.json (editable from the Analog tab):
 
 Retuning restarts the pipeline but keeps listeners attached, so the browser
 stream does not drop when you change frequency.
+
+Idle timeout
+------------
+Nobody may be left to tap STOP (iPad locked, Safari closed), and with
+share_with_op25 that would leave P25 off for good. So analog stops itself,
+and hands the dongle back to OP25, IDLE_TIMEOUT seconds (default 60,
+SQUELCH_ANALOG_IDLE) after the last listener leaves, or after a tune that
+nobody starts listening to.
 """
 
 import asyncio
@@ -54,6 +62,11 @@ MODES: dict[str, tuple[list[str], int, str]] = {
     "usb":  (["-M", "usb", "-s", "12k", "-E", "dc"],    12000, "48k"),
     "lsb":  (["-M", "lsb", "-s", "12k", "-E", "dc"],    12000, "48k"),
 }
+
+try:
+    IDLE_TIMEOUT = float(os.getenv("SQUELCH_ANALOG_IDLE", "60"))
+except ValueError:
+    IDLE_TIMEOUT = 60.0
 
 FREQ_MIN_MHZ = 24.0     # R820T/R860 tuner range
 FREQ_MAX_MHZ = 1766.0
@@ -189,6 +202,9 @@ class AnalogTuner:
         self.backlog_max = 8000
         self.device = "0"
         self.pause_failed = False
+        self.idle_timeout = IDLE_TIMEOUT
+        self._idle_handle: Optional[asyncio.TimerHandle] = None
+        self.stopped_idle = False   # last stop was the idle timeout (shown in the UI)
 
     @property
     def running(self) -> bool:
@@ -208,7 +224,43 @@ class AnalogTuner:
             "level":       round(self.level, 3),
             "signal":      self.running and (time.time() - self.last_audio) < 0.6,
             "error":       self.error,
+            "stopped_idle": self.stopped_idle,
+            "idle_timeout": self.idle_timeout,
         }
+
+    # ── listeners and the idle timeout ────────────────────────────────────────
+
+    def add_listener(self, q: asyncio.Queue) -> None:
+        self.listeners.add(q)
+        self._cancel_idle()
+
+    def remove_listener(self, q: asyncio.Queue) -> None:
+        self.listeners.discard(q)
+        if not self.listeners:
+            self._arm_idle()
+
+    def _cancel_idle(self) -> None:
+        if self._idle_handle:
+            self._idle_handle.cancel()
+            self._idle_handle = None
+
+    def _arm_idle(self) -> None:
+        self._cancel_idle()
+        if self.tuned is None or self.idle_timeout <= 0:
+            return
+        loop = asyncio.get_running_loop()
+        self._idle_handle = loop.call_later(self.idle_timeout, self._idle_fired)
+
+    def _idle_fired(self) -> None:
+        self._idle_handle = None
+        if not self.listeners and self.tuned is not None:
+            asyncio.create_task(self._stop_idle())
+
+    async def _stop_idle(self) -> None:
+        if self.listeners or self.tuned is None:
+            return
+        await self.stop()
+        self.stopped_idle = True
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
@@ -219,6 +271,7 @@ class AnalogTuner:
             self.stderr_tail.clear()
             self.device = settings["device"]
             self.pause_failed = False
+            self.stopped_idle = False
 
             if settings["share_with_op25"] and not self.op25_paused:
                 # Marker first, so a watchdog never sees OP25 stopped without it.
@@ -280,9 +333,13 @@ class AnalogTuner:
         if rtl.returncode is not None:
             await asyncio.sleep(0.1)          # let _pump_pcm record the reason
             raise HTTPException(409, self.error or "rtl_fm exited")
+        if not self.listeners and self.rtl is rtl:
+            self._arm_idle()    # tuned, but nobody has opened the stream yet
 
     async def stop(self) -> None:
+        self._cancel_idle()
         async with self.lock:
+            self.stopped_idle = False
             await self._teardown()
             self.tuned = None
             await self._restore_op25()
@@ -458,7 +515,7 @@ async def analog_stream():
         raise HTTPException(409, "Analog receiver is not tuned")
     q: asyncio.Queue = asyncio.Queue(maxsize=64)
     primer = b"".join(tuner.backlog)
-    tuner.listeners.add(q)
+    tuner.add_listener(q)
 
     async def gen():
         try:
@@ -470,7 +527,7 @@ async def analog_stream():
                     return
                 yield chunk
         finally:
-            tuner.listeners.discard(q)
+            tuner.remove_listener(q)
 
     return StreamingResponse(gen(), media_type="audio/mpeg", headers={
         "Cache-Control": "no-cache, no-store, must-revalidate",
