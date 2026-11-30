@@ -78,6 +78,7 @@
   async function tune(req) {
     // Start playback inside the tap (iOS); the stream waits for the tuner.
     if (!playing) startAudio();
+    window.setNowPlaying?.(`${req.freq_mhz.toFixed(4)} MHz`, `Analog ${req.mode.toUpperCase()}`);
     el.tune.disabled = true;
     flash(el.status, `Tuning ${req.freq_mhz.toFixed(4)} MHz…`);
     try {
@@ -114,6 +115,8 @@
     if (typeof isPlaying !== 'undefined' && isPlaying && typeof stopAudio === 'function') {
       window.stopAudio();
     }
+    const f = Number(el.freqIn.value);
+    window.setNowPlaying?.(f ? `${f.toFixed(4)} MHz` : 'Analog', `Analog ${el.mode.value.toUpperCase()}`);
     el.audio.src = `/stream/analog?t=${Date.now()}`;
     el.audio.load();
     const p = el.audio.play();
