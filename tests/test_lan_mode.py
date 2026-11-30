@@ -172,3 +172,11 @@ def test_user_allowlist_still_applies_to_tailnet(lan):
 def test_lan_peer_with_hostile_host_is_refused(lan):
     c = client(lan, host="evil.example.com")
     assert c.get("/api/thing", headers={"Authorization": f"Bearer {PASSWORD}"}).status_code == 400
+
+
+def test_icons_are_public(lan):
+    c = client(lan)
+    # The guard lets them through; the bare test app has no such route (404, not 401).
+    assert c.get("/icons/apple-touch-icon.png").status_code == 404
+    assert c.get("/manifest.json").status_code == 404
+    assert c.get("/icons/../api/thing").status_code in (401, 404)

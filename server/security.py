@@ -116,6 +116,10 @@ TRUSTED_NETS = [ipaddress.ip_network(n) for n in
                 ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 # Paths a LAN peer may reach before signing in.
 LAN_OPEN_PATHS = {"/login", "/logout", "/login/status"}
+# Served to LAN peers without signing in: the home-screen icon and manifest
+# (iOS fetches the icon without the page's cookies). Nothing private in them.
+LAN_PUBLIC_FILES = {"/manifest.json", "/icons/icon.svg", "/icons/icon-192.png",
+                    "/icons/icon-512.png", "/icons/apple-touch-icon.png"}
 MAX_LOGIN_BODY = 4096
 
 
@@ -293,7 +297,8 @@ class RequestGuard:
         reason = self._check(scope, headers, host, lan_peer)
         if reason is None and self.lan.enabled and path in LAN_OPEN_PATHS and scope["type"] == "http":
             return await self._lan_page(scope, receive, send, headers, lan_peer)
-        if reason is None and lan_peer and not self.lan.request_ok(headers):
+        if (reason is None and lan_peer and path not in LAN_PUBLIC_FILES
+                and not self.lan.request_ok(headers)):
             reason = (401, "Sign in first")
         if reason is None:
             return await self.app(scope, receive, send)
