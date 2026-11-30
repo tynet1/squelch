@@ -6,6 +6,10 @@ without real hardware or a GNU Radio installation.
 
 Run: python3 scripts/mock_op25.py
 Listens on: http://127.0.0.1:8080
+
+Watchdog testing:
+  GET /_mock/hang     freeze the control-channel counter (simulates a hung OP25)
+  GET /_mock/unhang   resume decoding
 """
 
 import json
@@ -44,7 +48,10 @@ state = {
     "ppm":        0.3,
     "rx_sys":     "Demo County P25",
     "phase2_tdma": True,
+    "tsbks":      0,          # control-channel message counter (watchdog liveness)
 }
+
+hung = False
 
 _last_rotate = time.time()
 
@@ -92,11 +99,18 @@ class MockOP25Handler(BaseHTTPRequestHandler):
         self._send_json({"ok": True})
 
     def do_GET(self):
+        global hung
         path = urlparse(self.path).path
         maybe_rotate()
 
         if path == "/status.json":
+            if not hung:
+                state["tsbks"] += random.randint(5, 15)
             self._send_json(dict(state))
+
+        elif path in ("/_mock/hang", "/_mock/unhang"):
+            hung = path == "/_mock/hang"
+            self._send_json({"hung": hung})
 
         elif path == "/talkgroups":
             self._send_json([

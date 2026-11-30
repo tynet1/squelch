@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from .audio import AudioHub
 from .lists import KINDS, TalkgroupLists
+from .watchdog import Actions, Watchdog, find_rtl_dongles
 
 OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
 WEB_DIR        = Path(__file__).parent.parent / "web"
@@ -48,24 +49,31 @@ _last_tgid: Optional[int] = None
 _last_lockout: tuple[Optional[int], float] = (None, 0.0)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    task = asyncio.create_task(_poll_status())
-    yield
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
-    await _stop_recording()
-    await audio_hub.shutdown()
+async def _fetch_op25_status():
+    """
+    Status for the watchdog. Tries the REST-style /status.json first (the mock),
+    then OP25's own http terminal, which takes a POSTed command list and
+    answers with trunk_update / rx_update messages.
+    """
+    async with httpx.AsyncClient() as client:
+        try:
+            r = await client.get(f"{OP25_URL}/status.json", timeout=3.0)
+            if r.status_code < 400:
+                return r.json()
+        except Exception:
+            pass
+        try:
+            r = await client.post(f"{OP25_URL}/",
+                                  json=[{"command": "update", "arg1": 0, "arg2": 0}],
+                                  timeout=3.0)
+            if r.status_code < 400:
+                return r.json()
+        except Exception:
+            pass
+    return None
 
 
-# TODO: add token auth middleware if ever exposed beyond a private Tailscale network
-app = FastAPI(title="Squelch", lifespan=lifespan)
-
-
-async def _ws_broadcast(payload: str) -> None:
+async def _broadcast(payload: str):
     dead = []
     for ws in list(ws_clients):
         try:
@@ -75,6 +83,35 @@ async def _ws_broadcast(payload: str) -> None:
     for ws in dead:
         if ws in ws_clients:
             ws_clients.remove(ws)
+
+
+async def _watchdog_changed(snapshot: dict):
+    await _broadcast(json.dumps(snapshot))
+
+
+watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status), on_change=_watchdog_changed)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    tasks = [
+        asyncio.create_task(_poll_status()),
+        asyncio.create_task(watchdog.run()),
+    ]
+    yield
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    await _stop_recording()
+    await audio_hub.shutdown()
+
+
+# TODO: add token auth middleware if ever exposed beyond a private Tailscale network
+app = FastAPI(title="Squelch", lifespan=lifespan)
 
 
 def _status_tgid(status: dict) -> Optional[int]:
@@ -128,7 +165,7 @@ async def _poll_status():
                     await _maybe_auto_lockout(client, _last_tgid)
 
                 if ws_clients:
-                    await _ws_broadcast(payload)
+                    await _broadcast(payload)
 
             await asyncio.sleep(1)
 
@@ -253,7 +290,7 @@ def _check_kind(kind: str) -> None:
 
 
 async def _lists_changed() -> dict:
-    await _ws_broadcast(_lists_message())
+    await _broadcast(_lists_message())
     return tg_lists.snapshot()
 
 
@@ -310,6 +347,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_text(r.text)
             except Exception:
                 await websocket.send_text(json.dumps({"error": "op25_unavailable"}))
+        await websocket.send_text(json.dumps(watchdog.snapshot()))
 
         while True:
             # Keep socket open; client sends pings
@@ -499,15 +537,8 @@ async def get_services():
         except Exception:
             pass
 
-    # RTL-SDR USB present? (vendor 0bda, product 2832 or 2838)
-    rtlsdr = False
-    try:
-        lsusb = await loop.run_in_executor(
-            None, lambda: subprocess.run(["lsusb"], capture_output=True, text=True, timeout=3)
-        )
-        rtlsdr = "0bda:2832" in lsusb.stdout or "0bda:2838" in lsusb.stdout
-    except Exception:
-        pass
+    # RTL-SDR on the USB bus? (read from sysfs; no lsusb needed)
+    rtlsdr = bool(find_rtl_dongles())
 
     return {
         "services": svc_statuses,
@@ -515,6 +546,7 @@ async def get_services():
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "audio": audio_hub.status(),
         "rtlsdr": rtlsdr,
+        "watchdog": watchdog.snapshot(),
         "recording": _rec_file is not None,
         "recording_file": _rec_file,
         "recording_duration": int(time.time() - _rec_start) if _rec_start else 0,
@@ -537,6 +569,24 @@ async def restart_service(name: str):
         return {"ok": result.returncode == 0, "output": result.stderr.strip()}
     except Exception as e:
         raise HTTPException(500, str(e))
+
+
+# ── Watchdog ──────────────────────────────────────────────────────────────────
+
+@app.get("/api/watchdog")
+async def get_watchdog():
+    return watchdog.snapshot()
+
+
+@app.post("/api/watchdog/retry")
+async def retry_watchdog():
+    """Run the recovery ladder from the top now (restart, then USB reset)."""
+    if watchdog.state == "disabled":
+        raise HTTPException(400, "Watchdog is disabled")
+    if watchdog.busy:
+        raise HTTPException(409, "Recovery already in progress")
+    asyncio.create_task(watchdog.retry())
+    return {"ok": True}
 
 
 # ── Recording ─────────────────────────────────────────────────────────────────

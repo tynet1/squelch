@@ -28,6 +28,15 @@
     </div>
   </header>
 
+  <!-- Watchdog banner: shown while OP25 is recovering or the dongle needs a replug -->
+  <div class="wd-banner" id="wd-banner" role="alert" hidden>
+    <div class="wd-banner-text">
+      <div class="wd-banner-title" id="wd-banner-title"></div>
+      <div class="wd-banner-detail" id="wd-banner-detail"></div>
+    </div>
+    <button class="wd-retry-btn" id="wd-banner-retry" hidden>Try again</button>
+  </div>
+
   <!-- Config Sheet -->
   <div class="sheet-backdrop" id="sheet-backdrop"></div>
   <div class="config-sheet" id="config-sheet" aria-hidden="true">
@@ -181,6 +190,23 @@
             <span class="svc-state">—</span>
           </div>
           <button class="restart-btn" data-svc="op25-web">Restart</button>
+        </div>
+      </div>
+
+      <!-- Watchdog -->
+      <div class="section-header">WATCHDOG</div>
+      <div class="status-cards">
+        <div class="svc-card wd-card" id="wd-card">
+          <div class="wd-card-main">
+            <div class="svc-info">
+              <span class="svc-dot" id="wd-dot"></span>
+              <span class="svc-name">decode</span>
+              <span class="svc-state" id="wd-state">—</span>
+            </div>
+            <div class="wd-card-detail" id="wd-detail"></div>
+            <ul class="wd-history" id="wd-history"></ul>
+          </div>
+          <button class="restart-btn" id="wd-retry">Recover now</button>
         </div>
       </div>
 
