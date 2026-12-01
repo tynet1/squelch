@@ -225,12 +225,27 @@ Squelch also keeps an automatic copy at most a day old in `config/backups/` (che
 
 ---
 
+## Alerts
+
+Squelch can push a notification to your phone through [ntfy](https://ntfy.sh) (free app for iOS and Android):
+
+1. Install ntfy and subscribe to a topic with a hard-to-guess name (anyone who knows a topic on ntfy.sh can read it), e.g. `squelch-7f3k9q2x`.
+2. In Squelch: **⚙ → Alerts**, paste `https://ntfy.sh/squelch-7f3k9q2x`, **Save**, then **Send test**.
+3. In **Groups**, tap 🔔 on each talkgroup you want to hear about.
+
+You then get an alert when a 🔔 talkgroup goes active (at most once every 5 minutes per talkgroup), and when the watchdog says to replug the dongle or that the control channel is lost (and when it recovers). A self-hosted ntfy server works too; put its topic address in instead, plus an access token if it needs one.
+
+A go box with no internet can't reach ntfy.sh. Failed alerts are counted under ⚙ → Alerts and never affect anything else. `SQUELCH_NTFY_URL` / `SQUELCH_NTFY_TOKEN` in `squelch.env` are used when nothing is set in the UI.
+
+---
+
 ## Talkgroup management
 
 | Action | Effect |
 |--------|--------|
 | **Mute** | The server replaces that TG's audio with silence in the stream (and in recordings), in step with the audio. OP25 keeps decoding. Stored on the server. |
 | **Lockout** | Sends the OP25 lockout command the instant that TG goes active. OP25 skips to the next call. Enforced by the server, so it works with no tab open. |
+| **Alert** (🔔) | Sends an ntfy push when that TG goes active. See [Alerts](#alerts). |
 | **Hold** | Tells OP25 to stay on the current TG. |
 | **Skip** | Tells OP25 to move to the next call. |
 

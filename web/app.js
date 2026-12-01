@@ -28,6 +28,7 @@ let ws = null;
 // Map<tgid (number), tag (string)>
 const muteList    = new Map();
 const lockoutList = new Map();
+const alertList   = new Map();   // push an ntfy alert when these go active
 let listsMigrated = false;
 
 // Lock screen / Control Center "now playing": the talkgroup on the air.
@@ -53,11 +54,13 @@ window.setNowPlaying = setNowPlaying;
 function isMuted(tgid)     { return muteList.has(Number(tgid)); }
 function isLockedOut(tgid) { return lockoutList.has(Number(tgid)); }
 
-function applyLists({ mute = [], lockout = [] }) {
+function applyLists({ mute = [], lockout = [], alert = [] }) {
   muteList.clear();
   mute.forEach(({ tgid, tag }) => muteList.set(Number(tgid), tag));
   lockoutList.clear();
   lockout.forEach(({ tgid, tag }) => lockoutList.set(Number(tgid), tag));
+  alertList.clear();
+  alert.forEach(({ tgid, tag }) => alertList.set(Number(tgid), tag));
   onListsChanged();
   if (!listsMigrated) migrateLocalLists();
 }
@@ -99,7 +102,7 @@ function migrateLocalLists() {
 }
 
 async function setListEntry(kind, tgid, tag, on) {
-  const list = kind === 'mute' ? muteList : lockoutList;
+  const list = { mute: muteList, lockout: lockoutList, alert: alertList }[kind];
   // Optimistic local update; the server's broadcast confirms it.
   if (on) list.set(tgid, tag || 'Unknown'); else list.delete(tgid);
   onListsChanged();
@@ -120,6 +123,11 @@ async function setListEntry(kind, tgid, tag, on) {
 function toggleMute(tgid, tag) {
   tgid = Number(tgid);
   setListEntry('mute', tgid, tag, !muteList.has(tgid));
+}
+
+function toggleAlert(tgid, tag) {
+  tgid = Number(tgid);
+  setListEntry('alert', tgid, tag, !alertList.has(tgid));
 }
 
 function toggleLockout(tgid, tag) {
@@ -725,6 +733,7 @@ function openSheet() {
   loadRRAccount();
   loadSystems();
   loadBackupStatus();
+  loadAlerts();
 }
 
 // ── Backup ──
@@ -759,6 +768,44 @@ $('backup-file').addEventListener('change', async (e) => {
   } catch (err) {
     setStatus(backupStatus, 'error', err.message);
   }
+});
+
+// ── Alerts (ntfy) ──
+const alertStatus = $('alert-status');
+
+function renderAlerts(a) {
+  $('alert-url').value = a.url || '';
+  $('alert-token').placeholder = a.token_set ? 'Access token (saved; type to replace)' : 'Access token (optional)';
+  $('alert-watchdog').checked = a.watchdog;
+  const watched = alertList.size;
+  let line = a.url
+    ? `${watched} talkgroup${watched === 1 ? '' : 's'} watched (🔔 in Groups). ${a.sent} sent${a.failed ? `, ${a.failed} failed` : ''}.`
+    : 'Not set up.';
+  if (a.last_error) line += ` Last error: ${a.last_error}`;
+  $('alert-info').textContent = line;
+}
+
+async function loadAlerts() {
+  try { renderAlerts(await api('GET', '/api/alerts')); } catch (_) {}
+}
+
+$('alert-save').addEventListener('click', async () => {
+  const body = { url: $('alert-url').value.trim(), watchdog: $('alert-watchdog').checked };
+  const token = $('alert-token').value.trim();
+  if (token) body.token = token;
+  try {
+    renderAlerts(await api('PUT', '/api/alerts', body));
+    $('alert-token').value = '';
+    setStatus(alertStatus, 'success', 'Saved');
+  } catch (e) { setStatus(alertStatus, 'error', e.message); }
+});
+
+$('alert-test').addEventListener('click', async () => {
+  setStatus(alertStatus, '', 'Sending…');
+  try {
+    renderAlerts(await api('POST', '/api/alerts/test'));
+    setStatus(alertStatus, 'success', 'Sent. Check your phone.');
+  } catch (e) { setStatus(alertStatus, 'error', e.message); }
 });
 
 function closeSheet() {
@@ -1204,11 +1251,13 @@ function renderTgList() {
 
   const speakerOnSvg  = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>`;
   const speakerOffSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`;
+  const bellSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>`;
   const lockoutOffSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>`;
 
   tgListEl.innerHTML = filtered.map(tg => {
     const muted   = isMuted(tg.tgid);
     const locked  = isLockedOut(tg.tgid);
+    const alerting = alertList.has(Number(tg.tgid));
     const active  = currentCall && currentCall.tgid === tg.tgid;
     const classes = ['tg-item', active ? 'is-active' : '', muted ? 'is-muted' : '', locked ? 'is-lockedout' : ''].filter(Boolean).join(' ');
     return `
@@ -1217,6 +1266,11 @@ function renderTgList() {
         <span class="tg-tgid">${escapeHtml(tg.tgid)}</span>
         <span class="tg-name">${escapeHtml(tg.tag || 'Unknown')}</span>
         <div class="tg-actions">
+          <button class="tg-action-btn tg-alert-btn${alerting ? ' alert-on' : ''}"
+            data-tgid="${escapeHtml(tg.tgid)}" data-tag="${escapeHtml(tg.tag || '')}"
+            title="${alerting ? 'Stop alerts' : 'Alert me when active'}">
+            ${bellSvg}
+          </button>
           <button class="tg-action-btn tg-mute-btn${muted ? ' mute-on' : ''}"
             data-tgid="${escapeHtml(tg.tgid)}" data-tag="${escapeHtml(tg.tag || '')}"
             title="${muted ? 'Unmute' : 'Mute'}">
@@ -1235,6 +1289,13 @@ function renderTgList() {
     btn.addEventListener('click', e => {
       e.stopPropagation();
       toggleMute(btn.dataset.tgid, btn.dataset.tag);
+    });
+  });
+
+  tgListEl.querySelectorAll('.tg-alert-btn').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      toggleAlert(btn.dataset.tgid, btn.dataset.tag);
     });
   });
 
