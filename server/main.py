@@ -168,7 +168,36 @@ async def _watchdog_changed(snapshot: dict):
     alerts.fire(notifier.watchdog(snapshot))
 
 
-watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status), on_change=_watchdog_changed)
+async def _try_fallback_ccs() -> Optional[str]:
+    """Watchdog, control channel lost: give OP25 the active site's control
+    channels followed by the ones learned over the air (secondary CCs, then
+    other sites of the system) and restart it, so it hunts through them.
+    trunk.tsv keeps the longer list until the system is activated again."""
+    system_id = _active_system_id()
+    system = store.get_system(system_id) if system_id is not None else None
+    if not system or not system["sites"]:
+        return None
+    site_id = store.get_setting(ACTIVE_SITE)
+    site = next((x for x in system["sites"] if str(x["id"]) == site_id), None) or system["sites"][0]
+    own = Store.control_channels(site)
+    extra = store.fallback_control_channels(system_id, exclude=own)
+    if not extra:
+        return None
+    # Another site usually has another NAC: let OP25 take whichever it finds.
+    other_site = any(e["source"] != "decoded" for e in extra) or len(
+        {(e["rfss"], e["site"]) for e in extra}) > 1
+    write_op25_config(system, site, extra_ccs=tuple(e["mhz"] for e in extra),
+                      nac="0" if other_site else None)
+    from .watchdog import systemctl
+    ok, out = await systemctl("restart")
+    if not ok:
+        log.warning("fallback control channels: op25 restart failed: %s", out)
+    return ", ".join(_mhz(e["mhz"]) + (f" site {e['rfss']}-{e['site']}" if e["source"] != "decoded" else "")
+                     for e in extra[:4]) + (f" +{len(extra) - 4} more" if len(extra) > 4 else "")
+
+
+watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status, try_fallback=_try_fallback_ccs),
+                    on_change=_watchdog_changed)
 
 
 @asynccontextmanager
@@ -646,7 +675,10 @@ def _system_or_404(system_id: int) -> dict:
 
 @app.get("/api/systems/{system_id}")
 async def get_system(system_id: int):
-    return _system_or_404(system_id)
+    system = _system_or_404(system_id)
+    # Sites heard over the air (decoded, or announced as adjacent).
+    system["learned_sites"] = store.learned_sites_for_saved(system_id)
+    return system
 
 
 @app.get("/api/systems/{system_id}/talkgroups")
@@ -856,7 +888,10 @@ def _write_blacklist(saved_locked: Optional[list] = None) -> None:
         print(f"could not write {BLACKLIST_TSV}: {e}", flush=True)
 
 
-def write_op25_config(system: dict, site: dict) -> Path:
+def write_op25_config(system: dict, site: dict, extra_ccs: tuple = (), nac: Optional[str] = None) -> Path:
+    """trunk.tsv (+ tags and blacklist) for one site. extra_ccs are learned
+    control channels appended after the site's own, for OP25 to hunt through
+    (watchdog fallback); nac overrides the site's NAC ("0" = any)."""
     CONFIG_DIR.mkdir(exist_ok=True)
     talkgroups = store.list_talkgroups(system["id"])
     # Names you gave learned talkgroups (Groups → Unknown) fill in where the
@@ -880,9 +915,10 @@ def write_op25_config(system: dict, site: dict) -> Path:
 
     row = [
         _sanitize_tsv(system["name"]) or "Squelch",
-        ",".join(_mhz(f) for f in Store.control_channels(site)),
+        ",".join(_mhz(f) for f in Store.control_channels(site) + [f for f in extra_ccs
+                                                                  if f not in Store.control_channels(site)]),
         "0",
-        _hex_field(site.get("nac")),
+        _hex_field(site.get("nac") if nac is None else nac),
         system.get("modulation") or "cqpsk",
         tags_name,
         "",

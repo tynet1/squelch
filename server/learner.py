@@ -6,6 +6,8 @@ learner keeps, per system (WACN + system ID):
 
   - the system itself, linked to the saved system OP25 is running
   - the site OP25 is decoding (RFSS, site, control channel, secondary CCs)
+  - the other sites its control channel announces (adjacent_data): fallback
+    control channels for the watchdog, without any sweeping
   - every talkgroup that gets a voice grant, with call counts, first and last
     heard, busiest hours, and whether its calls were encrypted
   - the radio units heard on those calls
@@ -88,6 +90,21 @@ def site_of(sys_: dict) -> Optional[dict]:
     return {"rfss": _int(sys_.get("rfid")), "site": _int(sys_.get("stid")), "cc": cc, "alt": sorted(alt)}
 
 
+def adjacent_sites(sys_: dict) -> list[dict]:
+    """Other sites the control channel announces (tk_p25 adjacent_data, keyed
+    by control channel frequency in Hz; JSON makes the keys strings)."""
+    out = []
+    data = sys_.get("adjacent_data")
+    if not isinstance(data, dict):
+        return out
+    for freq, d in data.items():
+        cc = _mhz(freq)
+        if not cc or not isinstance(d, dict):
+            continue
+        out.append({"rfss": _int(d.get("rfid")), "site": _int(d.get("stid")), "cc": cc})
+    return sorted(out, key=lambda x: (x["rfss"], x["site"], x["cc"]))
+
+
 def grants(update: Optional[list]) -> dict[int, dict]:
     """Talkgroups on the air right now: {tgid: {"followed", "encrypted", "units"}}."""
     out: dict[int, dict] = {}
@@ -129,6 +146,7 @@ class Learner:
         self._seen_at = 0.0
         self._system_at = 0.0
         self._site_key: Optional[tuple] = None
+        self._adjacent_key: Optional[tuple] = None
         self._live: dict[int, _Live] = {}
         self._link_to: Optional[int] = None
 
@@ -166,6 +184,7 @@ class Learner:
             self.lsys_id = self.store.learned_system(*ident, now=now, source=source, link_to=link_to)
             self._system_at = now
             self._site_key = None
+            self._adjacent_key = None
         site = site_of(sys_)
         if site:
             key = (site["rfss"], site["site"], site["cc"], tuple(site["alt"]))
@@ -173,6 +192,13 @@ class Learner:
                 self.store.learned_site(self.lsys_id, site["rfss"], site["site"], site["cc"], site["alt"],
                                         "decoded", now=now, verified=True, decode_rate=decode_rate)
                 self._site_key = key
+        adjacent = [a for a in adjacent_sites(sys_)
+                    if not site or (a["rfss"], a["site"]) != (site["rfss"], site["site"])]
+        key = tuple((a["rfss"], a["site"], a["cc"]) for a in adjacent)
+        if key != self._adjacent_key:
+            for a in adjacent:
+                self.store.learned_site(self.lsys_id, a["rfss"], a["site"], a["cc"], [], "adjacent", now=now)
+            self._adjacent_key = key
 
         hour = time.localtime(now).tm_hour
         for tgid, g in grants(update).items():
