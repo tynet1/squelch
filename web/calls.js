@@ -10,17 +10,25 @@
   const el = {
     page: $('page-calls'), list: $('calls-list'), meta: $('calls-meta'),
     search: $('calls-search'), starred: $('calls-starred'), more: $('calls-more'),
-    chip: $('calls-tg-chip'), player: $('calls-player'),
+    tg: $('calls-tg'), sort: $('calls-sort'), player: $('calls-player'),
+    exportBox: $('calls-export'), exportZip: $('calls-export-zip'), exportCsv: $('calls-export-csv'),
     saveAudio: $('calls-save-audio'), usage: $('calls-usage'),
   };
 
-  let calls = [];               // newest first
+  let calls = [];               // in the chosen sort order
   let tgFilter = null;          // { tgid, tag }
   let starredOnly = false;
+  let sort = 'newest';
   let loading = false;
   let exhausted = false;
   let playingId = null;
+  let playQueue = [];           // calls to carry on with when one ends, in order
   let searchTimer = null;
+  let related = null;           // { id, scope, calls, error } for the open "related" panel
+
+  try { sort = localStorage.getItem('squelch.callsSort') || 'newest'; } catch (_) {}
+  if (![...el.sort.options].some(o => o.value === sort)) sort = 'newest';
+  el.sort.value = sort;
 
   async function api(method, url, body) {
     const r = await fetch(url, {
@@ -33,23 +41,46 @@
     return data;
   }
 
-  function query(before) {
-    const p = new URLSearchParams({ limit: PAGE });
+  function filterParams() {
+    const p = new URLSearchParams();
     const q = el.search.value.trim();
     if (q) p.set('q', q);
     if (tgFilter) p.set('tgid', tgFilter.tgid);
     if (starredOnly) p.set('kept', 'true');
-    if (before) p.set('before', before);
+    return p;
+  }
+
+  function query(more) {
+    const p = filterParams();
+    p.set('limit', PAGE);
+    p.set('sort', sort);
+    if (more && calls.length) {
+      // Newest first pages by time so calls arriving meanwhile don't shift it.
+      if (sort === 'newest') p.set('before', calls[calls.length - 1].started);
+      else p.set('offset', calls.length);
+    }
     return `/api/calls?${p}`;
+  }
+
+  function exportUrl(format, ids) {
+    const p = ids ? new URLSearchParams({ ids: ids.join(',') }) : filterParams();
+    p.set('sort', sort);
+    p.set('format', format);
+    return `/api/calls/export?${p}`;
   }
 
   async function load(more = false) {
     if (loading) return;
     loading = true;
     try {
-      const before = more && calls.length ? calls[calls.length - 1].started : null;
-      const rows = await api('GET', query(before));
-      calls = more ? calls.concat(rows) : rows;
+      const rows = await api('GET', query(more));
+      if (more) {
+        const seen = new Set(calls.map(c => c.id));
+        calls = calls.concat(rows.filter(c => !seen.has(c.id)));
+      } else {
+        calls = rows;
+        related = null;
+      }
       exhausted = rows.length < PAGE;
       render();
     } catch (e) {
@@ -57,6 +88,32 @@
     } finally {
       loading = false;
     }
+  }
+
+  // Talkgroup picker: every talkgroup in the log, most recently heard first.
+  async function loadTalkgroups() {
+    let tgs = [];
+    try { tgs = await api('GET', '/api/calls/talkgroups'); } catch (_) { return; }
+    const opts = ['<option value="">All talkgroups</option>'];
+    for (const t of tgs) {
+      const name = t.tag ? `${t.tag} (${t.tgid})` : `TG ${t.tgid}`;
+      opts.push(`<option value="${t.tgid}" data-tag="${esc(t.tag)}">${esc(name)} · ${t.calls}</option>`);
+    }
+    if (tgFilter && !tgs.some(t => t.tgid === tgFilter.tgid)) {
+      opts.push(`<option value="${tgFilter.tgid}">${esc(tgFilter.tag || `TG ${tgFilter.tgid}`)}</option>`);
+    }
+    el.tg.innerHTML = opts.join('');
+    el.tg.value = tgFilter ? String(tgFilter.tgid) : '';
+  }
+
+  function setTalkgroup(tgid, tag) {
+    tgFilter = tgid ? { tgid: Number(tgid), tag: tag || '' } : null;
+    if (tgFilter && ![...el.tg.options].some(o => o.value === String(tgFilter.tgid))) {
+      el.tg.insertAdjacentHTML('beforeend',
+        `<option value="${tgFilter.tgid}">${esc(tgFilter.tag || `TG ${tgFilter.tgid}`)}</option>`);
+    }
+    el.tg.value = tgFilter ? String(tgFilter.tgid) : '';
+    load();
   }
 
   async function loadSettings() {
@@ -71,54 +128,125 @@
   }
 
   const fmtTime = t => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const fmtClock = t => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const fmtDay = t => new Date(t * 1000).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+  const fmtShortDay = t => new Date(t * 1000).toLocaleDateString([], { month: 'short', day: 'numeric' });
   const fmtDur = s => s >= 60 ? `${Math.floor(s / 60)}m ${Math.round(s % 60)}s` : `${Math.max(1, Math.round(s))}s`;
+  const byTime = () => sort === 'newest' || sort === 'oldest';
+
+  function playBtn(c) {
+    return c.file
+      ? `<button class="tg-action-btn call-play ${playingId === c.id ? 'active' : ''}" data-act="play" aria-label="Play">${playingId === c.id ? '❚❚' : '▶'}</button>`
+      : `<span class="tg-action-btn call-noaudio" title="No audio saved">–</span>`;
+  }
 
   function rowHtml(c) {
     const name = c.tag || (c.tgid ? `TG ${c.tgid}` : 'Unknown talkgroup');
     const unit = c.src ? (window.unitTags?.get(c.src) || `Unit ${c.src}`) : '';
-    const bits = [c.tgid ? `TG ${c.tgid}` : '', fmtDur(c.duration), c.muted ? 'muted' : '']
+    const bits = [c.tgid ? `TG ${c.tgid}` : '', byTime() ? fmtDur(c.duration) : '', c.muted ? 'muted' : '']
       .filter(Boolean).join(' · ');
     const sos = c.emergency ? '<span class="call-emergency">EMERGENCY</span> · ' : '';
     const unitBtn = c.src ? ` · <button class="call-unit" data-act="unit" title="Name this unit">${esc(unit)}</button>` : '';
-    const play = c.file
-      ? `<button class="tg-action-btn call-play ${playingId === c.id ? 'active' : ''}" data-act="play" aria-label="Play">${playingId === c.id ? '❚❚' : '▶'}</button>`
-      : `<span class="tg-action-btn call-noaudio" title="No audio saved">–</span>`;
-    return `<li class="tg-item call-row" data-id="${c.id}">
-      <span class="call-time">${fmtTime(c.started)}</span>
+    // Sorted by length: the length leads, and each row carries its own date.
+    const time = byTime()
+      ? `<span class="call-time">${fmtTime(c.started)}</span>`
+      : `<span class="call-time call-time-len"><b>${fmtDur(c.duration)}</b><small>${esc(fmtShortDay(c.started))} ${fmtClock(c.started)}</small></span>`;
+    const open = related?.id === c.id;
+    return `<li class="tg-item call-row ${open ? 'is-open' : ''}" data-id="${c.id}">
+      ${time}
       <span class="call-info">
-        <button class="call-tg" data-act="filter">${esc(name)}</button>
+        <button class="call-tg" data-act="filter" title="Show only this talkgroup">${esc(name)}</button>
         <span class="call-bits">${sos}${esc(bits)}${unitBtn}</span>
       </span>
       <span class="tg-actions">
-        ${play}
+        ${playBtn(c)}
+        <button class="tg-action-btn call-rel ${open ? 'active' : ''}" data-act="related" aria-label="Related calls" aria-expanded="${open}" title="Calls before and after">⋯</button>
         <button class="tg-action-btn call-star ${c.keep ? 'active' : ''}" data-act="star" aria-label="Keep">${c.keep ? '★' : '☆'}</button>
         <button class="tg-action-btn" data-act="delete" aria-label="Delete">✕</button>
       </span>
+      ${open ? relatedHtml() : ''}
     </li>`;
   }
 
+  // ── Related calls: the two before and two after, within 10 minutes ──
+  function relatedHtml() {
+    const r = related;
+    const tabs = `<div class="rel-head">
+        <span class="rel-scope" role="tablist">
+          <button class="${r.scope === 'tg' ? 'active' : ''}" data-act="rel-scope" data-scope="tg">Same talkgroup</button>
+          <button class="${r.scope === 'all' ? 'active' : ''}" data-act="rel-scope" data-scope="all">All talkgroups</button>
+        </span>
+      </div>`;
+    if (r.error) return `<div class="call-related">${tabs}<div class="rel-empty">${esc(r.error)}</div></div>`;
+    if (!r.calls) return `<div class="call-related">${tabs}<div class="rel-empty">Loading…</div></div>`;
+    const anchor = r.calls.find(x => x.id === r.id);
+    const rows = r.calls.map(c => {
+      const name = c.tag || (c.tgid ? `TG ${c.tgid}` : 'Unknown');
+      let gap = '';
+      if (anchor && c.id !== r.id) {
+        const d = Math.round(c.started - anchor.started);
+        gap = d < 0 ? `${fmtDur(-d)} before` : `${fmtDur(d)} after`;
+      }
+      return `<li class="rel-row ${c.id === r.id ? 'is-this' : ''}" data-rid="${c.id}">
+        <span class="rel-time">${fmtTime(c.started)}</span>
+        <span class="rel-info"><span class="rel-name">${esc(name)}</span>
+          <span class="rel-bits">${esc([fmtDur(c.duration), c.id === r.id ? 'this call' : gap].filter(Boolean).join(' · '))}</span></span>
+        ${playBtn(c).replace('data-act="play"', 'data-act="rel-play"')}
+      </li>`;
+    }).join('');
+    const playable = r.calls.filter(c => c.file).length;
+    const note = r.calls.length === 1
+      ? `<div class="rel-empty">No other ${r.scope === 'tg' ? 'calls on this talkgroup' : 'calls'} within 10 minutes.</div>` : '';
+    return `<div class="call-related">${tabs}<ul class="rel-list">${rows}</ul>${note}
+      <div class="rel-actions">
+        <button class="calls-view" data-act="rel-playall" ${playable ? '' : 'disabled'}>▶ Play all ${playable}</button>
+        <a class="calls-view" href="${exportUrl('zip', r.calls.map(c => c.id))}" download>Export these</a>
+      </div></div>`;
+  }
+
+  async function openRelated(id, scope) {
+    if (related?.id === id && !scope) { related = null; return render(); }
+    scope = scope || related?.scope || 'tg';
+    related = { id, scope, calls: null };
+    render();
+    try {
+      const res = await api('GET', `/api/calls/${id}/related?scope=${scope}&n=2`);
+      if (related?.id === id && related.scope === scope) related.calls = res.calls;
+    } catch (e) {
+      if (related?.id === id) related.error = e.message;
+    }
+    render();
+  }
+
   function render() {
-    el.chip.hidden = !tgFilter;
-    if (tgFilter) el.chip.querySelector('span').textContent = tgFilter.tag || `TG ${tgFilter.tgid}`;
     el.starred.classList.toggle('active', starredOnly);
     el.starred.setAttribute('aria-pressed', String(starredOnly));
+    el.tg.classList.toggle('active', !!tgFilter);
+    el.sort.classList.toggle('active', sort !== 'newest');
     el.more.hidden = exhausted || !calls.length;
+    el.more.textContent = sort === 'newest' ? 'Load older calls' : 'Load more calls';
+    el.exportZip.href = exportUrl('zip');
+    el.exportCsv.href = exportUrl('csv');
 
     if (!calls.length) {
-      const filtered = el.search.value.trim() || tgFilter || starredOnly;
+      const filtered = filtersActive();
       el.list.innerHTML = `<li class="call-item-empty">${filtered ? 'No calls match' : 'No calls logged yet. Calls appear here as they are heard.'}</li>`;
       el.meta.textContent = '';
       return;
     }
     let html = '', day = '';
     for (const c of calls) {
-      const d = fmtDay(c.started);
-      if (d !== day) { day = d; html += `<li class="calls-day">${esc(d)}</li>`; }
+      if (byTime()) {
+        const d = fmtDay(c.started);
+        if (d !== day) { day = d; html += `<li class="calls-day">${esc(d)}</li>`; }
+      }
       html += rowHtml(c);
     }
     el.list.innerHTML = html;
-    el.meta.textContent = `${calls.length}${exhausted ? '' : '+'} ${calls.length === 1 && exhausted ? 'CALL' : 'CALLS'}`;
+    const n = `${calls.length}${exhausted ? '' : '+'} ${calls.length === 1 && exhausted ? 'CALL' : 'CALLS'}`;
+    const how = { oldest: 'OLDEST FIRST', longest: 'LONGEST FIRST', shortest: 'SHORTEST FIRST' }[sort];
+    el.meta.textContent = [n, tgFilter ? (tgFilter.tag || `TG ${tgFilter.tgid}`).toUpperCase() : '', how]
+      .filter(Boolean).join(' · ');
   }
 
   function filtersActive() {
@@ -129,7 +257,7 @@
 
   // A call was just logged (WebSocket, from app.js).
   window.onCallLogged = c => {
-    if (!el.page.classList.contains('active') || filtersActive()) return;
+    if (!el.page.classList.contains('active') || filtersActive() || sort !== 'newest') return;
     if (calls.some(x => x.id === c.id)) return;
     calls.unshift(c);
     render();
@@ -141,6 +269,7 @@
     el.player.removeAttribute('src');
     el.player.load();
     playingId = null;
+    playQueue = [];
   }
 
   window.stopCallReplay = () => {
@@ -154,15 +283,23 @@
     pause: () => el.player.pause(),
   };
 
-  function play(c) {
+  // What plays after c in the main list: newer calls by time when sorted by
+  // time (like a scanner replay), otherwise the next row down.
+  function listQueue(c) {
+    if (sort === 'newest') return calls.slice(0, calls.indexOf(c)).reverse();
+    return calls.slice(calls.indexOf(c) + 1);
+  }
+
+  function play(c, queue = []) {
     if (playingId === c.id) { stopPlayback(); render(); return; }
     // One thing at a time: pause live P25 and analog audio.
     if (typeof wantAudio !== 'undefined' && wantAudio && typeof stopAudio === 'function') stopAudio();
     if (typeof window.stopAnalogAudio === 'function') window.stopAnalogAudio();
     playingId = c.id;
+    playQueue = queue.filter(x => x.file);
     window.setMediaTarget?.(replayTarget);
     el.player.src = `/api/calls/${c.id}/audio`;
-    el.player.play().catch(() => { playingId = null; render(); });
+    el.player.play().catch(() => { playingId = null; playQueue = []; render(); });
     window.setNowPlaying?.(c.tag || `TG ${c.tgid}`, `Replay · ${fmtDay(c.started)} ${fmtTime(c.started)}`);
     render();
   }
@@ -205,17 +342,15 @@
 
   el.player.addEventListener('ended', () => {
     if (quickReplay) {               // one call only, then back to live
-      playingId = null; render();
+      playingId = null; playQueue = []; render();
       return finishQuickReplay();
     }
-    // Carry on with the next newer call, like a scanner replay.
-    const i = calls.findIndex(x => x.id === playingId);
-    const next = i > 0 ? calls.slice(0, i).reverse().find(x => x.file) : null;
+    const [next, ...rest] = playQueue;
     playingId = null;
-    if (next) play(next); else render();
+    if (next) play(next, rest); else { playQueue = []; render(); }
   });
   el.player.addEventListener('error', () => {
-    if (playingId !== null) { playingId = null; render(); }
+    if (playingId !== null) { playingId = null; playQueue = []; render(); }
     if (quickReplay) finishQuickReplay();
   });
 
@@ -227,15 +362,23 @@
     const c = calls.find(x => x.id === Number(row.dataset.id));
     if (!c) return;
     const act = btn.dataset.act;
-    if (act === 'play') {
-      if (quickReplay) { quickReplay.resumeLive = false; finishQuickReplay(); }
-      return play(c);
+    const stopQuick = () => { if (quickReplay) { quickReplay.resumeLive = false; finishQuickReplay(); } };
+    if (act === 'play') { stopQuick(); return play(c, listQueue(c)); }
+    if (act === 'related') return openRelated(c.id);
+    if (act === 'rel-scope') return openRelated(c.id, btn.dataset.scope);
+    if (act === 'rel-play' || act === 'rel-playall') {
+      const list = related?.calls || [];
+      const rc = act === 'rel-play'
+        ? list.find(x => x.id === Number(btn.closest('[data-rid]').dataset.rid))
+        : (playingId !== null && list.some(x => x.id === playingId) ? null : list.find(x => x.file));
+      stopQuick();
+      if (!rc) { stopPlayback(); return render(); }   // "Play all" again stops it
+      return play(rc, list.slice(list.indexOf(rc) + 1));
     }
     if (act === 'unit') return window.nameUnit?.(c.src);
     if (act === 'filter') {
       if (!c.tgid) return;
-      tgFilter = { tgid: c.tgid, tag: c.tag };
-      return load();
+      return setTalkgroup(c.tgid, c.tag);
     }
     try {
       if (act === 'star') {
@@ -245,6 +388,7 @@
         if (!confirm(`Delete this ${c.tag || 'call'} call${c.file ? ' and its audio' : ''}?`)) return;
         await api('DELETE', `/api/calls/${c.id}`);
         if (playingId === c.id) stopPlayback();
+        if (related?.id === c.id) related = null;
         calls = calls.filter(x => x.id !== c.id);
         render();
       }
@@ -253,7 +397,22 @@
     }
   });
 
-  el.chip.addEventListener('click', () => { tgFilter = null; load(); });
+  el.tg.addEventListener('change', () => {
+    const opt = el.tg.selectedOptions[0];
+    setTalkgroup(el.tg.value, opt?.dataset.tag || '');
+  });
+  el.sort.addEventListener('change', () => {
+    sort = el.sort.value;
+    try { localStorage.setItem('squelch.callsSort', sort); } catch (_) {}
+    load();
+  });
+  // Close the export menu after picking, or on a tap elsewhere.
+  el.exportBox.addEventListener('click', e => {
+    if (e.target.closest('a')) setTimeout(() => { el.exportBox.open = false; }, 0);
+  });
+  document.addEventListener('click', e => {
+    if (el.exportBox.open && !el.exportBox.contains(e.target)) el.exportBox.open = false;
+  });
   el.starred.addEventListener('click', () => { starredOnly = !starredOnly; load(); });
   el.more.addEventListener('click', () => load(true));
   el.search.addEventListener('input', () => {
@@ -299,7 +458,7 @@
         const mins = t.seconds >= 60 ? `${Math.round(t.seconds / 60)} min` : `${t.seconds}s`;
         return `<li class="tg-item act-row" data-tgid="${t.tgid || ''}" data-tag="${esc(t.tag)}">
           <span class="call-info">
-            <span class="call-tg act-name">${esc(name)}</span>
+            <button class="call-tg act-name" data-act="show" title="Show these calls">${esc(name)}</button>
             <span class="call-bits">${t.tgid ? `TG ${t.tgid} · ` : ''}${t.calls} call${t.calls === 1 ? '' : 's'} · ${mins} on air</span>
             <span class="act-bars">${bars}</span>
           </span>
@@ -318,6 +477,12 @@
     const btn = e.target.closest('[data-act]');
     const row = e.target.closest('.act-row');
     if (!btn || !row || !row.dataset.tgid) return;
+    if (btn.dataset.act === 'show') {
+      // Jump to the log, filtered to this talkgroup.
+      tgFilter = { tgid: Number(row.dataset.tgid), tag: row.dataset.tag };
+      showView('log');
+      return loadTalkgroups();
+    }
     if (btn.dataset.act === 'mute') toggleMute(row.dataset.tgid, row.dataset.tag);
     else toggleLockout(row.dataset.tgid, row.dataset.tag);
     setTimeout(loadActivity, 300);
@@ -329,7 +494,7 @@
       .forEach(b => b.classList.toggle('active', b.dataset.view === v));
     act.box.hidden = v !== 'activity';
     act.log.hidden = v !== 'log';
-    if (v === 'activity') loadActivity(); else load();
+    if (v === 'activity') loadActivity(); else { load(); loadTalkgroups(); }
   }
   document.querySelectorAll('#page-calls .calls-views:not(.calls-range) .calls-view')
     .forEach(b => b.addEventListener('click', () => showView(b.dataset.view)));
