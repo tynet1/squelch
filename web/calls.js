@@ -212,10 +212,80 @@
     loadSettings();
   });
 
+  // ── Activity: calls per talkgroup per hour, to decide what to mute ──
+  const act = { box: $('calls-activity'), log: $('calls-log'), list: $('activity-list'), meta: $('activity-meta') };
+  let view = 'log';
+  let days = 1;
+
+  function slotLabel(start, bucket, i) {
+    const t = new Date((start + i * bucket) * 1000);
+    return days === 1
+      ? t.toLocaleTimeString([], { hour: 'numeric' })
+      : `${t.toLocaleDateString([], { weekday: 'short' })} ${t.toLocaleTimeString([], { hour: 'numeric' })}`;
+  }
+
+  async function loadActivity() {
+    try {
+      const st = await api('GET', `/api/calls/stats?days=${days}`);
+      const peak = Math.max(1, ...st.talkgroups.flatMap(t => t.slots));
+      act.meta.textContent = `${st.total_calls} CALLS · ${st.talkgroups.length} TALKGROUPS · BARS = ${days === 1 ? 'HOURS' : '6-HOUR BLOCKS'}, OLDEST LEFT`;
+      if (!st.talkgroups.length) {
+        act.list.innerHTML = '<li class="call-item-empty">No calls in this period yet.</li>';
+        return;
+      }
+      act.list.innerHTML = st.talkgroups.map(t => {
+        const name = t.tag || (t.tgid ? `TG ${t.tgid}` : 'Unknown talkgroup');
+        const muted = t.tgid && typeof isMuted === 'function' && isMuted(t.tgid);
+        const locked = t.tgid && typeof isLockedOut === 'function' && isLockedOut(t.tgid);
+        const bars = t.slots.map((n, i) =>
+          `<span class="act-bar" style="height:${n ? Math.max(8, Math.round(100 * n / peak)) : 0}%" title="${esc(slotLabel(st.since, st.bucket, i))}: ${n} call${n === 1 ? '' : 's'}"></span>`).join('');
+        const mins = t.seconds >= 60 ? `${Math.round(t.seconds / 60)} min` : `${t.seconds}s`;
+        return `<li class="tg-item act-row" data-tgid="${t.tgid || ''}" data-tag="${esc(t.tag)}">
+          <span class="call-info">
+            <span class="call-tg act-name">${esc(name)}</span>
+            <span class="call-bits">${t.tgid ? `TG ${t.tgid} · ` : ''}${t.calls} call${t.calls === 1 ? '' : 's'} · ${mins} on air</span>
+            <span class="act-bars">${bars}</span>
+          </span>
+          ${t.tgid ? `<span class="tg-actions">
+            <button class="tg-action-btn ${muted ? 'mute-on' : ''}" data-act="mute">${muted ? 'Unmute' : 'Mute'}</button>
+            <button class="tg-action-btn ${locked ? 'lockout-on' : ''}" data-act="lockout">${locked ? 'Unlock' : 'Lock out'}</button>
+          </span>` : ''}
+        </li>`;
+      }).join('');
+    } catch (e) {
+      act.meta.textContent = e.message;
+    }
+  }
+
+  act.list.addEventListener('click', e => {
+    const btn = e.target.closest('[data-act]');
+    const row = e.target.closest('.act-row');
+    if (!btn || !row || !row.dataset.tgid) return;
+    if (btn.dataset.act === 'mute') toggleMute(row.dataset.tgid, row.dataset.tag);
+    else toggleLockout(row.dataset.tgid, row.dataset.tag);
+    setTimeout(loadActivity, 300);
+  });
+
+  function showView(v) {
+    view = v;
+    document.querySelectorAll('.calls-views:not(.calls-range) .calls-view')
+      .forEach(b => b.classList.toggle('active', b.dataset.view === v));
+    act.box.hidden = v !== 'activity';
+    act.log.hidden = v !== 'log';
+    if (v === 'activity') loadActivity(); else load();
+  }
+  document.querySelectorAll('.calls-views:not(.calls-range) .calls-view')
+    .forEach(b => b.addEventListener('click', () => showView(b.dataset.view)));
+  document.querySelectorAll('.calls-range .calls-view').forEach(b => b.addEventListener('click', () => {
+    days = Number(b.dataset.days);
+    document.querySelectorAll('.calls-range .calls-view').forEach(x => x.classList.toggle('active', x === b));
+    loadActivity();
+  }));
+
   // ── Tab lifecycle ──
   document.querySelectorAll('.nav-tab').forEach(tab => {
     tab.addEventListener('click', () => {
-      if (tab.dataset.page === 'calls') { load(); loadSettings(); }
+      if (tab.dataset.page === 'calls') { showView(view); loadSettings(); }
     });
   });
 })();

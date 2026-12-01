@@ -190,3 +190,30 @@ def test_api(tmp_path, monkeypatch):
             assert c.get(f"/api/calls/{bad}/audio").status_code == 404
     finally:
         importlib.reload(paths)
+
+
+def test_stats(tmp_path, monkeypatch):
+    import importlib
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("SQUELCH_CONFIG_DIR", str(tmp_path))
+    import server.paths as paths
+    importlib.reload(paths)
+    import server.main as main
+    main = importlib.reload(main)
+    try:
+        with TestClient(main.app) as c:
+            now = time.time()
+            for i in range(3):
+                main.store.add_call(started=now - 60 * i, duration=10, tgid=100, tag="FD")
+            main.store.add_call(started=now - 3 * 3600, duration=5, tgid=200, tag="PD")
+            main.store.add_call(started=now - 3 * 86400, duration=5, tgid=300, tag="Old")
+            day = c.get("/api/calls/stats").json()
+            assert day["slots"] == 24 and day["total_calls"] == 4
+            fd, pd = day["talkgroups"]
+            assert (fd["tgid"], fd["calls"], fd["seconds"]) == (100, 3, 30)
+            assert fd["slots"][-1] >= 1 and sum(fd["slots"]) == 3
+            assert sum(pd["slots"]) == 1
+            week = c.get("/api/calls/stats?days=7").json()
+            assert week["slots"] == 28 and {t["tgid"] for t in week["talkgroups"]} == {100, 200, 300}
+    finally:
+        importlib.reload(paths)

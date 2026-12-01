@@ -1032,6 +1032,35 @@ async def calls_list(tgid: Optional[int] = None, q: str = "", before: Optional[f
     return rows
 
 
+@app.get("/api/calls/stats")
+async def calls_stats(days: int = 1):
+    """Calls per talkgroup per time slot: hourly for a day, 6-hourly for a week."""
+    days = 7 if days >= 7 else 1
+    bucket = 3600 if days == 1 else 6 * 3600
+    slots = days * 86400 // bucket
+    # Align slots to the local clock (whole hours / 00:00, 06:00, ...).
+    now = time.time()
+    lt = time.localtime(now)
+    slot_start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
+                              lt.tm_hour - (lt.tm_hour % (bucket // 3600)), 0, 0, 0, 0, -1))
+    since = slot_start - (slots - 1) * bucket
+    rows: dict = {}
+    for r in await asyncio.to_thread(store.call_stats, since, bucket):
+        key = r["tgid"] or 0
+        row = rows.setdefault(key, {"tgid": r["tgid"], "tag": r["tag"] or "", "calls": 0,
+                                    "seconds": 0.0, "slots": [0] * slots})
+        if 0 <= r["bucket"] < slots:
+            row["slots"][r["bucket"]] += r["calls"]
+        row["calls"] += r["calls"]
+        row["seconds"] += r["seconds"] or 0
+        row["tag"] = row["tag"] or r["tag"] or ""
+    out = sorted(rows.values(), key=lambda x: (-x["calls"], x["tgid"] or 0))
+    for row in out:
+        row["seconds"] = round(row["seconds"])
+    return {"since": since, "bucket": bucket, "slots": slots, "talkgroups": out,
+            "total_calls": sum(x["calls"] for x in out)}
+
+
 @app.get("/api/calls/settings")
 async def calls_settings():
     return call_log.status()
