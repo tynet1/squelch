@@ -1264,3 +1264,9 @@ select.config-input { width: auto; min-width: 96px; }
 .wd-history:empty { display: none; }
 .wd-history li { padding: 2px 0; overflow-wrap: anywhere; }
 .svc-dot.warn { background: var(--warn); }
+
+/* Backup buttons: a link and a file picker styled like the other buttons */
+.backup-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  text-decoration: none; cursor: pointer; flex: 1; height: 44px;
+}

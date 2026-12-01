@@ -141,6 +141,19 @@
         <li class="muted-empty">No muted groups</li>
       </ul>
     </div>
+
+    <!-- Backup -->
+    <div class="config-section">
+      <label class="config-label">BACKUP</label>
+      <div class="rr-input-row">
+        <a class="rr-fetch-btn backup-btn" id="backup-download" href="/api/backup" download>Download backup</a>
+        <label class="rr-fetch-btn backup-btn" for="backup-file">Restore…</label>
+        <input id="backup-file" type="file" accept="application/json,.json" hidden />
+      </div>
+      <div class="config-hint" id="backup-auto">Saved systems, talkgroups, mute/lockout lists, analog presets and dongle setup.
+        Your RadioReference sign-in is not included.</div>
+      <div class="rr-status" id="backup-status"></div>
+    </div>
   </div>
 
   <!-- ── MONITOR page ─────────────────────────────────────────────────────── -->

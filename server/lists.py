@@ -74,3 +74,8 @@ class TalkgroupLists:
                 changed = True
         if changed:
             self._save()
+
+    def reload(self) -> None:
+        """Re-read the file (after a settings restore replaced it)."""
+        self._data = {k: {} for k in KINDS}
+        self._load()
