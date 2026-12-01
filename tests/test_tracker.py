@@ -1,6 +1,10 @@
 """Tracker: candidates checked with a (fake) OP25, systems harvested,
 announced control channels settled or queued."""
 import asyncio
+import importlib
+import time
+
+from fastapi.testclient import TestClient
 
 from server import tracker as tr
 from server.learn_engine import Engine
@@ -50,8 +54,9 @@ class FakeOP25:
                  "0": {"name": "Voice", "tag": "Control Channel", "freq": self.freq}}]
 
 
-def make_run(cands, dongles=1):
-    run = LearnRun(id="r1", bands=["800"], minutes=30, started=0, deadline=1e12,
+def make_run(cands, dongles=1, deadline=None):
+    run = LearnRun(id="r1", bands=["800"], minutes=30, started=0,
+                   deadline=deadline if deadline is not None else time.time() + 30,
                    dongles=[{"serial": f"S{i}", "ppm": 0.5, "gain": "LNA:30"} for i in range(dongles)])
     run.candidates = [dict(c, verdict="") for c in cands]
     return run
@@ -132,3 +137,104 @@ def test_engine_with_tracker_checks_announced_sites(tmp_path):
     assert len(run.systems) == 1                               # same system, two sites
     assert {r["freq_mhz"]: r["verdict"] for r in store.list_candidates("r1")} == {860.0125: "p25_cc"}
     assert "2 P25 control channels" in run.message
+
+
+def test_engine_listens_on_a_new_system_until_the_limit(tmp_path):
+    store = Store(tmp_path / "squelch.db")
+    op = FakeOP25({851012500: (1, 3)})
+
+    async def sweep(device, lo, hi, n, **kw):
+        return []
+    t = make_tracker(store, op, tmp_path)
+    clock = {"now": time.time()}
+    import server.tracker as trmod
+    real_time = trmod.time.time
+    trmod.time.time = lambda: clock["now"] + op.t      # the fake sleeps move wall time too
+    try:
+        engine = Engine(store, sweep=sweep, check=t, sweep_dir=tmp_path / "learn")
+
+        async def fake_sweep_band(run, band, dongle, folder, queue):
+            for c in run.candidates:
+                await queue.put(c)
+        engine._sweep_band = fake_sweep_band
+        run = make_run([{"freq_mhz": 851.0125, "margin_db": 25}], deadline=clock["now"] + 300)
+        seen = []
+
+        async def go():
+            async def watch():
+                while run.stage != "done":
+                    if run.stage == "listening" and t.status:
+                        seen.append(t.call_info(-1))
+                    await asyncio.sleep(0)
+            w = asyncio.create_task(watch())
+            await engine(run)
+            w.cancel()
+        asyncio.run(go())
+    finally:
+        trmod.time.time = real_time
+    assert [x[0] for x in op.launched] == [851.0125, 851.0125]     # check, then listen
+    assert op.stopped == 2 and run.stage == "done"
+    assert "1 P25 control channel" in run.message
+    assert t.status is None
+
+
+def test_call_info_only_from_fresh_status(tmp_path):
+    t = tr.Tracker(Store(tmp_path / "s.db"), workdir=lambda r: tmp_path)
+    assert t.call_info(0) is None
+    t.status, t.status_at = {"tgid": 300, "tgid_tag": "", "src_addr": 7, "du_freq": 852500000}, 10.0
+    assert t.call_info(5.0) == {"tgid": 300, "tag": "", "system": "Learn mode", "src": 7,
+                                "freq": 852500000, "emergency": False}
+    assert t.call_info(11.0) is None
+
+
+def test_save_learned_as_system_and_alert(tmp_path, monkeypatch):
+    monkeypatch.setenv("SQUELCH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("OP25_URL", "http://127.0.0.1:9")
+    import server.paths as paths
+    importlib.reload(paths)
+    import server.main as main
+    main = importlib.reload(main)
+    sent = []
+
+    async def fake_send(url, message, headers):
+        sent.append((headers["Title"], message))
+    try:
+        with TestClient(main.app) as c:
+            main.notifier._send_override = fake_send
+            c.put("/api/alerts", json={"url": "https://ntfy.sh/squelch-test"})
+            op = FakeOP25({851012500: (1, 3)}, secondary=[851262500],
+                          adjacent={"852012500": {"rfid": 1, "stid": 4}})
+            t = make_tracker(main.store, op, tmp_path, on_system=main._learn_found_system)
+            run = make_run([{"freq_mhz": 851.0125, "margin_db": 25}])
+
+            async def go():
+                await t(run, run.candidates[0], run.dongles[0])
+                await asyncio.sleep(0.05)            # let the alert task run
+            asyncio.run(go())
+            assert len(sent) == 1 and "BEE00" in sent[0][1] and "851.0125" in sent[0][1]
+
+            lsys = run.systems[0]
+            t.learner.store.update_learned_talkgroup(lsys, 300, name="Water")
+            r = c.post(f"/api/learned/systems/{lsys}/save", json={"name": "Found\tone"})
+            assert r.status_code == 200, r.text
+            sys_ = r.json()
+            assert sys_["name"] == "Found one" and sys_["source"] == "learned"
+            assert (sys_["wacn"], sys_["sysid"]) == ("BEE00", "1A3")
+            assert [(s["rfss"], s["site_number"], s["nac"], [(f["freq_mhz"], f["use"]) for f in s["freqs"]])
+                    for s in sys_["sites"]] == [("1", "3", "293", [(851.0125, "d"), (851.2625, "a")]),
+                                                ("1", "4", "293", [(852.0125, "d")])]
+            assert sys_["talkgroup_count"] == 1
+            assert c.post(f"/api/learned/systems/{lsys}/save", json={}).status_code == 409
+            assert c.post("/api/learned/systems/999/save", json={}).status_code == 404
+            assert c.post(f"/api/systems/{sys_['id']}/activate", json={}).status_code == 200
+            assert "300\tWater" in (tmp_path / "squelch_tags.tsv").read_text()
+            # Finding it again is not news.
+            t2 = make_tracker(main.store, op, tmp_path, on_system=main._learn_found_system)
+            run2 = make_run([{"freq_mhz": 851.0125, "margin_db": 25}])
+            asyncio.run(t2(run2, run2.candidates[0], run2.dongles[0]))
+            assert len(sent) == 1
+    finally:
+        monkeypatch.delenv("SQUELCH_CONFIG_DIR")
+        monkeypatch.delenv("OP25_URL")
+        importlib.reload(paths)
+        importlib.reload(main)

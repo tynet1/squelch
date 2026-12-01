@@ -1627,3 +1627,5 @@ select.calls-select {
 .learn-empty { padding: 4px 0; }
 .learn-page [hidden] { display: none; }
 .call-row > .call-info { flex: 1 1 0; }
+.learn-cand .learn-analog { width: auto; padding: 0 10px; font-size: 12px; flex-shrink: 0; }
+.learn-sys .learn-save { flex-shrink: 0; align-self: center; }

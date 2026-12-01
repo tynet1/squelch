@@ -147,6 +147,8 @@ class Tracker:
         self.sample_rate = sample_rate
         self.on_system = on_system
         self.learner = Learner(store, enabled=True)
+        self.status: Optional[dict] = None       # learn OP25's status, for clip tagging
+        self.status_at = 0.0                     # monotonic time it was fetched
 
     async def __call__(self, run: LearnRun, cand: dict, dongle: dict) -> list[dict]:
         """Check one candidate; returns control channels to check next."""
@@ -255,6 +257,45 @@ class Tracker:
                 else:
                     match["detail"] = why     # another site: still worth decoding to verify
         run.changed()
+
+    async def listen(self, run: LearnRun, cand: dict, dongle: dict) -> None:
+        """Stay on a found control channel for the rest of the run. OP25
+        follows the voice grants, the learner counts talkgroups and units,
+        and the learn call log (main.py) keeps a clip of each call, so new
+        talkgroups have something to listen to before you name them."""
+        freq = cand["freq_mhz"]
+        proc = await self.launch(learn_config(freq, dongle, self.sample_rate or self._sample_rate()),
+                                 freq, self.workdir(run))
+        run.stage = "listening"
+        try:
+            while run.deadline - time.time() > 1:
+                sent = self.clock()
+                u = await self.fetch()
+                if u:
+                    self.learner.observe(u, source="learn")
+                    self.status, self.status_at = op25_client.normalize_update(u), sent
+                lsys = self.learner.lsys_id
+                n = len(self.store.learned_talkgroups(lsys, unknown_only=True)) if lsys else 0
+                msg = (f"Listening on {mhz(freq)} MHz until the time limit: {n} talkgroup"
+                       f"{'s' if n != 1 else ''} with no name so far, with clips in Groups → Unknown.")
+                if msg != run.message:
+                    run.message = msg
+                    run.changed()
+                await self.sleep(1.0)
+        finally:
+            self.learner.flush()
+            self.status = None
+            await self.stop(proc)
+
+    def call_info(self, since: float) -> Optional[dict]:
+        """For the learn call log: the call on the air, from a status taken
+        after `since` (monotonic)."""
+        s = self.status
+        if not s or self.status_at < since or not s.get("tgid"):
+            return None
+        return {"tgid": s["tgid"], "tag": s.get("tgid_tag") or "", "system": "Learn mode",
+                "src": s.get("src_addr") or None, "freq": s.get("du_freq") or None,
+                "emergency": bool(s.get("emergency"))}
 
     @property
     def pending(self) -> list:

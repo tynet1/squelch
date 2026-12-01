@@ -31,6 +31,7 @@ log = logging.getLogger("squelch.learn")
 
 SWEEP_DIR = DATA_DIR / "learn"
 PASSES = 6
+LISTEN_MIN = 60          # seconds left worth parking on a found system for
 KEEP_DAYS = 30
 
 SweepFn = Callable[..., Awaitable[list]]
@@ -77,9 +78,22 @@ class Engine:
                 await checker
             else:
                 await self._check_loop(run, queue, sweeper_dongle)
+            found = [c for c in run.candidates if c.get("verdict") == "p25_cc"]
+            summary = (f"Checked {len(run.candidates)} candidates: {len(found)} P25 control "
+                       f"channel{'s' if len(found) != 1 else ''}.")
+            listen = getattr(self.check, "listen", None)
+            found = [c for c in found if c.get("lsys_id")]
+            if found and listen and run.deadline - time.time() > LISTEN_MIN:
+                # Use the time left on the found system you have set up the
+                # least: a new one first, strongest control channel.
+                saved = {s["id"]: s["system_id"] for s in self.store.list_learned_systems()}
+                best = sorted(found, key=lambda c: (saved.get(c["lsys_id"]) is not None,
+                                                    -(c.get("margin_db") or 0)))[0]
+                run.message = summary
+                run.changed()
+                await listen(run, best, run.dongles[-1])
             run.stage = "done"
-            found = sum(1 for c in run.candidates if c.get("verdict") == "p25_cc")
-            run.message = f"Checked {len(run.candidates)} candidates: {found} P25 control channel{'s' if found != 1 else ''}."
+            run.message = summary
             run.changed()
         finally:
             if checker and not checker.done():

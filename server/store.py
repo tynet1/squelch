@@ -931,3 +931,34 @@ class Store:
         with self._lock:
             return [dict(r) for r in self._db.execute(
                 "SELECT * FROM learn_candidates WHERE run_id=? ORDER BY power_db DESC", (run_id,))]
+
+    def save_learned_as_system(self, lsys_id: int, name: str) -> int:
+        """Make a saved system from what was learned: one site per learned
+        site (its control channel first, secondaries as alternates), and
+        every talkgroup you named. Links the learned system to it."""
+        lsys = self.get_learned_system(lsys_id)
+        if not lsys:
+            raise KeyError(lsys_id)
+        sites = [s for s in self.list_learned_sites(lsys_id) if s["cc_mhz"]]
+        # Sites we decoded first, then announced ones.
+        sites.sort(key=lambda s: (s["source"] != "decoded", s["rfss"], s["site"]))
+        now = time.time()
+        with self._lock, self._db:
+            system_id = self._db.execute(
+                """INSERT INTO systems(name, source, system_type, wacn, sysid, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (name, "learned", "Project 25", f"{lsys['wacn']:X}", f"{lsys['sysid']:X}", now, now)).lastrowid
+            for s in sites:
+                site_id = self._db.execute(
+                    "INSERT INTO sites(system_id, site_number, rfss, nac, description) VALUES(?,?,?,?,?)",
+                    (system_id, str(s["site"]), str(s["rfss"]), f"{lsys['nac']:X}" if lsys["nac"] else "",
+                     "Learned over the air" if s["source"] == "decoded" else "Announced by a neighbour")).lastrowid
+                freqs = [(s["cc_mhz"], "d")] + [(float(f), "a") for f in s["alt_cc"].split(",") if f.strip()]
+                self._db.executemany("INSERT INTO site_freqs(site_id, freq_mhz, use) VALUES(?,?,?)",
+                                     [(site_id, f, u) for f, u in freqs])
+            for r in self._db.execute("SELECT tgid, name FROM learned_talkgroups WHERE lsys_id=? AND name!=''",
+                                      (lsys_id,)).fetchall():
+                self._db.execute("INSERT INTO talkgroups(system_id, tgid, alpha) VALUES(?,?,?)",
+                                 (system_id, r["tgid"], r["name"]))
+            self._db.execute("UPDATE learned_systems SET system_id=? WHERE id=?", (system_id, lsys_id))
+        return system_id
