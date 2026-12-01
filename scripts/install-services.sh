@@ -60,7 +60,7 @@ Environment=SQUELCH_BIND=127.0.0.1
 Environment=SQUELCH_PORT=8888
 EnvironmentFile=-$SCRIPT_DIR/squelch.env
 # Localhost only: reach it through tailscale serve (see README).
-ExecStart=$SCRIPT_DIR/venv/bin/uvicorn server.main:app --host \${SQUELCH_BIND} --port \${SQUELCH_PORT} --timeout-graceful-shutdown 3
+ExecStart=$SCRIPT_DIR/venv/bin/uvicorn server.main:app --host \${SQUELCH_BIND} --port \${SQUELCH_PORT} --no-proxy-headers --timeout-graceful-shutdown 3
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

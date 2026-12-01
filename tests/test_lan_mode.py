@@ -53,8 +53,10 @@ def lan(tmp_path):
 def test_peer_trust():
     assert peer_trusted(("127.0.0.1", 1))
     assert peer_trusted(("::1", 1))
-    assert peer_trusted(("100.101.102.103", 1))           # tailnet
-    assert peer_trusted(("fd7a:115c:a1e0::1", 1))
+    # Tailscale addresses aren't trusted by source address any more: the
+    # tailnet comes in through tailscale serve, from 127.0.0.1.
+    assert not peer_trusted(("100.101.102.103", 1))
+    assert not peer_trusted(("fd7a:115c:a1e0::1", 1))
     assert peer_trusted(None)                            # unix socket
     assert not peer_trusted(("192.168.8.20", 1))
     assert not peer_trusted(("10.0.0.5", 1))
@@ -73,9 +75,25 @@ def test_off_without_password(tmp_path):
     assert not LanAuth("", tmp_path / "s").enabled
     short = LanAuth("short", tmp_path / "s")
     assert not short.enabled and short.too_short
-    # LAN mode off: a LAN peer asking by IP still gets the plain Host refusal.
+    # LAN mode off: a LAN peer is refused whatever Host it sends.
     c = client(LanAuth(""))
-    assert c.get("/api/thing").status_code == 400
+    assert c.get("/api/thing").status_code == 403
+
+
+@pytest.mark.parametrize("password", ["", "short"])
+def test_lan_mode_off_fails_closed(tmp_path, password):
+    """Review round 3: SQUELCH_BIND=0.0.0.0 with no (or a too short) password
+    must not hand the API to anyone who sends Host: localhost."""
+    off = LanAuth(password, tmp_path / "s")
+    for peer in ("192.168.8.20", "100.90.1.2"):
+        c = client(off, peer=peer, host="localhost")
+        assert c.get("/api/thing").status_code == 403
+        assert c.post("/api/thing").status_code == 403
+        with pytest.raises(WebSocketDisconnect):
+            with c.websocket_connect("/ws") as ws:
+                ws.receive_text()
+    # this machine (tailscale serve) is unaffected
+    assert client(off, peer="127.0.0.1", host="gobox.tail1234.ts.net").get("/api/thing").status_code == 200
 
 
 def test_lan_peer_must_sign_in(lan):
@@ -114,6 +132,11 @@ def test_sign_in_flow(lan):
 
 def test_next_cannot_leave_the_site(lan):
     c = client(lan)
+    for bad in ("/\t/evil.example", "/\n/evil.example", "/\x7f"):
+        r = c.post("/login", data={"password": PASSWORD, "next": bad}, follow_redirects=False)
+        assert r.headers["location"] == "/"
+    r = c.get(f"/login?next=/%09/evil.example", follow_redirects=False)
+    assert r.headers["location"] == "/"
     r = c.post("/login", data={"password": PASSWORD, "next": "//evil.example/x"}, follow_redirects=False)
     assert r.headers["location"] == "/"
     r = c.post("/login", data={"password": PASSWORD, "next": "https://evil.example"}, follow_redirects=False)
@@ -124,6 +147,36 @@ def test_bearer_token(lan):
     c = client(lan)
     assert c.get("/api/thing", headers={"Authorization": f"Bearer {PASSWORD}"}).status_code == 200
     assert c.get("/api/thing", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_bearer_failures_are_rate_limited(lan):
+    """Review round 3: Bearer guesses count like /login guesses."""
+    c = client(lan)
+    for _ in range(5):
+        assert c.get("/api/thing", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    r = c.get("/api/thing", headers={"Authorization": f"Bearer {PASSWORD}"})
+    assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
+    # and the sign-in form shares the same limit
+    assert c.post("/login", data={"password": PASSWORD}, follow_redirects=False).status_code == 429
+    # a signed-in cookie still works meanwhile
+    cookie = f"{LAN_COOKIE}={lan.new_session()}"
+    assert c.get("/api/thing", headers={"Cookie": cookie}).status_code == 200
+
+
+def test_rate_limit_global_cap_and_ipv6(tmp_path):
+    now = [1000.0]
+    lan = LanAuth(PASSWORD, tmp_path / "s", clock=lambda: now[0])
+    # One IPv6 /64 is one bucket.
+    for i in range(5):
+        lan.record_failure(f"2001:db8::{i + 1}")
+    assert lan.retry_after("2001:db8::99") > 0
+    assert lan.retry_after("2001:db8:0:1::1") == 0
+    # Many addresses: the global cap kicks in.
+    for i in range(30):
+        lan.record_failure(f"10.0.{i}.1")
+    assert lan.retry_after("10.9.9.9") > 0
+    now[0] += 61
+    assert lan.retry_after("10.9.9.9") == 0
 
 
 def test_password_change_signs_everyone_out(tmp_path):
@@ -152,13 +205,20 @@ def test_rate_limit(lan):
     assert r.status_code == 429
 
 
-def test_tailscale_and_local_peers_skip_password(lan):
-    for peer in ("127.0.0.1", "100.90.1.2"):
-        c = client(lan, peer=peer, host="gobox.tail1234.ts.net")
-        assert c.get("/api/thing").status_code == 200
-        # and still get the normal Host check
-        c = client(lan, peer=peer, host="evil.example.com")
-        assert c.get("/api/thing").status_code == 400
+def test_local_peer_skips_password(lan):
+    c = client(lan, peer="127.0.0.1", host="gobox.tail1234.ts.net")
+    assert c.get("/api/thing").status_code == 200
+    # and still gets the normal Host check
+    c = client(lan, peer="127.0.0.1", host="evil.example.com")
+    assert c.get("/api/thing").status_code == 400
+
+
+def test_direct_tailnet_peer_needs_password(lan):
+    """A tailnet device hitting port 8888 directly (not via tailscale serve)
+    is a LAN peer; its own Tailscale-User-Login header counts for nothing."""
+    c = client(lan, peer="100.90.1.2", host="100.64.0.1:8888", users=["tyler@github"])
+    assert c.get("/api/thing", headers={"Tailscale-User-Login": "tyler@github"}).status_code == 401
+    assert c.get("/api/thing", headers={"Authorization": f"Bearer {PASSWORD}"}).status_code == 200
 
 
 def test_user_allowlist_still_applies_to_tailnet(lan):

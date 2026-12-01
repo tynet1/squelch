@@ -17,8 +17,11 @@ proxies to it. That alone keeps the LAN out. These guards cover the browser:
 * Optional Tailscale identity: with SQUELCH_ALLOWED_USERS set (comma
   separated Tailscale logins, e.g. "tyler@github"), every request must carry
   a Tailscale-User-Login header from that list. `tailscale serve` adds that
-  header for tailnet users; nothing off the box can forge it because the
-  server only listens on localhost.
+  header for tailnet users. It is only believed from a loopback peer (that is
+  tailscale serve); uvicorn runs with --no-proxy-headers so X-Forwarded-For
+  can't make a remote peer look local.
+* Only this machine: with LAN mode off, any peer that isn't loopback is
+  refused outright, even if SQUELCH_BIND was opened up by mistake.
 
 Set SQUELCH_ALLOWED_HOSTS="*" to turn the Host check off (not recommended).
 
@@ -28,11 +31,14 @@ Tailscale needs internet to log in, renew keys and issue certificates, so a go
 box in the field can lock you out of your own scanner. Set
 SQUELCH_LAN_PASSWORD (8+ characters) and SQUELCH_BIND=0.0.0.0, and a phone on
 the go box's Wi-Fi can open http://<box-ip>:8888/ and sign in with that
-password. Requests from this machine and from Tailscale addresses are trusted
-as before (tailscale serve keeps working, no password); every other peer must
-sign in, or send "Authorization: Bearer <password>". Sign-ins last 30 days;
-changing the password signs everyone out. With no password set, nothing about
-this applies.
+password. Requests from this machine are trusted as before (tailscale serve
+connects from 127.0.0.1, so https://<box>.ts.net/ keeps working with no
+password); every other peer, including a tailnet device that connects
+straight to port 8888, must sign in or send "Authorization: Bearer
+<password>". Wrong passwords count against the same limit either way (five a
+minute per address, and a cap across all addresses). Sign-ins last 30 days;
+changing the password signs everyone out. With LAN mode off (no password, or
+one too short), non-local peers are refused.
 """
 
 from __future__ import annotations
@@ -108,12 +114,16 @@ def origin_allowed(origin: str, hosts: Iterable[str], extra: Iterable[str]) -> b
 LAN_COOKIE = "squelch_lan"
 LAN_SESSION_SECONDS = 30 * 24 * 3600
 LAN_MIN_PASSWORD = 8
-# Peers that never need the LAN password: this machine (tailscale serve
-# connects from 127.0.0.1) and Tailscale addresses. uvicorn replaces the peer
-# with X-Forwarded-For only when the proxy is 127.0.0.1, so a LAN client
-# cannot fake one of these.
-TRUSTED_NETS = [ipaddress.ip_network(n) for n in
-                ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
+# Peers that never need the LAN password: this machine only. tailscale serve
+# connects from 127.0.0.1. Tailscale's 100.64.0.0/10 is not trusted by source
+# address: with tailscaled down, someone on the LAN could send from it.
+# uvicorn runs with --no-proxy-headers, so the peer is the real socket peer.
+TRUSTED_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "::1/128")]
+# Wrong passwords (form or Bearer): per address, and across all addresses
+# (IPv6 makes fresh addresses cheap).
+FAIL_WINDOW = 60
+FAIL_LIMIT_PER_PEER = 5
+FAIL_LIMIT_GLOBAL = 30
 # Paths a LAN peer may reach before signing in.
 LAN_OPEN_PATHS = {"/login", "/logout", "/login/status"}
 # Served to LAN peers without signing in: the home-screen icon and manifest
@@ -161,6 +171,7 @@ class LanAuth:
         self._password = password.encode()
         self._clock = clock
         self._fails: dict[str, list[float]] = {}
+        self._all_fails: list[float] = []
         secret = self._load_secret(secret_file) if self.enabled else b""
         # Keyed on the password too, so changing it signs everyone out.
         self._key = hashlib.sha256(secret + b"\0" + self._password).digest()
@@ -212,35 +223,71 @@ class LanAuth:
     def password_ok(self, password: str) -> bool:
         return hmac.compare_digest(password.encode(), self._password)
 
-    def request_ok(self, headers: dict) -> bool:
+    @staticmethod
+    def bearer(headers: dict) -> Optional[str]:
         auth = headers.get("authorization", "")
-        if auth[:7].lower() == "bearer " and self.password_ok(auth[7:].strip()):
-            return True
+        return auth[7:].strip() if auth[:7].lower() == "bearer " else None
+
+    def session_cookie_ok(self, headers: dict) -> bool:
         for part in headers.get("cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
             if name == LAN_COOKIE and self.session_ok(value):
                 return True
         return False
 
-    # Five wrong passwords from one address, then a minute's wait.
+    def request_ok(self, headers: dict) -> bool:
+        token = self.bearer(headers)
+        if token is not None and self.password_ok(token):
+            return True
+        return self.session_cookie_ok(headers)
+
+    @staticmethod
+    def _bucket(ip: str) -> str:
+        """Rate-limit key: the address, or its /64 for IPv6."""
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return ip
+        if addr.version == 6:
+            if addr.ipv4_mapped:
+                return str(addr.ipv4_mapped)
+            return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+        return str(addr)
+
     def retry_after(self, ip: str) -> int:
+        """Seconds to wait before another password try (0 = go ahead)."""
         now = self._clock()
-        recent = [t for t in self._fails.get(ip, []) if now - t < 60]
-        self._fails[ip] = recent
-        return int(60 - (now - recent[0])) + 1 if len(recent) >= 5 else 0
+        key = self._bucket(ip)
+        recent = [t for t in self._fails.get(key, []) if now - t < FAIL_WINDOW]
+        if recent:
+            self._fails[key] = recent
+        else:
+            self._fails.pop(key, None)
+        self._all_fails = [t for t in self._all_fails if now - t < FAIL_WINDOW]
+        waits = []
+        if len(recent) >= FAIL_LIMIT_PER_PEER:
+            waits.append(FAIL_WINDOW - (now - recent[-FAIL_LIMIT_PER_PEER]))
+        if len(self._all_fails) >= FAIL_LIMIT_GLOBAL:
+            waits.append(FAIL_WINDOW - (now - self._all_fails[-FAIL_LIMIT_GLOBAL]))
+        return int(max(waits)) + 1 if waits else 0
 
     def record_failure(self, ip: str) -> None:
-        self._fails.setdefault(ip, []).append(self._clock())
+        now = self._clock()
+        self._fails.setdefault(self._bucket(ip), []).append(now)
+        self._all_fails.append(now)
         if len(self._fails) > 1000:           # don't grow without bound
             self._fails.pop(next(iter(self._fails)))
 
     def clear_failures(self, ip: str) -> None:
-        self._fails.pop(ip, None)
+        self._fails.pop(self._bucket(ip), None)
 
 
 def _safe_next(value: str) -> str:
-    """Only same-site paths after sign-in (no //evil.com or schemes)."""
-    if not value.startswith("/") or value.startswith("//") or "\\" in value:
+    """Only same-site paths after sign-in (no //evil.com or schemes). Control
+    characters are refused too: browsers drop a tab or newline, so
+    "/\t/evil.example" would become "//evil.example"."""
+    if (not value.startswith("/") or value.startswith("//") or "\\" in value
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)):
         return "/"
     return value
 
@@ -291,15 +338,21 @@ class RequestGuard:
 
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         host = headers.get("host", "")
-        lan_peer = self.lan.enabled and not peer_trusted(scope.get("client"))
+        local = peer_trusted(scope.get("client"))
+        lan_peer = self.lan.enabled and not local
         path = scope.get("path", "")
 
-        reason = self._check(scope, headers, host, lan_peer)
+        if not local and not self.lan.enabled:
+            # Fail closed: listening beyond localhost without LAN mode (no
+            # password, or one too short) must not open the API to the LAN.
+            reason = (403, "Squelch only answers this machine (tailscale serve). "
+                           "Set SQUELCH_LAN_PASSWORD (8+ characters) for LAN mode.")
+        else:
+            reason = self._check(scope, headers, host, lan_peer)
         if reason is None and self.lan.enabled and path in LAN_OPEN_PATHS and scope["type"] == "http":
             return await self._lan_page(scope, receive, send, headers, lan_peer)
-        if (reason is None and lan_peer and path not in LAN_PUBLIC_FILES
-                and not self.lan.request_ok(headers)):
-            reason = (401, "Sign in first")
+        if reason is None and lan_peer and path not in LAN_PUBLIC_FILES:
+            reason = self._lan_auth(scope, headers)
         if reason is None:
             return await self.app(scope, receive, send)
 
@@ -307,7 +360,11 @@ class RequestGuard:
             # Refuse the upgrade before accepting it.
             await send({"type": "websocket.close", "code": 1008, "reason": reason[1]})
             return
-        status, detail = reason
+        status, detail = reason[0], reason[1]
+        if status == 429:
+            return await _respond(send, 429, json.dumps({"detail": detail}).encode(),
+                                  [(b"content-type", b"application/json"),
+                                   (b"retry-after", str(reason[2]).encode())])
         if status == 401:
             if scope.get("method") == "GET" and "text/html" in headers.get("accept", ""):
                 target = path + ("?" + scope["query_string"].decode("latin-1") if scope.get("query_string") else "")
@@ -316,6 +373,24 @@ class RequestGuard:
                                   [(b"content-type", b"application/json"), (b"x-squelch-login", b"1")])
         await _respond(send, status, json.dumps({"detail": detail}).encode(),
                        [(b"content-type", b"application/json")])
+
+    def _lan_auth(self, scope, headers: dict) -> Optional[tuple]:
+        """A LAN peer needs a session cookie or the password as a Bearer
+        token. Wrong Bearer passwords count like wrong sign-ins."""
+        if self.lan.session_cookie_ok(headers):
+            return None
+        token = self.lan.bearer(headers)
+        if token is None:
+            return 401, "Sign in first"
+        ip = (scope.get("client") or ("?",))[0]
+        wait = self.lan.retry_after(ip)
+        if wait:
+            return 429, f"Too many wrong passwords. Wait {wait} seconds.", wait
+        if self.lan.password_ok(token):
+            self.lan.clear_failures(ip)
+            return None
+        self.lan.record_failure(ip)
+        return 401, "Sign in first"
 
     def _check(self, scope, headers: dict, host: str, lan_peer: bool = False) -> Optional[tuple[int, str]]:
         if not host_allowed(host, self.hosts) and not (lan_peer and lan_host_ok(host)):
