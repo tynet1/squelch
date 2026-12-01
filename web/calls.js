@@ -143,7 +143,10 @@
     playingId = null;
   }
 
-  window.stopCallReplay = () => { if (playingId !== null) { stopPlayback(); render(); } };
+  window.stopCallReplay = () => {
+    if (playingId !== null) { stopPlayback(); render(); }
+    if (quickReplay) { quickReplay.resumeLive = false; finishQuickReplay(); }
+  };
 
   // Lock-screen play/pause during a replay pause and resume this player.
   const replayTarget = {
@@ -164,14 +167,57 @@
     render();
   }
 
+  // ── Instant replay (the ⟲ button on Monitor) ──
+  // Plays the most recent saved call, like a scanner's replay key. If live
+  // audio was on, it comes back when the replay ends or is stopped.
+  let quickReplay = null;            // { resumeLive } while a Monitor replay plays
+  const replayBtn = $('replay-btn');
+
+  function finishQuickReplay() {
+    const q = quickReplay;
+    quickReplay = null;
+    replayBtn?.classList.remove('active');
+    window.setAudioNote?.('');
+    if (q?.resumeLive && typeof startAudio === 'function') startAudio();
+  }
+
+  async function replayLastCall() {
+    if (quickReplay) {               // second tap: stop
+      stopPlayback(); render();
+      return finishQuickReplay();
+    }
+    let rows;
+    try { rows = await api('GET', '/api/calls?limit=20'); } catch (e) {
+      return window.setAudioNote?.(e.message, 4000);
+    }
+    const c = rows.find(x => x.file);
+    if (!c) return window.setAudioNote?.('No saved calls yet', 4000);
+    const resumeLive = typeof wantAudio !== 'undefined' && wantAudio;
+    if (playingId !== null) stopPlayback();
+    play(c);
+    if (playingId !== c.id) return;  // playback refused
+    quickReplay = { resumeLive };
+    replayBtn?.classList.add('active');
+    window.setAudioNote?.(`Replay: ${c.tag || `TG ${c.tgid}`} · ${fmtTime(c.started)}`);
+  }
+  window.replayLastCall = replayLastCall;
+  replayBtn?.addEventListener('click', replayLastCall);
+
   el.player.addEventListener('ended', () => {
+    if (quickReplay) {               // one call only, then back to live
+      playingId = null; render();
+      return finishQuickReplay();
+    }
     // Carry on with the next newer call, like a scanner replay.
     const i = calls.findIndex(x => x.id === playingId);
     const next = i > 0 ? calls.slice(0, i).reverse().find(x => x.file) : null;
     playingId = null;
     if (next) play(next); else render();
   });
-  el.player.addEventListener('error', () => { if (playingId !== null) { playingId = null; render(); } });
+  el.player.addEventListener('error', () => {
+    if (playingId !== null) { playingId = null; render(); }
+    if (quickReplay) finishQuickReplay();
+  });
 
   // ── Row actions ──
   el.list.addEventListener('click', async e => {
@@ -181,7 +227,10 @@
     const c = calls.find(x => x.id === Number(row.dataset.id));
     if (!c) return;
     const act = btn.dataset.act;
-    if (act === 'play') return play(c);
+    if (act === 'play') {
+      if (quickReplay) { quickReplay.resumeLive = false; finishQuickReplay(); }
+      return play(c);
+    }
     if (act === 'unit') return window.nameUnit?.(c.src);
     if (act === 'filter') {
       if (!c.tgid) return;

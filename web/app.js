@@ -653,6 +653,17 @@ function retryAudioNow() {
   connectAudio();
 }
 
+// A short note in the audio status line (instant replay uses it) while live
+// audio is off. ms > 0 clears it after that long.
+let audioNoteTimer = null;
+function setAudioNote(text, ms = 0) {
+  clearTimeout(audioNoteTimer);
+  if (wantAudio) return;
+  audioStatus.textContent = text || 'Tap to start audio';
+  if (text && ms) audioNoteTimer = setTimeout(() => setAudioNote(''), ms);
+}
+window.setAudioNote = setAudioNote;
+
 function setPlayingState(playing) {
   isPlaying = playing;
   playBtn.classList.toggle('playing', playing);

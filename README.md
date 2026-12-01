@@ -183,6 +183,8 @@ Live call display with talkgroup ID, name, frequency, source unit, NAC, and RSSI
 ### Calls tab
 Every call Squelch hears, newest first: time, talkgroup, length and radio unit. Tap ▶ to replay one (it carries on with the next call, like a scanner replay); tap a talkgroup name to show only that talkgroup; search by name, TGID or unit; ☆ stars a call so it's never cleaned up; ✕ deletes it. New calls appear as they end.
 
+**Instant replay:** the ⟲ button on Monitor plays the most recent saved call, like a scanner's replay key. Tap it again to stop. If live audio was on, it comes back when the replay ends.
+
 **Activity** (top of the Calls tab) charts calls per talkgroup per hour over the last 24 hours (or per 6 hours over 7 days), busiest first, with Mute and Lock out buttons right there, to decide what to silence.
 
 Audio is cut per call from the same stream you listen to, so muted talkgroups are logged without audio. Files go to `recordings/calls/<date>/`. Turn **Save call audio** off at the bottom of the tab to keep only the log.

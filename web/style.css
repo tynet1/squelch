@@ -1519,3 +1519,8 @@ select.config-input { width: auto; min-width: 96px; }
 }
 .call-badge.emergency { background: var(--danger); color: #fff; border-color: var(--danger); }
 .call-emergency { color: var(--danger); font-weight: 700; }
+
+/* ── Instant replay (Monitor) ────────────────────────────────────────────── */
+.replay-btn { color: var(--text-dim); margin-right: 8px; }
+.replay-btn svg { width: 20px; height: 20px; }
+.replay-btn.active { border-color: var(--accent); color: var(--accent); }
