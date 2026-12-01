@@ -302,6 +302,7 @@ class AudioHub:
                     if len(data) == 2:
                         # OP25 control flag (0 = drain / end of call, 1 = drop)
                         await call.flush(writer)
+                        call.end()
                         writer.drop_partial()
                         writer.mid_call = False
                         continue
@@ -360,6 +361,14 @@ class _CallGate:
         self.started = now
         self.decided = None if self.hub.mute_gate else False
         self.pending = []
+        # A new call starts unmuted until it is decided: the previous call's
+        # mute must not leak into the call log or recorder for this one.
+        self.hub.muted_now = False
+
+    def end(self) -> None:
+        """End of call (OP25's flag, or the feed going quiet)."""
+        self.decided = None if self.hub.mute_gate else False
+        self.hub.muted_now = False
 
     def _ask(self) -> Optional[bool]:
         try:
@@ -378,7 +387,7 @@ class _CallGate:
                 return
             self.decided = False            # no status in time: play it
         await self.flush(writer)
-        self.hub.muted_now = self.decided
+        self.hub.muted_now = self.decided is True
         await writer.write_pcm(bytes(len(data)) if self.decided else data)
 
     async def flush(self, writer: "_PcmWriter") -> None:
@@ -386,7 +395,7 @@ class _CallGate:
             return
         muted = self.decided if self.decided is not None else bool(self._ask())
         pending, self.pending = self.pending, []
-        self.hub.muted_now = muted
+        self.hub.muted_now = muted is True
         for d in pending:
             await writer.write_pcm(bytes(len(d)) if muted else d)
 

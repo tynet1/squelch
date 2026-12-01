@@ -139,7 +139,7 @@ class Recorder:
 
     def _on_air(self) -> bool:
         """A call is on the air now, or ended moments ago."""
-        if getattr(self.hub, "muted_now", False):
+        if getattr(self.hub, "muted_now", False) is True:
             return False
         last = getattr(self.hub, "last_upstream_byte", None)
         return last is not None and time.monotonic() - last < TAIL_SECONDS
