@@ -16,6 +16,8 @@
   --radius:    12px;
   --safe-top:  env(safe-area-inset-top, 0px);
   --safe-bot:  env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
 }
 
 html, body {
@@ -281,6 +283,8 @@ header {
 .btn-scan    { background: var(--surface2);    color: var(--blue);   border: 1px solid var(--blue); }
 
 /* ── Recent Calls ───────────────────────────────────────────────────────────── */
+.monitor-main { flex-shrink: 0; }
+
 .recent-calls {
   flex: 1;
   overflow-y: auto;
@@ -1094,23 +1098,123 @@ select.config-input { width: auto; min-width: 96px; }
 .an-toggle input { width: 22px; height: 22px; accent-color: var(--accent); flex-shrink: 0; margin-top: 1px; }
 .an-toggle small { color: var(--text-dim); font-size: 12px; }
 
-/* ── iPad / tablet optimizations ───────────────────────────────────────────── */
-@media (min-width: 768px) {
+/* ── Larger screens ────────────────────────────────────────────────────────────
+   Phones in portrait keep the single column + bottom tab bar above. From 600px
+   wide (landscape phones, the iPhone Fold opened up, iPads, desktops) the tab bar
+   becomes a rail on the left and each page spreads into columns. */
+@media (min-width: 768px) and (min-height: 600px) {
+  .tgid { font-size: 40px; }
+  #tg-name { font-size: 22px; }
+  .ctrl-btn { height: 60px; font-size: 15px; }
+  .play-btn { width: 64px; height: 64px; }
+}
+
+@media (min-width: 600px) {
+  html, body { overflow: hidden; }
   body {
-    max-width: 600px;
+    display: grid;
+    grid-template-columns: calc(84px + var(--safe-left)) minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-areas:
+      "header header"
+      "nav    banner"
+      "nav    main";
+    height: 100dvh;
+    min-height: 0;
+  }
+  header {
+    grid-area: header;
+    padding-left: calc(20px + var(--safe-left));
+    padding-right: calc(20px + var(--safe-right));
+  }
+  .system-name { max-width: 40vw; }
+  .wd-banner { grid-area: banner; }
+  .page { grid-area: main; padding-right: var(--safe-right); }
+
+  /* Tab bar → left rail */
+  .bottom-nav {
+    grid-area: nav;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 0 8px var(--safe-left);
+    border-top: none;
+    border-right: 1px solid var(--border);
+    overflow-y: auto;
+  }
+  .nav-tab { flex: 0 0 auto; padding: 12px 0 10px; }
+
+  /* Settings sheet: a centred card instead of edge to edge */
+  .config-sheet {
+    max-width: 640px;
     margin: 0 auto;
     border-left: 1px solid var(--border);
     border-right: 1px solid var(--border);
   }
 
-  .tgid { font-size: 40px; }
-  .tg-name { font-size: 22px; }
-  .ctrl-btn { height: 60px; font-size: 15px; }
-  .play-btn { width: 64px; height: 64px; }
+  /* Status: the sections flow into as many columns as fit */
+  .status-page { columns: 3 320px; column-gap: 8px; padding: 4px 8px 24px; }
+  .status-block { break-inside: avoid; padding-bottom: 12px; }
+  .status-block .section-header { position: static; background: none; }
 }
 
-@media (min-width: 1024px) {
-  body { max-width: 480px; }
+/* Side-by-side columns on Monitor and Analog once there is room for both:
+   any landscape screen 600px+ wide, or anything 900px+ wide. The opened Fold
+   held upright and iPads in portrait keep one wider, stacked column. */
+@media (min-width: 600px) and (orientation: landscape), (min-width: 900px) {
+  /* Monitor: call + controls on the left, recent calls on the right,
+     each scrolling on its own. */
+  #page-monitor.active {
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    overflow: hidden;
+  }
+  .monitor-main {
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    border-right: 1px solid var(--border);
+  }
+  .monitor-main .controls { border-bottom: none; }
+  .recent-calls { min-height: 0; }
+
+  /* Analog: tuner on the left, presets + receiver settings on the right */
+  .analog-page {
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    align-items: start;
+    padding-bottom: 0;
+  }
+  .an-main { border-right: 1px solid var(--border); padding-bottom: 24px; }
+  .an-main .an-form { border-bottom: none; }
+  .an-side { padding-bottom: 24px; }
+}
+
+/* Short landscape phones: tighten the Monitor column so the controls fit */
+@media (min-width: 600px) and (max-height: 520px) {
+  .current-call { padding: 14px 20px 12px; }
+  .audio-section { padding-top: 10px; padding-bottom: 10px; }
+  .controls { grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 10px 20px; }
+  .ctrl-btn { height: 44px; font-size: 12px; }
+  .nav-tab { padding: 8px 0 6px; }
+}
+
+/* Wide enough for lists side by side (Groups, Calls log, Activity) */
+@media (min-width: 1000px) {
+  .tg-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+    align-content: start;
+    column-gap: 16px;
+    padding: 0 16px 12px;
+  }
+  .tg-list .tg-item { padding-left: 8px; padding-right: 8px; }
+  .tg-list .tg-item:last-child { border-bottom: 1px solid var(--border); }
+  .tg-list .call-item-empty, .tg-list .calls-day { grid-column: 1 / -1; }
+}
+
+/* Very wide desktops: keep the content from stretching edge to edge */
+@media (min-width: 1700px) {
+  .page { padding-left: calc((100vw - 1700px) / 2); padding-right: calc((100vw - 1700px) / 2); }
 }
 
 /* ── Receivers (Status tab) ─────────────────────────────────────────────────── */
