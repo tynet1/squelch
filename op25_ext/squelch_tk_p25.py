@@ -11,6 +11,11 @@ Thin wrapper around upstream tk_p25 that adds two behaviours:
    without restarting OP25. Upstream already preempts a call for a waiting
    talkgroup with a lower priority number; it just only read the
    priorities at start.
+3. "reload" also releases lockouts sent at runtime. Upstream's reload makes
+   each receiver re-take the system's blacklist dict, but runtime lockouts
+   were written into that same dict, so nothing was released until OP25
+   restarted. The hook refills the system's blacklist and whitelist in place
+   from their files first (in place, because every receiver shares them).
 
 Why: upstream tk_p25 hands the control channel to whichever receiver is
 idle, and any receiver (including the one on the control channel) may jump
@@ -43,6 +48,7 @@ REQUIRED_METHODS = {
         "check_expired_hold": ["self", "curr_time"],
         "idle_rx": ["self"],
         "ui_command": ["self", "cmd", "data", "curr_time"],
+        "load_bl_wl": ["self"],
     },
     "p25_system": {
         "has_cc": ["self", "msgq_id"],
@@ -58,8 +64,11 @@ REQUIRED_METHODS = {
 }
 #   class -> instance attributes this module reads or writes
 REQUIRED_ATTRS = {
-    "p25_receiver": ["self.config", "self.system", "self.msgq_id", "self.tuner_idle"],
-    "p25_system": ["self.cc_msgq_id", "self.config['tgid_tags_file']", "self.config['rid_tags_file']"],
+    "p25_receiver": ["self.config", "self.system", "self.msgq_id", "self.tuner_idle",
+                     "self.system.get_blacklist()", "self.system.get_whitelist()"],
+    "p25_system": ["self.cc_msgq_id", "self.config['tgid_tags_file']", "self.config['rid_tags_file']",
+                   "self.config['blacklist']", "self.config['whitelist']",
+                   "self.blacklist", "self.whitelist", "self.sysname"],
     "rx_ctl": ["self.receivers", "self.systems"],
 }
 
@@ -67,6 +76,8 @@ REQUIRED_ATTRS = {
 def check_upstream(module):
     """List of reasons this wrapper can't safely patch `module` (empty = OK)."""
     problems = []
+    if not callable(getattr(module, "get_int_dict", None)):
+        problems.append("tk_p25.get_int_dict (from helper_funcs) is missing")
     for cls_name, methods in REQUIRED_METHODS.items():
         cls = getattr(module, cls_name, None)
         if cls is None:
@@ -173,9 +184,32 @@ _orig_ui_command = _upstream.p25_receiver.ui_command
 
 
 def _ui_command(self, cmd, data, curr_time):
+    if cmd == "reload":
+        reload_lists(self.system)       # before upstream re-takes them
     _orig_ui_command(self, cmd, data, curr_time)
     if cmd == "reload":
         reload_tags(self.system)
+
+
+def _refill(system, attr, path, empty):
+    fresh = _upstream.get_int_dict(path, system.sysname) if path else empty
+    current = getattr(system, attr, None)
+    if isinstance(current, dict):
+        # Receivers hold this same dict; swapping it out would leave them
+        # with the old one (and its runtime lockouts).
+        current.clear()
+        current.update(fresh or {})
+    else:
+        setattr(system, attr, fresh)
+
+
+def reload_lists(system):
+    """Reset the system's blacklist and whitelist to what their files say."""
+    cfg = getattr(system, "config", None) or {}
+    _refill(system, "blacklist", cfg.get("blacklist") or "", {})
+    # An empty whitelist dict means "no whitelist" upstream, same as None.
+    _refill(system, "whitelist", cfg.get("whitelist") or "", None)
+    sys.stderr.write("[squelch] reloaded lists: %d locked out\n" % len(system.blacklist or {}))
 
 
 def reload_tags(system):

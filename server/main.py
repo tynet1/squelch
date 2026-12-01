@@ -447,6 +447,8 @@ async def get_lists():
 async def list_add(kind: str, tgid: int, entry: ListEntry):
     _check_kind(kind)
     tg_lists.add(kind, tgid, entry.tag or "")
+    if kind == "lockout":
+        _write_blacklist()
     if kind == "lockout" and tgid == _last_tgid:
         # Locked out the talkgroup that is on the air right now: act immediately.
         async with httpx.AsyncClient() as client:
@@ -455,10 +457,12 @@ async def list_add(kind: str, tgid: int, entry: ListEntry):
 
 
 async def _undo_op25_lockouts() -> None:
-    """multi_rx keeps a lockout until "reload" re-reads its blacklist file, so
-    un-locking a talkgroup here has to tell OP25 to forget the ones we sent."""
+    """multi_rx keeps a runtime lockout until "reload", which (with
+    squelch_tk_p25) resets its blacklist to squelch_blacklist.tsv. So rewrite
+    that file without the unlocked talkgroup, then reload."""
     global _last_lockout
     _last_lockout = (None, 0.0)
+    _write_blacklist()
     async with httpx.AsyncClient() as client:
         try:
             await _op25_command(client, "reload")
@@ -489,6 +493,7 @@ async def list_import(data: ListImport):
     """Merge lists a browser kept in localStorage before they moved server-side."""
     tg_lists.merge("mute", data.mute)
     tg_lists.merge("lockout", data.lockout)
+    _write_blacklist()
     return await _lists_changed()
 
 
@@ -703,6 +708,31 @@ def _mhz(f: float) -> str:
     return f"{f:.6f}".rstrip("0").rstrip(".") if f % 1 else f"{f:.1f}"
 
 
+BLACKLIST_TSV = op25_config.BLACKLIST_TSV
+
+
+def _write_blacklist(saved_locked: Optional[list] = None) -> None:
+    """Write OP25's blacklist file: the active saved system's locked-out
+    talkgroups plus Squelch's Lockout list. OP25 reads it at start and on
+    "reload" (squelch_tk_p25), so a locked talkgroup can't slip through once
+    after a restart, and unlocking one takes effect on the next reload."""
+    if saved_locked is None:
+        saved_locked = []
+        sys_id = store.get_setting(ACTIVE_SYSTEM)
+        if sys_id and sys_id.isdigit():
+            saved_locked = [t["tgid"] for t in store.list_talkgroups(int(sys_id)) if t["lockout"]]
+    tgids = set(int(t) for t in saved_locked)
+    tgids.update(e["tgid"] for e in tg_lists.snapshot()["lockout"])
+    try:
+        CONFIG_DIR.mkdir(exist_ok=True)
+        path = CONFIG_DIR / BLACKLIST_TSV
+        tmp = path.with_suffix(".tsv.tmp")
+        tmp.write_text("".join(f"{t}\n" for t in sorted(tgids)))
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"could not write {BLACKLIST_TSV}: {e}", flush=True)
+
+
 def write_op25_config(system: dict, site: dict) -> Path:
     CONFIG_DIR.mkdir(exist_ok=True)
     talkgroups = store.list_talkgroups(system["id"])
@@ -714,11 +744,10 @@ def write_op25_config(system: dict, site: dict) -> Path:
                  for t in talkgroups]
         (CONFIG_DIR / tags_name).write_text("\n".join(lines) + "\n")
 
-    blacklist_name = ""
-    locked = [str(t["tgid"]) for t in talkgroups if t["lockout"]]
-    if locked:
-        blacklist_name = "squelch_blacklist.tsv"
-        (CONFIG_DIR / blacklist_name).write_text("\n".join(locked) + "\n")
+    # Always named, even when empty, so the Lockout list can be added later
+    # and OP25's "reload" picks it up without regenerating trunk.tsv.
+    blacklist_name = BLACKLIST_TSV
+    _write_blacklist([t["tgid"] for t in talkgroups if t["lockout"]])
 
     row = [
         _sanitize_tsv(system["name"]) or "Squelch",
@@ -966,6 +995,7 @@ async def backup_restore(request: Request):
             or (system["sites"][0] if system["sites"] else None)
         if site and Store.control_channels(site):
             write_op25_config(system, site)
+    _write_blacklist()
     return {"ok": True, "restored": counts, "created": data.get("created", "")}
 # ── Alerts (ntfy) ────────────────────────────────────────────────────────────
 

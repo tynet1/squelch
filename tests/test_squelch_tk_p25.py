@@ -31,10 +31,10 @@ def tk():
     return squelch_tk_p25
 
 
-def make_rx(tk, dual=True, tags_file=""):
+def make_rx(tk, dual=True, tags_file="", blacklist=""):
     from server import op25_config as oc
     system = {"name": "Test", "control_channels": ["851.0125"], "nac": "0x293", "wacn": "0", "sysid": "0",
-              "tgid_tags_file": tags_file}
+              "tgid_tags_file": tags_file, "blacklist": blacklist}
     sdr = oc.normalize_sdr({"mode": "dual" if dual else "single",
                             "control": {"serial": "C"}, "voice": {"serial": "V"}})
     cfg = oc.build_op25_config(system, sdr)
@@ -142,3 +142,37 @@ def test_reload_rereads_priorities(tk, tmp_path):
     assert system.talkgroups[200]["prio"] == 1 and system.talkgroups[200]["tag"] == "Now urgent"
     grant(ctl, 200, 853_000_000)
     assert rx_v.current_tgid == 200
+
+
+@pytest.mark.parametrize("dual", [True, False])
+def test_reload_releases_runtime_lockouts(tk, tmp_path, dual):
+    """Review round 3: lock out 100, reload, and a grant for 100 is followed."""
+    bl = tmp_path / "squelch_blacklist.tsv"
+    bl.write_text("300\n")
+    ctl, _ = make_rx(tk, dual=dual, blacklist=str(bl))
+    receivers = ctl.systems["Test"]["receivers"]
+    rx_v = receivers[-1]
+    rx_v.ui_command("lockout", 100, time.time())
+    grant(ctl, 100, 852_000_000)
+    assert rx_v.current_tgid is None               # locked out
+
+    rx_v.ui_command("reload", 0, time.time())
+    assert all(100 not in r.blacklist for r in receivers)
+    assert all(300 in r.blacklist for r in receivers)   # the file still applies
+    grant(ctl, 100, 852_000_000)
+    assert rx_v.current_tgid == 100
+
+    rx_v.expire_talkgroup(reason="test", auto_hold=False)
+    grant(ctl, 300, 853_000_000)
+    assert rx_v.current_tgid != 300
+
+
+def test_reload_picks_up_new_blacklist_file(tk, tmp_path):
+    bl = tmp_path / "squelch_blacklist.tsv"
+    bl.write_text("")
+    ctl, _ = make_rx(tk, blacklist=str(bl))
+    rx_cc, rx_v = ctl.systems["Test"]["receivers"]
+    bl.write_text("100\n")
+    rx_v.ui_command("reload", 0, time.time())
+    grant(ctl, 100, 852_000_000)
+    assert rx_v.current_tgid is None
