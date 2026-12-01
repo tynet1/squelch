@@ -415,6 +415,27 @@
       </section>
 
       <section class="status-block">
+        <!-- SDRTrunk: DMR systems on a dongle of their own (server/sdrtrunk.py) -->
+        <div class="section-header">DMR (SDRTRUNK)</div>
+        <div class="status-cards" id="st-cards">
+          <div class="call-item-empty">Loading…</div>
+        </div>
+        <details class="rx-setup" id="st-setup">
+          <summary>SDRTrunk setup</summary>
+          <div class="config-section">
+            <label class="config-label">SDRTRUNK DONGLE</label>
+            <select id="st-serial" class="config-input"></select>
+            <div class="rx-hint" style="margin-top:6px">Needs a dongle of its own. OP25's dongles are marked and can't be picked.</div>
+          </div>
+          <div class="config-section">
+            <label class="config-label"><input type="checkbox" id="st-enabled" /> Run SDRTrunk</label>
+          </div>
+          <button class="save-btn" id="st-save-btn">Save &amp; restart SDRTrunk</button>
+          <div class="save-status" id="st-save-status"></div>
+        </details>
+      </section>
+
+      <section class="status-block">
         <!-- Recordings -->
         <div class="section-header">RECORDINGS</div>
         <ul class="rec-list" id="rec-list">
@@ -711,6 +732,7 @@
 
   <script src="app.js"></script>
   <script src="receivers.js"></script>
+  <script src="sdrtrunk.js"></script>
   <script src="analog.js"></script>
   <script src="calls.js"></script>
   <script src="learn.js"></script>

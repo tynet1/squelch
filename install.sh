@@ -88,6 +88,10 @@ python3 -m venv "$SCRIPT_DIR/venv"
 "$SCRIPT_DIR/venv/bin/pip" install -q --upgrade pip
 "$SCRIPT_DIR/venv/bin/pip" install -q -r "$SCRIPT_DIR/server/requirements.txt"
 
+# ── SDRTrunk (DMR systems; off until turned on in Status → SDRTrunk) ──────────
+echo -e "${YELLOW}Fetching SDRTrunk for DMR systems...${NC}"
+"$SCRIPT_DIR/scripts/install-sdrtrunk.sh" || echo -e "${RED}  SDRTrunk was not installed; P25 is unaffected. Re-run ./update.sh later.${NC}"
+
 # ── Config files ──────────────────────────────────────────────────────────────
 # Optional overrides for both services (SQUELCH_ALLOWED_USERS, SQUELCH_BIND,
 # SQUELCH_CONFIG_DIR, ...). Kept across re-installs.

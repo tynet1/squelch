@@ -40,6 +40,14 @@ Muting (server-side, so it lines up with the audio and covers recordings):
     they are held the silence filler stays off, so no latency is added.
   * on_call_start() is called when a new call's first frame arrives, so the
     status poller can refresh right away instead of on its next tick.
+
+Clips (DMR calls from SDRTrunk, see sdrtrunk.py):
+  * play_clip(pcm, info) queues a finished call (s16le 8 kHz mono). It is
+    played in real time once OP25 has been quiet for CLIP_IDLE seconds, and
+    cut off if a P25 call starts: live P25 always wins. A clip still waiting
+    after CLIP_MAX_AGE seconds is dropped (it is in the Calls tab anyway).
+  * Clips don't touch last_upstream_byte, so the call log never records them
+    as P25 calls. on_clip(info) / on_clip(None) mark start and end.
 """
 
 import asyncio
@@ -65,6 +73,10 @@ UDP_QUEUE        = 500                      # datagrams buffered between socket 
 LIVE_HOLD        = 2.0                      # "live" this long after the last UDP frame (s)
 DEFAULT_SOURCE   = "udp://127.0.0.1:23456"
 MUTE_DECIDE_MAX  = 1.5                      # hold a new call's audio this long for a mute decision (s)
+CLIP_IDLE        = 2.5                      # OP25 quiet this long before a clip plays (s)
+CLIP_MAX_AGE     = 90.0                     # drop clips that waited longer than this (s)
+CLIP_QUEUE       = 20                       # clips waiting at most
+FRAME_BYTES      = 320                      # 20 ms of s16le 8 kHz mono
 
 
 def parse_source(source: str) -> tuple[str, str, int]:
@@ -82,8 +94,14 @@ def parse_source(source: str) -> tuple[str, str, int]:
 class AudioHub:
     def __init__(self, source: str = DEFAULT_SOURCE, stall_timeout: float = 15.0, idle_grace: float = 10.0,
                  mute_gate: Optional[Callable[[float], Optional[bool]]] = None,
-                 on_call_start: Optional[Callable[[], None]] = None):
+                 on_call_start: Optional[Callable[[], None]] = None,
+                 on_clip: Optional[Callable[[Optional[dict]], None]] = None):
         self.source        = source
+        self.on_clip       = on_clip
+        self.clip_now: Optional[dict] = None   # the clip playing right now
+        self.clips_played  = 0
+        self.clips_dropped = 0
+        self._clips: deque = deque()
         self.mute_gate     = mute_gate
         self.on_call_start = on_call_start
         self.muted_now     = False         # the current call is being replaced by silence
@@ -143,6 +161,16 @@ class AudioHub:
                 pass
             self._task = None
 
+    def play_clip(self, pcm: bytes, info: Optional[dict] = None) -> bool:
+        """Queue a finished call for the shared stream. False if nothing is running."""
+        if not self._subs or not pcm:
+            return False
+        if len(self._clips) >= CLIP_QUEUE:
+            self._clips.popleft()
+            self.clips_dropped += 1
+        self._clips.append((time.monotonic(), pcm, dict(info or {})))
+        return True
+
     @property
     def listeners(self) -> int:
         return len(self._subs)
@@ -161,6 +189,10 @@ class AudioHub:
             "seconds_since_upstream_audio": age,
             "last_error": self.last_error,
             "muted": self.muted_now,
+            "clip": self.clip_now,
+            "clips_waiting": len(self._clips),
+            "clips_played": self.clips_played,
+            "clips_dropped": self.clips_dropped,
         }
 
     def _broadcast(self, chunk: bytes) -> None:
@@ -217,6 +249,7 @@ class AudioHub:
         feed = self._feed_udp if self.kind == "udp" else self._feed_upstream
         feeder = asyncio.create_task(feed(writer))
         filler = asyncio.create_task(self._fill_silence(writer))
+        clips = asyncio.create_task(self._play_clips(writer))
         try:
             while True:
                 chunk = await asyncio.wait_for(proc.stdout.read(4096), ENCODER_TIMEOUT)
@@ -228,7 +261,8 @@ class AudioHub:
         finally:
             feeder.cancel()
             filler.cancel()
-            for t in (feeder, filler):
+            clips.cancel()
+            for t in (feeder, filler, clips):
                 try:
                     await t
                 except (asyncio.CancelledError, Exception):
@@ -328,6 +362,56 @@ class AudioHub:
             log.info("audio upstream lost (%s); retrying in %.0fs", self.last_error, backoff)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, MAX_BACKOFF)
+
+    def _p25_quiet_for(self, now: float) -> float:
+        if self.last_upstream_byte is None:
+            return float("inf")
+        return now - self.last_upstream_byte
+
+    async def _play_clips(self, writer: "_PcmWriter") -> None:
+        """Play queued clips between P25 calls (see the module docstring)."""
+        while True:
+            if not self._clips:
+                await asyncio.sleep(0.2)
+                continue
+            queued, pcm, info = self._clips[0]
+            now = time.monotonic()
+            if now - queued > CLIP_MAX_AGE:
+                self._clips.popleft()
+                self.clips_dropped += 1
+                continue
+            if writer.mid_call or self._p25_quiet_for(now) < CLIP_IDLE:
+                await asyncio.sleep(0.2)
+                continue
+            self._clips.popleft()
+            await self._play_one(writer, pcm, info)
+
+    async def _play_one(self, writer: "_PcmWriter", pcm: bytes, info: dict) -> None:
+        self.clip_now = info
+        self._clip_event(info)
+        start = time.monotonic()
+        heard = self.last_upstream_byte
+        try:
+            for n, i in enumerate(range(0, len(pcm), FRAME_BYTES)):
+                if writer.mid_call or self.last_upstream_byte != heard:
+                    break                       # P25 is on the air: it wins
+                await writer.write_pcm(pcm[i:i + FRAME_BYTES])
+                # Real time, so listeners hear it at the right speed.
+                delay = start + (n + 1) * 0.02 - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            self.clips_played += 1
+        finally:
+            writer.drop_partial()
+            self.clip_now = None
+            self._clip_event(None)
+
+    def _clip_event(self, info: Optional[dict]) -> None:
+        if self.on_clip:
+            try:
+                self.on_clip(info)
+            except Exception:
+                pass
 
     def _gate_chunk(self, chunk: bytes) -> bytes:
         """HTTP feeds carry no call boundaries: decide on the latest status."""

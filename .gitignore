@@ -23,3 +23,6 @@ config/.analog_active
 squelch.env
 config/backups/
 config/squelch_units.tsv
+config/sdrtrunk.json
+config/sdrtrunk.tmp
+sdrtrunk/

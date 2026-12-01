@@ -57,6 +57,10 @@ from typing import Iterable, Optional
 from urllib.parse import parse_qs, quote, urlsplit
 
 DEFAULT_HOSTS = ("localhost", "127.0.0.1", "::1", "*.ts.net")
+# Called by services on this machine, not by a person through tailscale serve,
+# so there is no Tailscale-User-Login to check. They carry their own key
+# (SDRTrunk's call uploads: server/sdrtrunk.py). Only loopback peers get this.
+LOCAL_SERVICE_PATHS = frozenset({"/api/sdrtrunk/call-upload"})
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -397,7 +401,8 @@ class RequestGuard:
             return 400, "Invalid host header"
 
         # The Tailscale allowlist is about tailnet users; LAN peers sign in instead.
-        if self.users and not lan_peer:
+        local_service = not lan_peer and scope.get("path", "") in LOCAL_SERVICE_PATHS
+        if self.users and not lan_peer and not local_service:
             login = headers.get("tailscale-user-login", "").strip().lower()
             if login not in self.users:
                 return 403, "Not an allowed Tailscale user"
