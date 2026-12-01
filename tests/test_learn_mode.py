@@ -42,7 +42,10 @@ def test_start_stop_gives_op25_back(tmp_path, svc):
         assert svc == ["stop"]
         with pytest.raises(learn_mode.LearnError):
             await lm.start(["700"], 30)
-        await asyncio.sleep(0)
+        for _ in range(50):            # let the engine task get going
+            if lm.status()["run"]["stage"] == "waiting":
+                break
+            await asyncio.sleep(0)
         assert lm.status()["run"]["stage"] == "waiting"
         st = await lm.stop()
         assert not st["active"] and st["last"]["reason"] == "stopped"
