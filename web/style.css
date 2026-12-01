@@ -1490,3 +1490,37 @@ select.config-input { width: auto; min-width: 96px; }
   display: flex; justify-content: space-between;
   font-size: 11px; color: var(--text-dim); margin-top: 4px;
 }
+
+/* ── P25 emergency ───────────────────────────────────────────────────────── */
+.emergency-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 12px 16px 0;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--danger) 18%, var(--surface));
+  border: 1px solid var(--danger);
+}
+.emergency-banner[hidden] { display: none; }
+.emergency-banner.live { animation: emergency-pulse 1.2s ease-in-out infinite; }
+@keyframes emergency-pulse {
+  50% { background: color-mix(in srgb, var(--danger) 34%, var(--surface)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .emergency-banner.live { animation: none; }
+}
+.emergency-text { flex: 1; min-width: 0; }
+.emergency-title { font-size: 15px; font-weight: 800; letter-spacing: 0.08em; color: var(--danger); }
+.emergency-detail { font-size: 13px; color: var(--text); margin-top: 2px; line-height: 1.35; overflow-wrap: anywhere; }
+.emergency-dismiss {
+  flex-shrink: 0; width: 36px; height: 36px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--surface2); color: var(--text); font: inherit;
+}
+.call-badge.emergency { background: var(--danger); color: #fff; border-color: var(--danger); }
+.call-emergency { color: var(--danger); font-weight: 700; }
+
+/* ── Instant replay (Monitor) ────────────────────────────────────────────── */
+.replay-btn { color: var(--text-dim); margin-right: 8px; }
+.replay-btn svg { width: 20px; height: 20px; }
+.replay-btn.active { border-color: var(--accent); color: var(--accent); }

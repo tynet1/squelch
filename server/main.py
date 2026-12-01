@@ -92,7 +92,8 @@ def _call_info(since: float) -> Optional[dict]:
     if not tgid:
         return None
     return {"tgid": tgid, "tag": s.get("tgid_tag") or "", "system": s.get("rx_sys") or "",
-            "src": s.get("src_addr") or None, "freq": s.get("du_freq") or None}
+            "src": s.get("src_addr") or None, "freq": s.get("du_freq") or None,
+            "emergency": bool(s.get("emergency"))}
 
 
 async def _call_logged(row: dict) -> None:
@@ -256,6 +257,12 @@ async def _poll_status():
                         if _last_tgid and _last_tgid != prev_tgid and tg_lists.has("alert", _last_tgid):
                             alerts.fire(notifier.talkgroup(
                                 _last_tgid, status.get("tgid_tag") or "", status.get("rx_sys") or ""))
+                        if _last_tgid and status.get("emergency"):
+                            # Any emergency, watched or not (the notifier keeps
+                            # a per-talkgroup cooldown, so every poll is fine).
+                            alerts.fire(notifier.emergency(
+                                _last_tgid, status.get("tgid_tag") or "", status.get("rx_sys") or "",
+                                status.get("src_addr") or None, status.get("src_tag") or ""))
                         _last_status_at = sent_at
                         await _maybe_auto_lockout(client, _last_tgid)
 
@@ -1013,6 +1020,7 @@ class AlertSettings(BaseModel):
     token: Optional[str] = None
     watchdog: Optional[bool] = None
     cooldown_min: Optional[float] = None
+    emergency: Optional[bool] = None
 
 
 @app.get("/api/alerts")
@@ -1023,7 +1031,8 @@ async def alerts_get():
 @app.put("/api/alerts")
 async def alerts_put(body: AlertSettings):
     try:
-        return notifier.update(body.url, body.token, body.watchdog, body.cooldown_min)
+        return notifier.update(body.url, body.token, body.watchdog, body.cooldown_min,
+                               emergency=body.emergency)
     except alerts.AlertError as e:
         raise HTTPException(400, str(e))
 

@@ -24,6 +24,9 @@ Signal meter testing (control-channel decode rate, TSBKs per second):
   GET /_mock/signal?rate=34      steady rate (34/s is a clean channel)
   GET /_mock/signal?rate=wander  drift between poor and good over ~2 minutes
   or start with --signal 12 / --signal wander
+
+Emergency testing:
+  GET /_mock/emergency   the current call (or the next one) is an emergency call
 """
 
 import argparse
@@ -72,6 +75,7 @@ state = {
     "idle_until": time.time() + 1,
     "hold_tgid": None,
     "blacklist": set(),
+    "emergency_next": False,   # flag the next call as a P25 emergency
 }
 
 
@@ -105,7 +109,9 @@ def tick():
                 "freq": random.choice(VOICE_FREQS),
                 "src": random.randint(1000000, 9999999),
                 "until": now + random.uniform(5, 9),
+                "emergency": state["emergency_next"],
             }
+            state["emergency_next"] = False
 
 
 def signal_rate(now):
@@ -151,7 +157,8 @@ def multi_rx_update():
                   "tgid": voice_tgid,
                   "tag": TAGS.get(voice_tgid, f"Talkgroup {voice_tgid}") if voice_tgid else "Idle",
                   "system": SYSNAME, "srcaddr": call["src"] if call else 0, "srctag": "",
-                  "encrypted": 0, "emergency": 0, "hold_tgid": hold or 0, "msgqid": 1,
+                  "encrypted": 0, "emergency": 1 if call and call.get("emergency") else 0,
+                  "hold_tgid": hold or 0, "msgqid": 1,
                   "error": int(state["error_hz"] * 0.8) if call else None, "ppm": 0.0},
         }
         return [trunk, chans]
@@ -263,6 +270,13 @@ class MockOP25Handler(BaseHTTPRequestHandler):
             with lock:
                 state["signal"] = set_signal(val)
                 self._send_json({"signal": state["signal"]})
+        elif path == "/_mock/emergency":
+            with lock:
+                if state["call"]:
+                    state["call"]["emergency"] = True
+                else:
+                    state["emergency_next"] = True
+                self._send_json({"emergency": True})
         else:
             self.send_response(404)
             self.end_headers()

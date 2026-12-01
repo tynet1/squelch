@@ -183,6 +183,8 @@ Live call display with talkgroup ID, name, frequency, source unit, NAC, and RSSI
 ### Calls tab
 Every call Squelch hears, newest first: time, talkgroup, length and radio unit. Tap ▶ to replay one (it carries on with the next call, like a scanner replay); tap a talkgroup name to show only that talkgroup; search by name, TGID or unit; ☆ stars a call so it's never cleaned up; ✕ deletes it. New calls appear as they end.
 
+**Instant replay:** the ⟲ button on Monitor plays the most recent saved call, like a scanner's replay key. Tap it again to stop. If live audio was on, it comes back when the replay ends.
+
 **Activity** (top of the Calls tab) charts calls per talkgroup per hour over the last 24 hours (or per 6 hours over 7 days), busiest first, with Mute and Lock out buttons right there, to decide what to silence.
 
 Audio is cut per call from the same stream you listen to, so muted talkgroups are logged without audio. Files go to `recordings/calls/<date>/`. Turn **Save call audio** off at the bottom of the tab to keep only the log.
@@ -239,6 +241,8 @@ Squelch can push a notification to your phone through [ntfy](https://ntfy.sh) (f
 3. In **Groups**, tap 🔔 on each talkgroup you want to hear about.
 
 You then get an alert when a 🔔 talkgroup goes active (at most once every 5 minutes per talkgroup), and when the watchdog says to replug the dongle or that the control channel is lost (and when it recovers). A self-hosted ntfy server works too; put its topic address in instead, plus an access token if it needs one.
+
+**Emergencies.** When a call carries the P25 emergency flag (a radio's emergency button), Monitor shows a red banner that stays, with the time, until you dismiss it; the call is marked EMERGENCY in Calls; and an urgent ntfy push goes out for any talkgroup, watched or not (turn that off under ⚙ → Alerts). To try it with the mock: `curl http://127.0.0.1:8080/_mock/emergency`.
 
 A go box with no internet can't reach ntfy.sh. Failed alerts are counted under ⚙ → Alerts and never affect anything else. `SQUELCH_NTFY_URL` / `SQUELCH_NTFY_TOKEN` in `squelch.env` are used when nothing is set in the UI.
 

@@ -138,3 +138,19 @@ def test_api(tmp_path, monkeypatch):
             assert c.put("/api/lists/alert/100", json={"tag": "FD"}).json()["alert"][0]["tgid"] == 100
     finally:
         importlib.reload(paths)
+
+
+def test_emergency_is_urgent_watched_or_not(n):
+    n.update(url="https://ntfy.sh/x")
+    assert run(n.emergency(100, "FD Dispatch", "County", 4455, "Engine 214"))
+    url, body, headers = n.sent_log[-1]
+    assert headers["Priority"] == "urgent" and "EMERGENCY" in headers["Title"]
+    assert "Engine 214 (4455)" in body and "TG 100" in body
+    assert not run(n.emergency(100, "FD Dispatch"))       # same emergency, next poll
+    assert run(n.emergency(200, "PD"))
+    n.fake_clock.t += 301
+    assert run(n.emergency(100, "FD Dispatch"))
+    n.update(emergency=False)
+    n.fake_clock.t += 301
+    assert not run(n.emergency(100, "FD Dispatch"))
+    assert n.settings()["emergency"] is False

@@ -62,6 +62,7 @@ class _Call:
         self.chunks: list[bytes] = []
         self.size = 0
         self.muted = False
+        self.emergency = False    # the P25 emergency bit was seen during the call
 
     @property
     def tgid(self) -> Optional[int]:
@@ -153,6 +154,8 @@ class CallLog:
                     await self._finish(call, end=now)
                     call = self.current = _Call(now)
                 call.info = info
+                if info.get("emergency"):
+                    call.emergency = True
             if now - call.start_mono >= self.max_call:
                 # A stuck mic or a long call: split it so files stay manageable.
                 await self._finish(call, end=now)
@@ -180,6 +183,7 @@ class CallLog:
             "started": call.started, "duration": round(duration, 1),
             "tgid": call.tgid, "tag": info.get("tag") or "", "system": info.get("system") or "",
             "src": info.get("src"), "freq": info.get("freq"), "muted": 1 if call.muted else 0,
+            "emergency": 1 if call.emergency else 0,
         }
         if call.chunks and not call.muted and self.save_audio:
             try:

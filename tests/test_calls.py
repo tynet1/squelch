@@ -257,3 +257,18 @@ def test_muted_then_unmuted_call_keeps_audio(tmp_path, monkeypatch):
     calls = {c["tgid"]: c for c in h.store.list_calls()}
     assert calls[100]["muted"] == 1 and calls[100]["file"] is None
     assert calls[200]["muted"] == 0 and calls[200]["file"]
+
+
+def test_emergency_call_is_flagged(h):
+    h.tick(tg=100)
+    h.status[1]["emergency"] = True     # the bit shows up mid-call
+    h.tick()
+    h.status = (h.now, {**h.status[1], "emergency": False})
+    h.tick()
+    for _ in range(5):
+        h.tick(voice=False)
+    h.tick(tg=200)
+    for _ in range(5):
+        h.tick(voice=False)
+    calls = {c["tgid"]: c for c in h.store.list_calls()}
+    assert calls[100]["emergency"] == 1 and calls[200]["emergency"] == 0

@@ -176,6 +176,9 @@
       <label class="calls-toggle" style="margin-top:10px">
         <input type="checkbox" id="alert-watchdog" checked /> Alert when the dongle needs a replug or the control channel is lost
       </label>
+      <label class="calls-toggle" style="margin-top:6px">
+        <input type="checkbox" id="alert-emergency" checked /> Urgent alert for any P25 emergency call, watched or not
+      </label>
       <div class="rr-input-row" style="margin-top:8px">
         <button class="rr-fetch-btn alert-btn" id="alert-save">Save</button>
         <button class="rr-fetch-btn alert-btn" id="alert-test">Send test</button>
@@ -192,6 +195,15 @@
 
     <!-- Left column on wide screens: call, audio, controls -->
     <div class="monitor-main">
+
+    <!-- P25 emergency: shown while one is on the air, then kept until dismissed -->
+    <div class="emergency-banner" id="emergency-banner" role="alert" hidden>
+      <div class="emergency-text">
+        <div class="emergency-title" id="emergency-title">EMERGENCY</div>
+        <div class="emergency-detail" id="emergency-detail"></div>
+      </div>
+      <button class="emergency-dismiss" id="emergency-dismiss" aria-label="Dismiss" hidden>✕</button>
+    </div>
 
     <!-- Current Call -->
     <section class="current-call">
@@ -238,6 +250,11 @@
           <span></span><span></span><span></span><span></span><span></span>
         </div>
       </div>
+      <button class="record-btn replay-btn" id="replay-btn" aria-label="Replay the last call" title="Replay the last call">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 12a9 9 0 1 0 3-6.7"/><polyline points="3 3 3 9 9 9"/>
+        </svg>
+      </button>
       <button class="record-btn" id="record-btn" aria-label="Record">
         <span class="rec-dot"></span>
       </button>
