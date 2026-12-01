@@ -2,7 +2,7 @@
 # Update an installed Squelch in place:
 #   pull the latest code, refresh Python packages, rewrite the systemd units,
 #   rebuild OP25 only if the pinned version (OP25_REF in install.sh) changed,
-#   and restart both services.
+#   fetch SDRTrunk (DMR) if it isn't there yet, and restart the services.
 #
 # Usage:  ./update.sh            (from the squelch folder, as your normal user)
 #         ./update.sh --no-pull  (redo the steps without pulling, e.g. after a manual checkout)
@@ -90,6 +90,9 @@ else
     (cd "$OP25_DIR" && sudo ./install.sh)
 fi
 
+# SDRTrunk for DMR systems: downloads the pinned release once, then no-op.
+"$SCRIPT_DIR/scripts/install-sdrtrunk.sh" || echo -e "${RED}  SDRTrunk was not installed; P25 is unaffected.${NC}"
+
 # ── 4. Systemd units, sudoers, USB reset helper ──────────────────────────────
 echo -e "${YELLOW}[4/5] Rewriting systemd units...${NC}"
 "$SCRIPT_DIR/scripts/install-services.sh"
@@ -99,6 +102,9 @@ echo -e "${YELLOW}[5/5] Restarting op25 and op25-web...${NC}"
 DB=$(db_path)
 OLD_SCHEMA=$( [ -n "$DB" ] && [ -f "$DB" ] && schema_version "$DB" || echo 0)
 sudo systemctl restart op25 op25-web
+# SDRTrunk only runs once it's turned on with a dongle of its own (Status tab);
+# otherwise its ExecCondition skips it and it stays "inactive".
+sudo systemctl restart squelch-sdrtrunk || true
 sleep 3
 ok=1
 for svc in op25 op25-web; do
@@ -110,6 +116,8 @@ for svc in op25 op25-web; do
         ok=0
     fi
 done
+
+echo "  squelch-sdrtrunk: $(systemctl is-active squelch-sdrtrunk || true)   (inactive is normal until it's turned on in Status → SDRTrunk)"
 
 if [ "$ok" = 1 ]; then
     echo -e "${GREEN}Squelch is updated and running ($(git log -1 --format='%h %s')).${NC}"

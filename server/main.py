@@ -32,6 +32,7 @@ from .security import RequestGuard
 from .signal_quality import SignalMeter
 from .learner import Learner
 from . import learn_mode, learn_engine, tracker
+from . import sdrtrunk
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
@@ -79,8 +80,17 @@ def _mute_gate(call_start: float) -> Optional[bool]:
     return tg_lists.has("mute", _last_tgid)
 
 
+def _clip_changed(info: Optional[dict]) -> None:
+    """A DMR call from SDRTrunk started (info) or stopped (None) playing in Monitor."""
+    try:
+        asyncio.get_running_loop().create_task(
+            _broadcast(json.dumps({"type": "clip", "playing": info is not None, **(info or {})})))
+    except RuntimeError:
+        pass
+
+
 audio_hub = AudioHub(AUDIO_SOURCE, stall_timeout=STALL_TIMEOUT,
-                     mute_gate=_mute_gate, on_call_start=_poll_soon)
+                     mute_gate=_mute_gate, on_call_start=_poll_soon, on_clip=_clip_changed)
 
 # Single active recording, fed from the shared audio hub (limits in recorder.py)
 recorder = Recorder(RECORDINGS_DIR, audio_hub)
@@ -105,6 +115,21 @@ async def _call_logged(row: dict) -> None:
 
 # Call log: every call, with its audio, cut from the shared stream (calls.py)
 call_log = CallLog(store, audio_hub, RECORDINGS_DIR / "calls", _call_info, _call_logged)
+
+
+async def _dmr_call_logged(row: dict) -> None:
+    """A DMR call uploaded by SDRTrunk (sdrtrunk.py): live Calls tab + alerts."""
+    await _call_logged(row)
+    tgid = row.get("tgid")
+    if tgid and not row.get("muted") and tg_lists.has("alert", tgid) and notifier.url:
+        alerts.fire(notifier.talkgroup(tgid, row.get("tag") or "", row.get("system") or ""))
+
+
+# DMR systems followed by SDRTrunk on its own dongle (sdrtrunk.py)
+sdrtrunk.ingest = sdrtrunk.Ingest(
+    store, call_log, audio_hub,
+    skip=lambda tg: (tg_lists.has("mute", tg), tg_lists.has("lockout", tg)),
+    on_call=_dmr_call_logged)
 
 async def _fetch_op25_status():
     """Raw multi_rx update reply for the watchdog (it reads last_tsbk)."""
@@ -277,6 +302,7 @@ app = FastAPI(title="Squelch", lifespan=lifespan)
 app.add_middleware(RequestGuard)
 app.include_router(receivers_router)
 app.include_router(analog.router)
+app.include_router(sdrtrunk.router)
 
 
 def _status_tgid(status: dict) -> Optional[int]:
@@ -1079,7 +1105,7 @@ async def save_config(cfg: TrunkConfig):
 
 # ── Service status & control ──────────────────────────────────────────────────
 
-_KNOWN_SERVICES = ("op25", "op25-web")
+_KNOWN_SERVICES = ("op25", "op25-web", sdrtrunk.SERVICE)
 
 
 def _svc_status(name: str) -> str:

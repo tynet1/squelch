@@ -1,0 +1,597 @@
+"""
+SDRTrunk for DMR (Capacity Plus) systems, next to OP25.
+
+OP25 keeps following P25. SDRTrunk runs headless as its own service
+(squelch-sdrtrunk) on a dongle of its own, follows the DMR systems listed in
+config/sdrtrunk.json, and hands every finished call to Squelch with its
+built-in Rdio Scanner uploader, pointed at this server:
+
+    SDRTrunk ──(multipart POST, per call: MP3 + talkgroup/radio/frequency)──►
+        /api/sdrtrunk/call-upload ──► calls table + call audio (Calls tab)
+                                  └─► audio hub (Monitor plays it once P25 is quiet)
+
+Squelch writes SDRTrunk's files before every start (python -m server.sdrtrunk
+write, run by the service):
+  * <home>/SDRTrunk/playlist/default.xml: one channel per system, an alias per
+    talkgroup (plus a catch-all so unlisted talkgroups are uploaded too), and
+    one Rdio Scanner stream per system.
+  * <home>/SDRTrunk/configuration/tuner_configuration.json: every RTL-SDR
+    except SDRTrunk's own is "disabled" there, so SDRTrunk never opens OP25's
+    dongles. SDRTrunk names USB tuners by bus and port, not serial, so the
+    list is rebuilt from sysfs on every start.
+
+config/sdrtrunk.json:
+  enabled     start SDRTrunk (needs a serial)
+  serial      RTL-SDR serial SDRTrunk uses (must not be one of OP25's)
+  api_key     shared secret for the upload endpoint (made on first load)
+  systems     [{name, site, type: "capacity_plus", rr_sid,
+                frequencies_mhz: [LCN 1, LCN 2, ...],
+                talkgroups: [{tgid, tag}]}]
+
+Settings (squelch.env):
+  SQUELCH_SDRTRUNK_DIR     where the SDRTrunk release and its home live (./sdrtrunk)
+  SQUELCH_PORT             this server's port, for the upload URL (8888)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import secrets
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+from typing import Awaitable, Callable, Optional
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel
+
+from .paths import CONFIG_DIR, ROOT
+
+log = logging.getLogger("squelch.sdrtrunk")
+
+SERVICE      = "squelch-sdrtrunk"
+CONFIG_FILE  = CONFIG_DIR / "sdrtrunk.json"
+EXAMPLE_FILE = ROOT / "config" / "sdrtrunk.json.example"
+BASE_DIR     = Path(os.getenv("SQUELCH_SDRTRUNK_DIR", "").strip() or ROOT / "sdrtrunk")
+APP_DIR      = BASE_DIR / "app"            # symlink to the unpacked release (install-sdrtrunk.sh)
+HOME_DIR     = BASE_DIR / "home"           # Java user.home: SDRTrunk keeps everything in HOME_DIR/SDRTrunk
+LAUNCHER     = APP_DIR / "bin" / "sdr-trunk"
+UPLOAD_PATH  = "/api/sdrtrunk/call-upload"
+
+TYPES = ("capacity_plus",)
+TYPE_LABEL = {"capacity_plus": "DMR Capacity Plus"}
+
+# Rdio Scanner replies SDRTrunk looks for (RdioScannerBroadcaster).
+TEST_REPLY = "incomplete call data: no talkgroup"
+OK_REPLY = "Call imported successfully."
+
+ALIAS_LIST = "Squelch"
+DMR_MAX_TG = 16777215
+CLIP_MAX_BYTES = 30 * 1024 * 1024          # a 10 minute MP3 is ~5 MB
+
+
+class ConfigError(ValueError):
+    pass
+
+
+# ── config/sdrtrunk.json ──────────────────────────────────────────────────────
+
+def _clean_serial(s: str) -> str:
+    s = str(s or "").strip()
+    if any(c in s for c in ",= \t\n\"'<>&"):
+        raise ConfigError("serial may not contain commas, '=', quotes, brackets or spaces")
+    return s
+
+
+def _normalize_system(raw: dict, n: int) -> dict:
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        raise ConfigError(f"system {n + 1} needs a name")
+    kind = str(raw.get("type") or "capacity_plus").strip().lower()
+    if kind not in TYPES:
+        raise ConfigError(f"{name}: type must be one of {', '.join(TYPES)} (got {kind!r})")
+    freqs = []
+    for f in raw.get("frequencies_mhz") or []:
+        try:
+            mhz = float(f)
+        except (TypeError, ValueError):
+            raise ConfigError(f"{name}: frequency {f!r} is not a number")
+        if not 25.0 <= mhz <= 1800.0:
+            raise ConfigError(f"{name}: frequency {mhz} MHz is out of range")
+        freqs.append(round(mhz, 6))
+    if not freqs:
+        raise ConfigError(f"{name}: list its repeater frequencies (frequencies_mhz), LCN 1 first")
+    if max(freqs) - min(freqs) > 2.2:
+        # One RTL-SDR sees about 2.4 MHz; SDRTrunk needs every channel at once.
+        raise ConfigError(f"{name}: frequencies span {max(freqs) - min(freqs):.3f} MHz, more than one "
+                          "RTL-SDR can cover (2.2 MHz)")
+    tgs, seen = [], set()
+    for t in raw.get("talkgroups") or []:
+        try:
+            tgid = int(t.get("tgid"))
+        except (TypeError, ValueError, AttributeError):
+            raise ConfigError(f"{name}: talkgroup {t!r} needs a numeric tgid")
+        if not 1 <= tgid <= DMR_MAX_TG or tgid in seen:
+            raise ConfigError(f"{name}: talkgroup {tgid} is out of range or listed twice")
+        seen.add(tgid)
+        tgs.append({"tgid": tgid, "tag": str(t.get("tag") or "").strip()[:60]})
+    out = {"name": name[:60], "site": str(raw.get("site") or "").strip()[:60], "type": kind,
+           "frequencies_mhz": freqs, "talkgroups": tgs}
+    if raw.get("rr_sid"):
+        try:
+            out["rr_sid"] = int(raw["rr_sid"])
+        except (TypeError, ValueError):
+            raise ConfigError(f"{name}: rr_sid must be a number")
+    return out
+
+
+def normalize(raw: Optional[dict]) -> dict:
+    raw = raw or {}
+    systems = [_normalize_system(s, i) for i, s in enumerate(raw.get("systems") or [])]
+    names = [s["name"] for s in systems]
+    if len(set(names)) != len(names):
+        raise ConfigError("system names must be different")
+    key = str(raw.get("api_key") or "").strip()
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "serial": _clean_serial(raw.get("serial", "")),
+        "api_key": key if len(key) >= 16 else "",
+        "systems": systems,
+    }
+
+
+def load(path: Path = CONFIG_FILE, example: Path = EXAMPLE_FILE) -> dict:
+    """config/sdrtrunk.json, created from the example (disabled) on first use,
+    with an upload key made and saved if it has none."""
+    try:
+        raw = json.loads(path.read_text())
+    except FileNotFoundError:
+        try:
+            raw = json.loads(example.read_text())
+        except (FileNotFoundError, ValueError):
+            raw = {}
+        raw["enabled"] = False
+    except ValueError as e:
+        raise ConfigError(f"{path.name} is not valid JSON: {e}")
+    cfg = normalize(raw)
+    if not cfg["api_key"] or not path.exists():
+        cfg["api_key"] = cfg["api_key"] or secrets.token_urlsafe(24)
+        save(cfg, path)
+    return cfg
+
+
+def save(cfg: dict, path: Path = CONFIG_FILE) -> dict:
+    cfg = normalize(cfg)
+    if not cfg["api_key"]:
+        cfg["api_key"] = secrets.token_urlsafe(24)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+    os.chmod(tmp, 0o600)          # holds the upload key
+    tmp.replace(path)
+    return cfg
+
+
+# ── SDRTrunk playlist ─────────────────────────────────────────────────────────
+
+def _hz(mhz: float) -> str:
+    return str(int(round(mhz * 1_000_000)))
+
+
+def stream_name(i: int) -> str:
+    return f"Squelch {i + 1}"
+
+
+def upload_url(port: Optional[int] = None) -> str:
+    port = port or int(os.getenv("SQUELCH_PORT", "8888") or 8888)
+    return f"http://127.0.0.1:{port}{UPLOAD_PATH}"
+
+
+def build_playlist(cfg: dict, port: Optional[int] = None) -> str:
+    """SDRTrunk playlist (version 4) for every configured system."""
+    root = ET.Element("playlist", version="4")
+    ET.SubElement(root, "alias_list", name=ALIAS_LIST)
+
+    for i, sys_ in enumerate(cfg["systems"]):
+        stream = stream_name(i)
+        group = sys_["name"]
+        for tg in sys_["talkgroups"]:
+            a = ET.SubElement(root, "alias", name=tg["tag"] or f"TG {tg['tgid']}", list=ALIAS_LIST,
+                              group=group, color="0")
+            ET.SubElement(a, "id", type="talkgroup", value=str(tg["tgid"]), protocol="DMR")
+            ET.SubElement(a, "id", type="broadcastChannel", channel=stream)
+        # Catch-all, so talkgroups not in the list are uploaded too (SDRTrunk
+        # only streams aliased talkgroups; exact matches win over ranges).
+        a = ET.SubElement(root, "alias", name=f"{group} (other)", list=ALIAS_LIST, group=group, color="0")
+        ET.SubElement(a, "id", type="talkgroupRange", min="1", max=str(DMR_MAX_TG), protocol="DMR")
+        ET.SubElement(a, "id", type="broadcastChannel", channel=stream)
+
+    for i, sys_ in enumerate(cfg["systems"]):
+        ch = ET.SubElement(root, "channel", system=sys_["name"], site=sys_["site"] or sys_["name"],
+                           name=TYPE_LABEL[sys_["type"]], enabled="true", order=str(i + 1))
+        ET.SubElement(ch, "alias_list_name").text = ALIAS_LIST
+        ET.SubElement(ch, "event_log_configuration")
+        src = ET.SubElement(ch, "source_configuration", type="sourceConfigTunerMultipleFrequency",
+                            source_type="TUNER_MULTIPLE_FREQUENCIES", frequency_rotation_delay="400")
+        for mhz in sys_["frequencies_mhz"]:
+            ET.SubElement(src, "frequency").text = _hz(mhz)
+        dec = ET.SubElement(ch, "decode_configuration", type="decodeConfigDMR",
+                            ignore_data_calls="true", ignore_crc="false",
+                            use_compressed_talkgroups="false",
+                            traffic_channel_pool_size=str(max(2, 2 * len(sys_["frequencies_mhz"]))))
+        # Capacity Plus counts each timeslot as a logical channel: LSN 1 and 2
+        # are repeater 1, LSN 3 and 4 repeater 2, and so on.
+        for n, mhz in enumerate(sys_["frequencies_mhz"]):
+            for slot in (1, 2):
+                ET.SubElement(dec, "timeslot", lsn=str(2 * n + slot), downlink=_hz(mhz), uplink="0")
+        ET.SubElement(ch, "record_configuration")
+
+    for i, sys_ in enumerate(cfg["systems"]):
+        ET.SubElement(root, "stream", type="RdioScannerConfiguration", name=stream_name(i),
+                      host=upload_url(port), api_key=cfg["api_key"], system_id=str(i + 1),
+                      enabled="true", delay="0", maximum_recording_age="600000")
+        root[-1].append(_elem("format", "MP3"))
+
+    ET.indent(root)
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def _elem(tag: str, text: str) -> ET.Element:
+    e = ET.Element(tag)
+    e.text = text
+    return e
+
+
+# ── SDRTrunk tuner list: keep it off OP25's dongles ───────────────────────────
+
+def sdrtrunk_tuner_id(sysname: str) -> Optional[str]:
+    """SDRTrunk's id for an RTL-SDR at sysfs device `sysname` ("1-1.2" is bus 1,
+    port path 1.2): "RTL-2832 USB Bus:1 Port:1.2"."""
+    bus, _, ports = sysname.partition("-")
+    if not bus.isdigit() or not ports:
+        return None
+    return f"RTL-2832 USB Bus:{int(bus)} Port:{ports}"
+
+
+def tuner_state(existing: Optional[dict], dongles: list, keep_serial: str) -> dict:
+    """SDRTrunk's tuner_configuration.json with every RTL-SDR but ours disabled.
+    Other settings in the file (gain, PPM that SDRTrunk saved) are kept."""
+    state = dict(existing or {})
+    others = [d for d in state.get("disabledTuners") or [] if d.get("tunerClass") != "RTL2832"]
+    for d in dongles:
+        if keep_serial and d.serial == keep_serial:
+            continue
+        tid = sdrtrunk_tuner_id(d.sysname)
+        if tid:
+            others.append({"tunerClass": "RTL2832", "id": tid})
+    state["disabledTuners"] = others
+    state.setdefault("tunerConfigurations", [])
+    return state
+
+
+def write_files(cfg: dict, dongles: list, home: Path = HOME_DIR, port: Optional[int] = None) -> list[Path]:
+    root = home / "SDRTrunk"
+    playlist = root / "playlist" / "default.xml"
+    tuners = root / "configuration" / "tuner_configuration.json"
+    for p in (playlist, tuners):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(playlist, build_playlist(cfg, port))
+    try:
+        existing = json.loads(tuners.read_text())
+    except (FileNotFoundError, ValueError):
+        existing = None
+    _atomic_write(tuners, json.dumps(tuner_state(existing, dongles, cfg["serial"]), indent=2) + "\n")
+    return [playlist, tuners]
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+# ── Readiness / warnings ──────────────────────────────────────────────────────
+
+def installed() -> bool:
+    return LAUNCHER.exists()
+
+
+def problems(cfg: dict, dongles: list, op25_serials: list[str]) -> list[str]:
+    """Why SDRTrunk can't run (or shouldn't), in plain words. Empty = good to go."""
+    out = []
+    if not installed():
+        out.append("SDRTrunk isn't installed yet. Run ./update.sh on the box.")
+    if not cfg["systems"]:
+        out.append("No DMR systems in config/sdrtrunk.json.")
+    serial = cfg["serial"]
+    if not serial:
+        out.append("Pick the dongle SDRTrunk should use.")
+    elif serial in op25_serials:
+        out.append(f"Dongle {serial} is OP25's. SDRTrunk needs a dongle of its own.")
+    elif dongles and not any(d.serial == serial for d in dongles):
+        out.append(f"Dongle {serial} isn't plugged in.")
+    if "" in op25_serials:
+        out.append("OP25 is set to 'first dongle found', so it could grab SDRTrunk's dongle. "
+                   "Pick OP25's dongle by serial under Dongle setup.")
+    serials = [d.serial for d in dongles if d.serial]
+    if len(serials) != len(set(serials)):
+        out.append("Two dongles share a serial number; give each its own with rtl_eeprom -s.")
+    return out
+
+
+# ── Call uploads ──────────────────────────────────────────────────────────────
+
+class Ingest:
+    """Turns SDRTrunk uploads into Squelch calls (and Monitor audio)."""
+
+    def __init__(self, store, call_log, hub=None, *,
+                 config: Callable[[], dict] = load,
+                 skip: Callable[[int], tuple[bool, bool]] = lambda tg: (False, False),
+                 on_call: Optional[Callable[[dict], Awaitable[None]]] = None,
+                 decode: Optional[Callable[[bytes], Awaitable[Optional[bytes]]]] = None):
+        """skip(tgid) -> (muted, locked_out) from the talkgroup lists."""
+        self.store = store
+        self.call_log = call_log
+        self.hub = hub
+        self.config = config
+        self.skip = skip
+        self.on_call = on_call
+        self.decode = decode or decode_mp3
+        self.uploads = 0
+        self.tests = 0
+        self.rejected = 0
+        self.last_upload: Optional[float] = None
+        self.last_test: Optional[float] = None
+        self.last_error: Optional[str] = None
+
+    def status(self) -> dict:
+        return {"uploads": self.uploads, "tests": self.tests, "rejected": self.rejected,
+                "last_upload": self.last_upload, "last_test": self.last_test,
+                "last_error": self.last_error}
+
+    async def handle(self, form: dict, audio: Optional[bytes]) -> tuple[int, str]:
+        """(HTTP status, reply text) for one Rdio Scanner style upload."""
+        cfg = self.config()
+        key = str(form.get("key") or "")
+        if not cfg["api_key"] or not hmac.compare_digest(key.encode(), cfg["api_key"].encode()):
+            self.rejected += 1
+            return 401, "Invalid API key"
+        try:
+            sys_ = cfg["systems"][int(form.get("system")) - 1]
+        except (TypeError, ValueError, IndexError):
+            self.rejected += 1
+            return 417, "Invalid system"
+        if form.get("test"):
+            self.tests += 1
+            self.last_test = time.time()
+            return 417, TEST_REPLY       # what a real Rdio Scanner says to a test
+        try:
+            tgid = int(form.get("talkgroup"))
+        except (TypeError, ValueError):
+            return 417, TEST_REPLY
+        if not audio:
+            return 417, "Incomplete call data: no audio"
+
+        started = _num(form.get("dateTime"), float) or time.time()
+        src = _num(form.get("source"), int) or None
+        freq = _num(form.get("frequency"), int) or None
+        tag = (str(form.get("talkgroupLabel") or "").strip()
+               or next((t["tag"] for t in sys_["talkgroups"] if t["tgid"] == tgid), ""))
+        if tag.endswith(" (other)"):
+            tag = ""                     # the catch-all alias, not a real name
+        muted, locked = self.skip(tgid)
+
+        pcm = await self.decode(audio)
+        duration = round(len(pcm) / 16000, 1) if pcm else 0.0
+        row = {"started": started, "duration": duration, "tgid": tgid, "tag": tag,
+               "system": sys_["name"], "src": src, "freq": freq,
+               "muted": 1 if (muted or locked) else 0, "emergency": 0}
+        if not row["muted"] and self.call_log.save_audio:
+            try:
+                rel, size = await asyncio.to_thread(self._write, started, tgid, audio)
+                row.update(file=rel, size=size)
+            except OSError as e:
+                self.last_error = f"could not save call audio: {e}"
+                log.warning("sdrtrunk: %s", self.last_error)
+        row["id"] = await asyncio.to_thread(lambda: self.store.add_call(**row))
+        self.uploads += 1
+        self.last_upload = time.time()
+
+        if pcm and not row["muted"] and self.hub is not None:
+            self.hub.play_clip(pcm, {"tgid": tgid, "tag": tag, "system": sys_["name"], "src": src,
+                                     "freq": freq, "call_id": row["id"]})
+        if self.on_call:
+            try:
+                await self.on_call(row)
+            except Exception:
+                log.exception("sdrtrunk: on_call")
+        return 200, OK_REPLY
+
+    def _write(self, started: float, tgid: int, audio: bytes) -> tuple[str, int]:
+        t = datetime.fromtimestamp(started)
+        day = t.strftime("%Y-%m-%d")
+        name = f"{t:%H%M%S}_dmr_tg{tgid}_{secrets.token_hex(3)}.mp3"
+        folder = self.call_log.dir / day
+        folder.mkdir(parents=True, exist_ok=True)
+        if self.call_log.disk_free(folder) < self.call_log.min_free:
+            raise OSError("disk nearly full")
+        (folder / name).write_bytes(audio)
+        return f"{day}/{name}", len(audio)
+
+
+def _num(v, kind):
+    try:
+        return kind(float(v)) if v not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def decode_mp3(audio: bytes, timeout: float = 30.0) -> Optional[bytes]:
+    """MP3 (or any audio ffmpeg reads) -> s16le 8 kHz mono, the audio hub's format."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+            "-f", "s16le", "-ar", "8000", "-ac", "1", "pipe:1",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(audio), timeout)
+    except (OSError, asyncio.TimeoutError) as e:
+        log.warning("sdrtrunk: could not decode call audio: %s", e)
+        return None
+    return out if proc.returncode == 0 and out else None
+
+
+# ── Service control ───────────────────────────────────────────────────────────
+
+def service_state() -> str:
+    try:
+        r = subprocess.run(["systemctl", "is-active", SERVICE], capture_output=True, text=True, timeout=3)
+        return r.stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def systemctl(action: str) -> tuple[bool, str]:
+    try:
+        r = subprocess.run(["sudo", "-n", "systemctl", action, SERVICE],
+                           capture_output=True, text=True, timeout=20)
+        return r.returncode == 0, r.stderr.strip()
+    except Exception as e:
+        return False, str(e)
+
+
+# ── HTTP API ──────────────────────────────────────────────────────────────────
+
+router = APIRouter()
+ingest: Optional[Ingest] = None            # set by main.py
+
+
+def _dongles() -> list:
+    from .watchdog import find_rtl_dongles
+    return find_rtl_dongles()
+
+
+def _op25_serials() -> list[str]:
+    from . import op25_config
+    try:
+        return op25_config.owned_serials()
+    except Exception:
+        return []
+
+
+def _public(cfg: dict) -> dict:
+    return {k: v for k, v in cfg.items() if k != "api_key"}
+
+
+@router.get("/api/sdrtrunk")
+async def get_sdrtrunk():
+    try:
+        cfg = await asyncio.to_thread(load)
+        error = None
+    except ConfigError as e:
+        cfg, error = normalize({}), str(e)
+    dongles = await asyncio.to_thread(_dongles)
+    op25 = await asyncio.to_thread(_op25_serials)
+    return {
+        "config": _public(cfg),
+        "config_error": error,
+        "installed": installed(),
+        "service": await asyncio.to_thread(service_state),
+        "problems": ([error] if error else []) + problems(cfg, dongles, op25),
+        "dongles": [{"serial": d.serial, "usb": d.sysname,
+                     "owner": "op25" if d.serial in op25 else ("sdrtrunk" if d.serial == cfg["serial"] else "")}
+                    for d in dongles],
+        "ingest": ingest.status() if ingest else None,
+    }
+
+
+class SdrtrunkUpdate(BaseModel):
+    enabled: bool
+    serial: str = ""
+
+
+@router.put("/api/sdrtrunk")
+async def put_sdrtrunk(body: SdrtrunkUpdate):
+    try:
+        cfg = await asyncio.to_thread(load)
+        cfg.update(enabled=body.enabled, serial=body.serial)
+        cfg = normalize(cfg)
+    except ConfigError as e:
+        raise HTTPException(400, str(e))
+    dongles = await asyncio.to_thread(_dongles)
+    op25 = await asyncio.to_thread(_op25_serials)
+    if cfg["enabled"]:
+        blocking = problems(cfg, dongles, op25)
+        # OP25 on "first dongle" is a warning, not a blocker: SDRTrunk starts after OP25.
+        blocking = [p for p in blocking if not p.startswith("OP25 is set")]
+        if blocking:
+            raise HTTPException(400, blocking[0])
+    await asyncio.to_thread(save, cfg)
+    ok, out = await asyncio.to_thread(systemctl, "restart" if cfg["enabled"] else "stop")
+    return {"ok": ok, "output": out, "service": await asyncio.to_thread(service_state)}
+
+
+@router.post(UPLOAD_PATH)
+async def call_upload(request: Request):
+    if ingest is None:
+        return PlainTextResponse("Squelch is not taking DMR calls", status_code=503)
+    if int(request.headers.get("content-length") or 0) > CLIP_MAX_BYTES:
+        return PlainTextResponse("Call too large", status_code=413)
+    try:
+        form = await request.form(max_part_size=CLIP_MAX_BYTES)
+    except Exception as e:
+        return PlainTextResponse(f"Bad upload: {e}", status_code=400)
+    fields, audio = {}, None
+    for k, v in form.multi_items():
+        if hasattr(v, "read"):
+            if k == "audio":
+                audio = await v.read()
+        else:
+            fields[k] = v
+    try:
+        status, text = await ingest.handle(fields, audio)
+    except Exception as e:
+        log.exception("sdrtrunk upload")
+        ingest.last_error = str(e)
+        return PlainTextResponse(f"Squelch error: {e}", status_code=500)
+    return PlainTextResponse(text, status_code=status)
+
+
+# ── CLI (squelch-sdrtrunk.service) ────────────────────────────────────────────
+
+def main(argv: list[str]) -> int:
+    """write: build SDRTrunk's playlist and tuner list. check: exit 0 only if
+    SDRTrunk should run (the service's ExecCondition)."""
+    cmd = argv[1] if len(argv) > 1 else "write"
+    try:
+        cfg = load()
+    except ConfigError as e:
+        print(f"sdrtrunk.json: {e}", file=sys.stderr)
+        return 1 if cmd == "check" else 2
+    if cmd == "check":
+        if not cfg["enabled"]:
+            print("SDRTrunk is turned off (Status → SDRTrunk).", file=sys.stderr)
+            return 1
+        blocking = [p for p in problems(cfg, _dongles(), _op25_serials()) if not p.startswith("OP25 is set")]
+        if blocking:
+            print("Not starting SDRTrunk: " + " ".join(blocking), file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "write":
+        for p in write_files(cfg, _dongles()):
+            print(f"wrote {p}")
+        return 0
+    print("usage: python -m server.sdrtrunk [write|check]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

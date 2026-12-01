@@ -18,6 +18,8 @@ window.fetch = async (...args) => {
 const MAX_RECENT = 50;
 const recentCalls = [];
 let currentCall = null;
+let clipNow = null;      // DMR call (SDRTrunk) playing in Monitor between P25 calls
+let lastStatus = null;   // last OP25 status, to redraw when a clip starts/ends
 let isPlaying = false;
 let wsReconnectTimer = null;
 let ws = null;
@@ -205,6 +207,12 @@ function connectWS() {
         window.onCallLogged?.(status);
         return;
       }
+      if (status.type === 'clip') {
+        // A DMR call from SDRTrunk is playing in the stream (or just ended).
+        clipNow = status.playing ? status : null;
+        if (lastStatus) updateStatus(lastStatus);
+        return;
+      }
       if (status.type === 'lists') {
         applyLists(status);
       } else if (status.error) {
@@ -212,6 +220,7 @@ function connectWS() {
         renderSignal(null);
       } else {
         setConnectionState('live');
+        lastStatus = status;
         updateStatus(status);
       }
     } catch (_) {}
@@ -358,6 +367,13 @@ function updateStatus(s) {
     callBadge.textContent = s.emergency ? 'EMERGENCY' : muted ? 'MUTED' : 'ACTIVE';
     callBadge.className   = s.emergency ? 'call-badge emergency' : muted ? 'call-badge muted' : 'call-badge active';
     updateMuteBtn(tgid, tgTag, muted);
+  } else if (clipNow) {
+    // No P25 call: show the DMR call that is playing (it already ended on air).
+    tgidEl.textContent = clipNow.tgid || '—';
+    tgNameEl.textContent = clipNow.tag || `Talkgroup ${clipNow.tgid}`;
+    callBadge.textContent = 'DMR';
+    callBadge.className = 'call-badge active';
+    $('mute-tg-btn').style.display = 'none';
   } else {
     tgidEl.textContent = '—';
     tgNameEl.textContent = 'No active call';
@@ -366,21 +382,33 @@ function updateStatus(s) {
     $('mute-tg-btn').style.display = 'none';
   }
   applyCurrentMute();
-  p25NowPlaying = tgid && tgid !== 0
+  const showClip = !(tgid && tgid !== 0) && clipNow;
+  if (showClip && clipNow.system) systemName.textContent = clipNow.system;
+  p25NowPlaying = showClip
+    ? { title: clipNow.tag || `Talkgroup ${clipNow.tgid}`, artist: [clipNow.system, `TG ${clipNow.tgid}`, 'DMR'].filter(Boolean).join(' · ') }
+    : tgid && tgid !== 0
     ? { title: tgTag || `Talkgroup ${tgid}`,
         artist: [isMuted(tgid) ? 'Muted' : '', systemName.textContent, `TG ${tgid}`].filter(Boolean).join(' · ') }
     : { title: 'Scanning', artist: systemName.textContent || 'Squelch' };
   if (wantAudio) setNowPlaying(p25NowPlaying.title, p25NowPlaying.artist);
 
+  if (showClip) {
+    // The DMR call's own details, not the idle P25 control channel's.
+    freqDisplay.textContent = clipNow.freq ? `${(clipNow.freq / 1e6).toFixed(4)} MHz` : '—';
+    srcDisplay.textContent = clipNow.src ? `SRC ${clipNow.src}` : 'SRC —';
+    srcDisplay.classList.remove('nameable');
+    nacDisplay.textContent = 'DMR · just ended';
+  }
+
   // Frequency
-  if (s.du_freq || s.freq) {
+  if (!showClip && (s.du_freq || s.freq)) {
     const hz = s.du_freq || s.freq;
     const mhz = (hz / 1e6).toFixed(4);
     freqDisplay.textContent = `${mhz} MHz`;
   }
 
   // Source unit (tap it to give the unit a name)
-  if (s.src_addr || s.source) {
+  if (!showClip && (s.src_addr || s.source)) {
     const src = s.src_addr || s.source;
     const srcTag = s.src_tag || unitTags.get(Number(src)) || '';
     srcDisplay.textContent = `SRC ${src}${srcTag ? ` (${srcTag})` : ''}`;
@@ -389,7 +417,7 @@ function updateStatus(s) {
   }
 
   // NAC
-  if (s.du_nac !== undefined) {
+  if (!showClip && s.du_nac !== undefined) {
     nacDisplay.textContent = `NAC 0x${s.du_nac.toString(16).toUpperCase().padStart(3, '0')}`;
   }
 

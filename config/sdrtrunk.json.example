@@ -1,0 +1,36 @@
+{
+  "enabled": false,
+  "serial": "",
+  "systems": [
+    {
+      "name": "American Airlines",
+      "site": "PHX Airport",
+      "type": "capacity_plus",
+      "rr_sid": 13760,
+      "frequencies_mhz": [855.9875, 856.2375, 857.2375, 857.7625],
+      "talkgroups": [
+        {"tgid": 103, "tag": "AA Ops 103"},
+        {"tgid": 110, "tag": "AA Ops 110"},
+        {"tgid": 112, "tag": "AA Ops 112"},
+        {"tgid": 113, "tag": "AA Ops 113"},
+        {"tgid": 114, "tag": "AA Ops 114"},
+        {"tgid": 115, "tag": "AA Ops 115"},
+        {"tgid": 116, "tag": "AA Ops 116"},
+        {"tgid": 118, "tag": "AA Ops 118"},
+        {"tgid": 125, "tag": "AA Ops 125"},
+        {"tgid": 126, "tag": "AA Ops 126"},
+        {"tgid": 127, "tag": "AA Ops 127"},
+        {"tgid": 128, "tag": "AA Ops 128"},
+        {"tgid": 129, "tag": "AA Ops 129"},
+        {"tgid": 134, "tag": "AA Ops 134"},
+        {"tgid": 138, "tag": "AA Ops 138"},
+        {"tgid": 139, "tag": "AA Ops 139"},
+        {"tgid": 140, "tag": "AA Ops 140"},
+        {"tgid": 141, "tag": "AA Ops 141"},
+        {"tgid": 143, "tag": "AA Ops 143"},
+        {"tgid": 150, "tag": "AA Ops 150"},
+        {"tgid": 157, "tag": "AA Ops 157"}
+      ]
+    }
+  ]
+}

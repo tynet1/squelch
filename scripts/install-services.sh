@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Write op25.service, op25-web.service, the USB reset helper and the sudoers
+# Write op25.service, op25-web.service, squelch-sdrtrunk.service, the USB reset helper and the sudoers
 # rule. Shared by install.sh and update.sh so both write the same units.
 # Usage: scripts/install-services.sh   (run as the user Squelch runs as)
 set -e
@@ -70,13 +70,47 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
+# SDRTrunk (DMR systems, see server/sdrtrunk.py) on a dongle of its own. The
+# unit is always installed; ExecCondition skips it until it is turned on and
+# given a dongle (Status → SDRTrunk), so it costs nothing until then.
+SDRTRUNK_DIR="${SQUELCH_SDRTRUNK_DIR:-$SCRIPT_DIR/sdrtrunk}"
+sudo tee /etc/systemd/system/squelch-sdrtrunk.service > /dev/null <<EOF
+[Unit]
+Description=Squelch — SDRTrunk DMR decoder (headless)
+After=network.target op25.service op25-web.service
+Wants=op25-web.service
+
+[Service]
+Type=simple
+User=$CURRENT_USER
+WorkingDirectory=$SCRIPT_DIR
+Environment=SQUELCH_CONFIG_DIR=$SCRIPT_DIR/config
+Environment=SQUELCH_PORT=8888
+Environment=SQUELCH_SDRTRUNK_DIR=$SDRTRUNK_DIR
+EnvironmentFile=-$SCRIPT_DIR/squelch.env
+# No window; SDRTrunk keeps its playlist, logs and settings under home/SDRTrunk.
+Environment="JAVA_OPTS=-Djava.awt.headless=true -Duser.home=$SDRTRUNK_DIR/home"
+# Skip (not fail) while SDRTrunk is off or has no dongle of its own.
+ExecCondition=$SCRIPT_DIR/venv/bin/python -m server.sdrtrunk check
+# Rebuild SDRTrunk's playlist and tuner list from config/sdrtrunk.json.
+ExecStartPre=$SCRIPT_DIR/venv/bin/python -m server.sdrtrunk write
+ExecStart=$SDRTRUNK_DIR/app/bin/sdr-trunk
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 # Secrets on disk: squelch.env holds the LAN password; config/ holds
 # squelch.db and backups/ (ntfy token). Only the Squelch user needs them.
 [ -f "$SCRIPT_DIR/squelch.env" ] && chmod 600 "$SCRIPT_DIR/squelch.env"
 [ -d "$SCRIPT_DIR/config" ] && chmod 700 "$SCRIPT_DIR/config"
 
 sudo systemctl daemon-reload
-sudo systemctl enable op25.service op25-web.service
+sudo systemctl enable op25.service op25-web.service squelch-sdrtrunk.service
 
 # ── USB reset helper (used by the watchdog when the dongle wedges) ────────────
 sudo install -o root -g root -m 0755 "$SCRIPT_DIR/scripts/squelch-usb-reset" /usr/local/sbin/squelch-usb-reset
@@ -93,6 +127,9 @@ $CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL restart op25-web
 $CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL stop op25
 $CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL start op25
 $CURRENT_USER ALL=(ALL) NOPASSWD: /usr/local/sbin/squelch-usb-reset
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL restart squelch-sdrtrunk
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL stop squelch-sdrtrunk
+$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL start squelch-sdrtrunk
 EOF
 sudo chmod 440 "$SUDOERS_FILE"
 # Validate the sudoers file before leaving it in place

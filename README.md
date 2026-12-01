@@ -42,6 +42,16 @@ With a single dongle, OP25 leaves the control channel whenever it follows a call
 
 Settings live in `config/sdr.json` (see `config/sdr.json.example`). On every start, `op25.service` regenerates `config/op25.json` from `trunk.tsv` and `sdr.json` (`python -m server.op25_config --print` shows it) and runs boatbod's `multi_rx.py`. The pinning is done by `op25_ext/squelch_tk_p25.py`, a thin wrapper around upstream `tk_p25.py`.
 
+
+### DMR systems with SDRTrunk (third dongle)
+
+OP25 can't follow DMR Capacity Plus, so Squelch runs [SDRTrunk](https://github.com/DSheirer/sdrtrunk) headless next to it, on a dongle of its own. SDRTrunk follows every call on the system at once (all repeaters have to fit inside about 2.2 MHz), and hands each finished call to Squelch, which logs it in **Calls** like a P25 call and plays it in **Monitor** once P25 is quiet. DMR calls in Monitor are a few seconds behind live, because SDRTrunk sends a call when it ends; a live P25 call always cuts a DMR replay off.
+
+1. Plug in the third dongle and give it its own serial (`rtl_eeprom -d <index> -s SDRTRUNK`, then replug). OP25's dongles must be picked by serial too (Dongle setup above), or OP25 might grab SDRTrunk's.
+2. `./update.sh` (or `install.sh`) downloads the pinned SDRTrunk release (about 130 MB, checksum-verified) into `sdrtrunk/` and installs `squelch-sdrtrunk.service`. It stays off until step 3.
+3. **Status → DMR (SDRTrunk) → SDRTrunk setup**: pick the dongle, tick **Run SDRTrunk**, **Save & restart SDRTrunk**. The card turns green once SDRTrunk checks in (about 20 seconds).
+
+Systems live in `config/sdrtrunk.json`, created from `config/sdrtrunk.json.example` (American Airlines at Sky Harbor, RadioReference system 13760: four repeaters, 21 talkgroups). On every start the service rebuilds SDRTrunk's playlist and its tuner list from that file (`python -m server.sdrtrunk write`), disabling every dongle except SDRTrunk's. SDRTrunk's own logs are in `sdrtrunk/home/SDRTrunk/logs/`; `journalctl -u squelch-sdrtrunk -f` shows them too. Mute, lockout and alert lists apply to DMR talkgroups by number, so a DMR talkgroup and a P25 talkgroup with the same number share them.
 ---
 
 ## Install
