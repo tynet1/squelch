@@ -28,6 +28,7 @@ from . import backup
 from .calls import CallLog
 from . import alerts
 from .security import RequestGuard
+from .signal_quality import SignalMeter
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
@@ -105,13 +106,22 @@ async def _fetch_op25_status():
         return await op25_client.fetch_update(client, OP25_URL)
 
 
+# Decode-quality meter (signal_quality.py), fed by every status fetch.
+signal_meter = SignalMeter()
+SIGNAL_SAMPLE_EVERY = 5.0   # keep the history going with nobody watching
+
+
 # Radio unit names (units table), kept in memory for the 1 s status poll.
 _unit_tags: dict[int, str] = store.unit_tags()
 
 
 async def _get_status(client: httpx.AsyncClient, timeout: float = 3.0) -> Optional[dict]:
     """OP25 status in the Monitor tab's shape, or None if OP25 is unreachable."""
-    status = op25_client.normalize_update(await op25_client.fetch_update(client, OP25_URL, timeout))
+    update = await op25_client.fetch_update(client, OP25_URL, timeout)
+    signal_meter.update(update)
+    status = op25_client.normalize_update(update)
+    if status is not None:
+        status["signal"] = signal_meter.current
     if status and status.get("src_addr") and not status.get("src_tag"):
         # OP25 only reads its unit names at start; ours apply at once.
         status["src_tag"] = _unit_tags.get(int(status["src_addr"]), "")
@@ -221,15 +231,19 @@ async def _poll_status():
     """
     Poll OP25 status every second. Pushes it to connected WebSocket clients and
     enforces the server-side lockout list, so auto-lockout works with no tab open.
+    With nothing else needing it, still samples every few seconds so the
+    decode-quality history on the Status tab has no holes.
     """
     global _last_tgid, _last_status, _last_status_at
+    last_poll = 0.0
     async with httpx.AsyncClient() as client:
         while True:
             muting = audio_hub.listeners and tg_lists.count("mute")
             _poll_now.clear()
             if (ws_clients or tg_lists.count("lockout") or muting or call_log.enabled
-                    or (tg_lists.count("alert") and notifier.url)):
-                sent_at = time.monotonic()
+                    or (tg_lists.count("alert") and notifier.url)
+                    or time.monotonic() - last_poll >= SIGNAL_SAMPLE_EVERY):
+                sent_at = last_poll = time.monotonic()
                 status = await _get_status(client, timeout=2.0)
                 _last_status = status
 
@@ -254,6 +268,12 @@ async def _poll_status():
 
 
 # ── OP25 API proxy ────────────────────────────────────────────────────────────
+
+@app.get("/api/signal")
+async def get_signal():
+    """Decode-quality reading plus the last hour of history (Status tab)."""
+    return signal_meter.snapshot()
+
 
 @app.get("/api/status")
 async def get_status():

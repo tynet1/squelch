@@ -212,10 +212,14 @@
         <span class="meta-item" id="src-display">SRC —</span>
         <span class="meta-item" id="nac-display">NAC —</span>
       </div>
-      <div class="rssi-bar-container">
-        <div class="rssi-bar" id="rssi-bar"></div>
+      <div class="sig-meter" id="sig-meter" data-level="none"
+           title="How well OP25 is decoding the control channel">
+        <span class="sig-dot"></span>
+        <div class="rssi-bar-container sig-bar-container">
+          <div class="rssi-bar sig-bar" id="sig-bar"></div>
+        </div>
       </div>
-      <div class="rssi-label" id="rssi-label">RSSI —</div>
+      <div class="rssi-label" id="sig-label">Decode —</div>
     </section>
 
     <!-- Audio Player -->
@@ -294,6 +298,24 @@
             <ul class="wd-history" id="wd-history"></ul>
           </div>
           <button class="restart-btn" id="wd-retry">Recover now</button>
+        </div>
+      </div>
+
+      <!-- Signal (control-channel decode quality) -->
+      <div class="section-header">SIGNAL</div>
+      <div class="status-cards">
+        <div class="svc-card sig-card" id="sig-card" data-level="none">
+          <div class="sig-card-main">
+            <div class="svc-info">
+              <span class="svc-dot sig-card-dot"></span>
+              <span class="svc-name">decode</span>
+              <span class="svc-state" id="sig-state">—</span>
+            </div>
+            <div class="wd-card-detail" id="sig-detail"></div>
+            <svg class="sig-graph" id="sig-graph" viewBox="0 0 360 80" preserveAspectRatio="none"
+                 role="img" aria-label="Control channel decode rate, last hour"></svg>
+            <div class="sig-axis"><span id="sig-axis-start">1 h ago</span><span>now</span></div>
+          </div>
         </div>
       </div>
 
