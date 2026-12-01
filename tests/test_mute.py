@@ -93,3 +93,27 @@ def test_main_mute_gate(monkeypatch):
     assert main._mute_gate(5.0) is False
     monkeypatch.setattr(main.tg_lists, "count", lambda kind: 0)
     assert main._mute_gate(11.0) is False    # nothing muted: never hold audio
+
+
+def test_next_call_does_not_inherit_mute():
+    """Review round 3: muted TG 100 then TG 200 must not log TG 200 as muted."""
+    answers = {"v": True}
+    hub = AudioHub(mute_gate=lambda start: answers["v"])
+    gate, w = _CallGate(hub), FakeWriter()
+
+    async def go():
+        gate.begin(audio.time.monotonic())
+        await gate.frame(w, FRAME)
+        assert hub.muted_now is True
+        gate.end()                           # OP25's end-of-call flag
+        assert hub.muted_now is False
+        answers["v"] = None                  # next call: status not in yet
+        gate.begin(audio.time.monotonic())
+        assert hub.muted_now is False
+        await gate.frame(w, FRAME)           # held, still not muted
+        assert hub.muted_now is False
+        answers["v"] = False
+        await gate.frame(w, FRAME)
+    run(go())
+    assert hub.muted_now is False
+    assert w.out == [SILENT, FRAME, FRAME]

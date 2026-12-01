@@ -180,6 +180,9 @@ def test_api(tmp_path, monkeypatch):
             [row] = c.get("/api/calls").json()
             assert row["id"] == cid
             assert c.get(f"/api/calls/{cid}/audio").content == b"ID3fake"
+            # Safari probes media with a byte range and wants a 206
+            r = c.get(f"/api/calls/{cid}/audio", headers={"Range": "bytes=0-1"})
+            assert r.status_code == 206 and r.content == b"ID"
             assert c.patch(f"/api/calls/{cid}", json={"keep": True}).json()["keep"] == 1
             assert c.put("/api/calls/settings", json={"save_audio": False}).json()["save_audio"] is False
             assert c.delete(f"/api/calls/{cid}").status_code == 200
@@ -217,3 +220,40 @@ def test_stats(tmp_path, monkeypatch):
             assert week["slots"] == 28 and {t["tgid"] for t in week["talkgroups"]} == {100, 200, 300}
     finally:
         importlib.reload(paths)
+
+
+def test_muted_then_unmuted_call_keeps_audio(tmp_path, monkeypatch):
+    """The real gate feeding the real call log: TG 200 after a muted TG 100."""
+    from server.audio import AudioHub, _CallGate
+
+    h = Harness(tmp_path)
+    monkeypatch.setattr(time, "monotonic", lambda: h.now)
+    muted = {100: True, 200: False}
+    hub = AudioHub(mute_gate=lambda start: muted.get((h.info(start) or {}).get("tgid")))
+    h.log.hub = h.hub = hub
+    gate = _CallGate(hub)
+
+    class W:
+        async def write_pcm(self, data):
+            pass
+
+    async def frame():
+        await gate.frame(W(), b"\x01\x02" * 160)
+
+    def call(tg):
+        gate.begin(h.now + 0.5)
+        h.tick()                     # first chunk arrives before the status
+        h.run(frame())
+        h.tick(tg=tg)
+        h.run(frame())
+        h.tick()
+        h.run(frame())
+        gate.end()
+        for _ in range(5):
+            h.tick(voice=False)
+
+    call(100)
+    call(200)
+    calls = {c["tgid"]: c for c in h.store.list_calls()}
+    assert calls[100]["muted"] == 1 and calls[100]["file"] is None
+    assert calls[200]["muted"] == 0 and calls[200]["file"]

@@ -159,7 +159,7 @@ class CallLog:
                 prev, call = call.info, _Call(now)
                 call.info = prev
                 self.current = call
-        if getattr(self.hub, "muted_now", False):
+        if getattr(self.hub, "muted_now", False) is True:
             call.muted = True
         elif chunk:
             call.chunks.append(chunk)
