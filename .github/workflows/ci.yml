@@ -7,6 +7,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,6 +18,7 @@ jobs:
             server/requirements.txt
             requirements-dev.txt
       - name: Install ffmpeg
+        timeout-minutes: 5
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Fetch the pinned OP25 source (for the squelch_tk_p25 tests)
         run: |
