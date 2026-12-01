@@ -211,12 +211,18 @@ def _v5_learned(db: sqlite3.Connection) -> None:
             freq_mhz    REAL NOT NULL,
             power_db    REAL,
             duty        REAL,                                 -- share of sweep passes it was on, 0..1
-            verdict     TEXT NOT NULL DEFAULT '',             -- '' unchecked | p25_cc | not_p25 | undecodable | no_signal
+            verdict     TEXT NOT NULL DEFAULT '',             -- '' unchecked | p25_cc | smartnet_cc | voice | not_p25 | undecodable | no_signal
             lsys_id     INTEGER REFERENCES learned_systems(id) ON DELETE SET NULL,
             created     REAL NOT NULL,
             checked_at  REAL,
             UNIQUE (run_id, freq_mhz)
         )""")
+
+
+def _v6_candidate_detail(db: sqlite3.Connection) -> None:
+    """What a learn-mode check found, in words ("SmartNet system 1A2B, site 3",
+    "voice channel of system BEE00-1A3"). New verdicts: smartnet_cc, voice."""
+    db.execute("ALTER TABLE learn_candidates ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
 
 
 MIGRATIONS = [
@@ -225,6 +231,7 @@ MIGRATIONS = [
     (3, _v3_units),
     (4, _v4_call_emergency),
     (5, _v5_learned),
+    (6, _v6_candidate_detail),
 ]
 
 
@@ -921,11 +928,13 @@ class Store:
                     (run_id, c["freq_mhz"], c.get("power_db"), c.get("duty"), now))
 
     def set_candidate_verdict(self, run_id: str, freq_mhz: float, verdict: str,
-                              lsys_id: Optional[int] = None, now: Optional[float] = None) -> None:
+                              lsys_id: Optional[int] = None, now: Optional[float] = None,
+                              detail: str = "") -> None:
         with self._lock, self._db:
             self._db.execute(
-                "UPDATE learn_candidates SET verdict=?, lsys_id=?, checked_at=? WHERE run_id=? AND freq_mhz=?",
-                (verdict, lsys_id, time.time() if now is None else now, run_id, freq_mhz))
+                "UPDATE learn_candidates SET verdict=?, lsys_id=?, detail=?, checked_at=? "
+                "WHERE run_id=? AND freq_mhz=?",
+                (verdict, lsys_id, detail or "", time.time() if now is None else now, run_id, freq_mhz))
 
     def list_candidates(self, run_id: str) -> list[dict]:
         with self._lock:

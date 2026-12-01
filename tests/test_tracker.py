@@ -17,8 +17,11 @@ WACN, SYSID = 0xBEE00, 0x1A3
 class FakeOP25:
     """Decodes only on `ccs` {Hz: site}; elsewhere messages never move."""
 
-    def __init__(self, ccs, adjacent=None, secondary=()):
+    def __init__(self, ccs, adjacent=None, secondary=(), smartnet=None, voice=("852500000",)):
         self.ccs, self.adjacent, self.secondary = ccs, adjacent or {}, secondary
+        self.smartnet = smartnet or {}      # {Hz: (sysid, site or None, alternates Hz, adjacent)}
+        self.voice = voice
+        self.module = None
         self.t = 0.0
         self.freq = None
         self.launched = []
@@ -27,8 +30,9 @@ class FakeOP25:
 
     async def launch(self, cfg, freq_mhz, workdir):
         self.launched.append((freq_mhz, cfg["channels"][0]["demod_type"], cfg["devices"][0]["args"],
-                              cfg["trunking"]["chans"][0]["nac"], cfg["terminal"]["terminal_type"]))
+                              cfg["trunking"]["chans"][0].get("nac"), cfg["terminal"]["terminal_type"]))
         self.freq = int(round(freq_mhz * 1e6))
+        self.module = cfg["trunking"]["module"]
         return object()
 
     async def stop(self, proc):
@@ -41,6 +45,19 @@ class FakeOP25:
         return self.t
 
     async def fetch(self):
+        if self.module == "tk_smartnet.py":
+            sn = self.smartnet.get(self.freq)
+            if sn is None:
+                return [{"json_type": "trunk_update", "0": {"type": "smartnet", "last_tsbk": 0.0,
+                                                            "top_line": "SmartNet    System ID ----   CC 0"}}]
+            self.tsbk += 1
+            sysid, site, alt, adj = sn
+            line = (f"SmartNet    System ID {sysid:04X}" if site is None
+                    else f"SmartZone   System ID {sysid:04X}  Site {site:02d}")
+            return [{"json_type": "trunk_update", "nac": 0,
+                     "0": {"type": "smartnet", "top_line": line + "   CC 856.0   OSW count 9",
+                           "last_tsbk": self.tsbk, "secondary": list(alt), "adjacent_data": adj,
+                           "frequency_data": {"857237500": {"type": "voice"}}}}]
         site = self.ccs.get(self.freq)
         if site is None:
             return [{"json_type": "trunk_update", "0": {"type": "p25", "wacn": 0, "sysid": 0, "last_tsbk": 5.0}}]
@@ -48,7 +65,8 @@ class FakeOP25:
         sys_ = {"type": "p25", "wacn": WACN, "sysid": SYSID, "nac": 0x293, "rfid": site[0], "stid": site[1],
                 "rxchan": self.freq, "secondary": list(self.secondary), "last_tsbk": self.tsbk,
                 "adjacent_data": self.adjacent,
-                "frequency_data": {"852500000": {"type": "voice", "tgids": ["300", "300"], "srcaddrs": [7, 7]}}}
+                "frequency_data": {v: {"type": "voice", "tgids": ["300", "300"], "srcaddrs": [7, 7]}
+                                   for v in self.voice}}
         return [{"json_type": "trunk_update", "0": sys_},
                 {"json_type": "channel_update", "channels": ["0"],
                  "0": {"name": "Voice", "tag": "Control Channel", "freq": self.freq}}]
@@ -111,8 +129,98 @@ def test_check_rules_out_weak_and_retries_strong_as_c4fm(tmp_path):
     asyncio.run(t(run, run.candidates[0], run.dongles[0]))
     asyncio.run(t(run, run.candidates[1], run.dongles[0]))
     assert [c["verdict"] for c in run.candidates] == ["undecodable", "not_p25"]
-    assert [x[1] for x in op.launched] == ["cqpsk", "fsk4", "cqpsk"]
-    assert op.stopped == 3 and run.systems == []
+    # P25 (and C4FM when strong), then SmartNet: both are in the 800 MHz band
+    assert [x[1] for x in op.launched] == ["cqpsk", "fsk4", "fsk", "cqpsk", "fsk"]
+    assert op.stopped == 5 and run.systems == []
+
+
+def test_700_mhz_candidates_skip_the_smartnet_try(tmp_path):
+    op = FakeOP25({})
+    t = make_tracker(Store(tmp_path / "squelch.db"), op, tmp_path)
+    run = make_run([{"freq_mhz": 772.10625, "margin_db": 12}])
+    asyncio.run(t(run, run.candidates[0], run.dongles[0]))
+    assert run.candidates[0]["verdict"] == "not_p25"
+    assert [x[1] for x in op.launched] == ["cqpsk"]
+
+
+def test_smartnet_config_and_identity():
+    cfg = tr.smartnet_config(856.2375, {"serial": "ABC", "gain": "LNA:30", "ppm": 1})
+    ch = cfg["channels"][0]
+    assert (ch["demod_type"], ch["filter_type"], ch["symbol_rate"], ch["destination"]) == \
+        ("fsk", "fsk2", 3600, "smartnet")
+    assert ch["trunking_sysname"] == cfg["trunking"]["chans"][0]["sysname"]
+    assert cfg["trunking"]["module"] == "tk_smartnet.py"
+    assert cfg["trunking"]["chans"][0] == {
+        "sysname": "Learn", "control_channel_list": "856.2375", "tgid_tags_file": "", "tgid_hold_time": 2.0,
+        "blacklist": "", "whitelist": "", "bandplan": "800_rebanded"}
+    assert cfg["devices"][0]["args"] == "rtl=ABC" and cfg["terminal"]["terminal_type"] == "http:127.0.0.1:8090"
+    obt = tr.smartnet_config(453.5, {"serial": ""})["trunking"]["chans"][0]
+    assert obt["bandplan"] == "OBT" and obt["bp_base"] == 452.5 and obt["bp_base_spacing"] == 0.0125
+    assert [tr.smartnet_bandplan(f) for f in (772.1, 856.0, 937.5, 155.0, 460.0, 600.0)] == \
+        [None, "800_rebanded", "900", "OBT", "OBT", None]
+    assert tr.smartnet_identity({"top_line": "SmartNet    System ID ----   CC 856.0"}) is None
+    assert tr.smartnet_identity({"top_line": "SmartNet    System ID 1A2B   CC 856.0"}) == (0x1A2B, None)
+    assert tr.smartnet_identity({"top_line": "SmartZone   System ID 1A2B  Site 03   CC 1"}) == (0x1A2B, 3)
+
+
+def test_check_finds_a_smartnet_system(tmp_path):
+    store = Store(tmp_path / "squelch.db")
+    op = FakeOP25({}, smartnet={856237500: (0x1A2B, 3, [856437500], {"858962500": {"stid": 7}})})
+    t = make_tracker(store, op, tmp_path)
+    run = make_run([{"freq_mhz": 856.2375, "margin_db": 15}, {"freq_mhz": 856.4375, "margin_db": 14},
+                    {"freq_mhz": 858.9625, "margin_db": 13}, {"freq_mhz": 857.2375, "margin_db": 12}])
+    more = asyncio.run(t(run, run.candidates[0], run.dongles[0]))
+    c = {x["freq_mhz"]: x for x in run.candidates}
+    assert c[856.2375]["verdict"] == "smartnet_cc" and c[856.2375]["detail"] == "SmartZone system 1A2B, site 3"
+    assert c[856.4375]["verdict"] == "smartnet_cc" and "alternate" in c[856.4375]["detail"]
+    assert c[858.9625]["verdict"] == "smartnet_cc" and "site 7" in c[858.9625]["detail"]
+    assert c[857.2375]["verdict"] == "voice" and "SmartZone system 1A2B" in c[857.2375]["detail"]
+    assert more == [] and run.systems == []                  # identified, not learned
+    assert [x[1] for x in op.launched] == ["cqpsk", "fsk"]
+
+
+def test_voice_channels_of_a_found_p25_system(tmp_path):
+    """Phase 2 voice channels are on nearly all the time on a busy system:
+    once its control channel is found they're labelled, not "not P25"."""
+    store = Store(tmp_path / "squelch.db")
+    op = FakeOP25({771106250: (1, 3)}, voice=("772356250", "773856250"))
+    t = make_tracker(store, op, tmp_path)
+    run = make_run([{"freq_mhz": 772.35625, "margin_db": 14}, {"freq_mhz": 771.10625, "margin_db": 18},
+                    {"freq_mhz": 773.85625, "margin_db": 16}, {"freq_mhz": 774.0, "margin_db": 15}])
+    asyncio.run(t(run, run.candidates[0], run.dongles[0]))
+    assert run.candidates[0]["verdict"] == "not_p25"           # checked before the system was found
+    asyncio.run(t(run, run.candidates[1], run.dongles[0]))
+    c = {x["freq_mhz"]: x for x in run.candidates}
+    assert c[772.35625]["verdict"] == "voice" and c[772.35625]["lsys_id"] == run.systems[0]
+    assert c[773.85625]["verdict"] == "voice"                  # not checked at all
+    assert "voice channel of system BEE00-1A3" in c[773.85625]["detail"]
+    assert c[774.0]["verdict"] == ""
+
+
+def test_engine_saves_voice_and_smartnet_verdicts(tmp_path):
+    store = Store(tmp_path / "squelch.db")
+    op = FakeOP25({771106250: (1, 3)}, voice=("773856250",),
+                  smartnet={856237500: (0x1A2B, None, [], {})})
+
+    async def sweep(device, lo, hi, n, **kw):
+        return []
+    t = make_tracker(store, op, tmp_path)
+    engine = Engine(store, sweep=sweep, check=t, sweep_dir=tmp_path / "learn")
+
+    async def fake_sweep_band(run, band, dongle, folder, queue):
+        store.save_candidates(run.id, run.candidates)
+        for c in run.candidates:
+            await queue.put(c)
+    engine._sweep_band = fake_sweep_band
+    run = make_run([{"freq_mhz": 771.10625, "margin_db": 25}, {"freq_mhz": 773.85625, "margin_db": 20},
+                    {"freq_mhz": 856.2375, "margin_db": 15}], deadline=time.time() + 30)
+    engine.check.listen = None
+    asyncio.run(engine(run))
+    rows = {r["freq_mhz"]: (r["verdict"], r["detail"]) for r in store.list_candidates("r1")}
+    assert rows[773.85625][0] == "voice" and "BEE00-1A3" in rows[773.85625][1]
+    assert rows[856.2375] == ("smartnet_cc", "SmartNet system 1A2B")
+    assert rows[771.10625][0] == "p25_cc"
+    assert "1 P25 control channel, 1 SmartNet control channel, 1 voice channel of found systems" in run.message
 
 
 def test_engine_with_tracker_checks_announced_sites(tmp_path):
