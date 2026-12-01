@@ -189,6 +189,9 @@
   <!-- ── MONITOR page ─────────────────────────────────────────────────────── -->
   <main id="page-monitor" class="page active">
 
+    <!-- Left column on wide screens: call, audio, controls -->
+    <div class="monitor-main">
+
     <!-- Current Call -->
     <section class="current-call">
       <div class="tgid-row">
@@ -248,6 +251,8 @@
       <button class="ctrl-btn btn-scan"    id="btn-scan">SCAN</button>
     </section>
 
+    </div>
+
     <!-- Recent Calls -->
     <section class="recent-calls">
       <div class="section-header">RECENT CALLS</div>
@@ -263,128 +268,140 @@
 
     <div class="status-page">
 
-      <!-- Services -->
-      <div class="section-header">SERVICES</div>
-      <div class="status-cards" id="svc-cards">
-        <div class="svc-card" id="svc-op25">
-          <div class="svc-info">
-            <span class="svc-dot"></span>
-            <span class="svc-name">op25</span>
-            <span class="svc-state">—</span>
-          </div>
-          <button class="restart-btn" data-svc="op25">Restart</button>
-        </div>
-        <div class="svc-card" id="svc-op25-web">
-          <div class="svc-info">
-            <span class="svc-dot"></span>
-            <span class="svc-name">op25-web</span>
-            <span class="svc-state">—</span>
-          </div>
-          <button class="restart-btn" data-svc="op25-web">Restart</button>
-        </div>
-      </div>
-
-      <!-- Watchdog -->
-      <div class="section-header">WATCHDOG</div>
-      <div class="status-cards">
-        <div class="svc-card wd-card" id="wd-card">
-          <div class="wd-card-main">
+      <section class="status-block">
+        <!-- Services -->
+        <div class="section-header">SERVICES</div>
+        <div class="status-cards" id="svc-cards">
+          <div class="svc-card" id="svc-op25">
             <div class="svc-info">
-              <span class="svc-dot" id="wd-dot"></span>
-              <span class="svc-name">decode</span>
-              <span class="svc-state" id="wd-state">—</span>
+              <span class="svc-dot"></span>
+              <span class="svc-name">op25</span>
+              <span class="svc-state">—</span>
             </div>
-            <div class="wd-card-detail" id="wd-detail"></div>
-            <ul class="wd-history" id="wd-history"></ul>
+            <button class="restart-btn" data-svc="op25">Restart</button>
           </div>
-          <button class="restart-btn" id="wd-retry">Recover now</button>
-        </div>
-      </div>
-
-      <!-- Signal (control-channel decode quality) -->
-      <div class="section-header">SIGNAL</div>
-      <div class="status-cards">
-        <div class="svc-card sig-card" id="sig-card" data-level="none">
-          <div class="sig-card-main">
+          <div class="svc-card" id="svc-op25-web">
             <div class="svc-info">
-              <span class="svc-dot sig-card-dot"></span>
-              <span class="svc-name">decode</span>
-              <span class="svc-state" id="sig-state">—</span>
+              <span class="svc-dot"></span>
+              <span class="svc-name">op25-web</span>
+              <span class="svc-state">—</span>
             </div>
-            <div class="wd-card-detail" id="sig-detail"></div>
-            <svg class="sig-graph" id="sig-graph" viewBox="0 0 360 80" preserveAspectRatio="none"
-                 role="img" aria-label="Control channel decode rate, last hour"></svg>
-            <div class="sig-axis"><span id="sig-axis-start">1 h ago</span><span>now</span></div>
+            <button class="restart-btn" data-svc="op25-web">Restart</button>
           </div>
         </div>
-      </div>
+      </section>
 
-      <!-- Dependencies -->
-      <div class="section-header">DEPENDENCIES</div>
-      <div class="dep-list" id="dep-list">
-        <div class="dep-item" id="dep-op25api">
-          <span class="dep-icon">—</span>
-          <span class="dep-name">OP25 API</span>
-          <span class="dep-val"></span>
-        </div>
-        <div class="dep-item" id="dep-ffmpeg">
-          <span class="dep-icon">—</span>
-          <span class="dep-name">ffmpeg</span>
-          <span class="dep-val"></span>
-        </div>
-        <div class="dep-item" id="dep-audio">
-          <span class="dep-icon">—</span>
-          <span class="dep-name">Audio feed</span>
-          <span class="dep-val"></span>
-        </div>
-        <div class="dep-item" id="dep-rtlsdr">
-          <span class="dep-icon">—</span>
-          <span class="dep-name">RTL-SDR</span>
-          <span class="dep-val"></span>
-        </div>
-      </div>
-
-      <!-- Receivers (one or two RTL-SDR dongles) -->
-      <div class="section-header">RECEIVERS</div>
-      <div class="rx-system" id="rx-system"></div>
-      <div class="status-cards" id="rx-cards">
-        <div class="call-item-empty">Loading receivers…</div>
-      </div>
-
-      <details class="rx-setup" id="rx-setup">
-        <summary>Dongle setup</summary>
-        <div class="config-section">
-          <label class="config-label">MODE</label>
-          <select id="sdr-mode" class="config-input">
-            <option value="single">One dongle (control + voice share it)</option>
-            <option value="dual">Two dongles (one locked to control channel, one for voice)</option>
-          </select>
-        </div>
-        <div class="config-section">
-          <label class="config-label">CONTROL CHANNEL DONGLE</label>
-          <select id="sdr-control-serial" class="config-input"></select>
-          <div class="config-row-2" style="margin-top:8px">
-            <input id="sdr-control-gain" class="config-input" type="text" placeholder="Gain (LNA:39)" autocorrect="off" autocapitalize="off" />
-            <input id="sdr-control-ppm" class="config-input" type="text" inputmode="decimal" placeholder="PPM (0)" />
+      <section class="status-block">
+        <!-- Watchdog -->
+        <div class="section-header">WATCHDOG</div>
+        <div class="status-cards">
+          <div class="svc-card wd-card" id="wd-card">
+            <div class="wd-card-main">
+              <div class="svc-info">
+                <span class="svc-dot" id="wd-dot"></span>
+                <span class="svc-name">decode</span>
+                <span class="svc-state" id="wd-state">—</span>
+              </div>
+              <div class="wd-card-detail" id="wd-detail"></div>
+              <ul class="wd-history" id="wd-history"></ul>
+            </div>
+            <button class="restart-btn" id="wd-retry">Recover now</button>
           </div>
         </div>
-        <div class="config-section" id="sdr-voice-section">
-          <label class="config-label">VOICE DONGLE</label>
-          <select id="sdr-voice-serial" class="config-input"></select>
-          <div class="config-row-2" style="margin-top:8px">
-            <input id="sdr-voice-gain" class="config-input" type="text" placeholder="Gain (LNA:39)" autocorrect="off" autocapitalize="off" />
-            <input id="sdr-voice-ppm" class="config-input" type="text" inputmode="decimal" placeholder="PPM (0)" />
+      </section>
+
+      <section class="status-block">
+        <!-- Signal (control-channel decode quality) -->
+        <div class="section-header">SIGNAL</div>
+        <div class="status-cards">
+          <div class="svc-card sig-card" id="sig-card" data-level="none">
+            <div class="sig-card-main">
+              <div class="svc-info">
+                <span class="svc-dot sig-card-dot"></span>
+                <span class="svc-name">decode</span>
+                <span class="svc-state" id="sig-state">—</span>
+              </div>
+              <div class="wd-card-detail" id="sig-detail"></div>
+              <svg class="sig-graph" id="sig-graph" viewBox="0 0 360 80" preserveAspectRatio="none"
+                   role="img" aria-label="Control channel decode rate, last hour"></svg>
+              <div class="sig-axis"><span id="sig-axis-start">1 h ago</span><span>now</span></div>
+            </div>
           </div>
         </div>
-        <button class="save-btn" id="sdr-save-btn">Save &amp; restart OP25</button>
-        <div class="save-status" id="sdr-save-status"></div>
-      </details>
+      </section>
 
-      <!-- Recordings -->
-      <div class="section-header">RECORDINGS</div>
-      <ul class="rec-list" id="rec-list">
-        <li class="call-item-empty">No recordings yet</li>
-      </ul>
+      <section class="status-block">
+        <!-- Dependencies -->
+        <div class="section-header">DEPENDENCIES</div>
+        <div class="dep-list" id="dep-list">
+          <div class="dep-item" id="dep-op25api">
+            <span class="dep-icon">—</span>
+            <span class="dep-name">OP25 API</span>
+            <span class="dep-val"></span>
+          </div>
+          <div class="dep-item" id="dep-ffmpeg">
+            <span class="dep-icon">—</span>
+            <span class="dep-name">ffmpeg</span>
+            <span class="dep-val"></span>
+          </div>
+          <div class="dep-item" id="dep-audio">
+            <span class="dep-icon">—</span>
+            <span class="dep-name">Audio feed</span>
+            <span class="dep-val"></span>
+          </div>
+          <div class="dep-item" id="dep-rtlsdr">
+            <span class="dep-icon">—</span>
+            <span class="dep-name">RTL-SDR</span>
+            <span class="dep-val"></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="status-block">
+        <!-- Receivers (one or two RTL-SDR dongles) -->
+        <div class="section-header">RECEIVERS</div>
+        <div class="rx-system" id="rx-system"></div>
+        <div class="status-cards" id="rx-cards">
+          <div class="call-item-empty">Loading receivers…</div>
+        </div>
+
+        <details class="rx-setup" id="rx-setup">
+          <summary>Dongle setup</summary>
+          <div class="config-section">
+            <label class="config-label">MODE</label>
+            <select id="sdr-mode" class="config-input">
+              <option value="single">One dongle (control + voice share it)</option>
+              <option value="dual">Two dongles (one locked to control channel, one for voice)</option>
+            </select>
+          </div>
+          <div class="config-section">
+            <label class="config-label">CONTROL CHANNEL DONGLE</label>
+            <select id="sdr-control-serial" class="config-input"></select>
+            <div class="config-row-2" style="margin-top:8px">
+              <input id="sdr-control-gain" class="config-input" type="text" placeholder="Gain (LNA:39)" autocorrect="off" autocapitalize="off" />
+              <input id="sdr-control-ppm" class="config-input" type="text" inputmode="decimal" placeholder="PPM (0)" />
+            </div>
+          </div>
+          <div class="config-section" id="sdr-voice-section">
+            <label class="config-label">VOICE DONGLE</label>
+            <select id="sdr-voice-serial" class="config-input"></select>
+            <div class="config-row-2" style="margin-top:8px">
+              <input id="sdr-voice-gain" class="config-input" type="text" placeholder="Gain (LNA:39)" autocorrect="off" autocapitalize="off" />
+              <input id="sdr-voice-ppm" class="config-input" type="text" inputmode="decimal" placeholder="PPM (0)" />
+            </div>
+          </div>
+          <button class="save-btn" id="sdr-save-btn">Save &amp; restart OP25</button>
+          <div class="save-status" id="sdr-save-status"></div>
+        </details>
+      </section>
+
+      <section class="status-block">
+        <!-- Recordings -->
+        <div class="section-header">RECORDINGS</div>
+        <ul class="rec-list" id="rec-list">
+          <li class="call-item-empty">No recordings yet</li>
+        </ul>
+      </section>
 
     </div>
   </main>
@@ -445,6 +462,8 @@
   <main id="page-analog" class="page">
     <div class="analog-page">
 
+      <!-- Left column on wide screens: tuner, audio, form -->
+      <div class="an-main">
       <section class="an-tuner">
         <div class="tgid-row">
           <span class="call-badge" id="an-badge">OFF</span>
@@ -508,7 +527,10 @@
         </div>
         <div class="save-status" id="an-status"></div>
       </section>
+      </div>
 
+      <!-- Right column on wide screens: presets, receiver settings -->
+      <div class="an-side">
       <div class="section-header">PRESETS</div>
       <ul class="call-list" id="an-presets">
         <li class="call-item-empty">No saved frequencies</li>
@@ -534,6 +556,7 @@
           <div class="save-status" id="an-settings-status"></div>
         </div>
       </details>
+      </div>
 
     </div>
   </main>
