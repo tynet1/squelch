@@ -26,5 +26,5 @@ jobs:
           git -C op25 checkout -q FETCH_HEAD
       - run: pip install -r server/requirements.txt -r requirements-dev.txt
       - run: python -m pytest -q -rs
-      - run: bash -n install.sh
+      - run: for f in install.sh update.sh scripts/install-services.sh; do bash -n "$f"; done
       - run: for f in web/*.js; do node --check "$f"; done

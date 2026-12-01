@@ -67,6 +67,20 @@ The install script will:
 
 ---
 
+## Update
+
+From the squelch folder on the radio box, as your normal user (not `sudo`):
+
+```bash
+./update.sh
+```
+
+It pulls the latest code (`git pull --ff-only`, and stops if you have local edits), refreshes the Python packages, rewrites the systemd units, sudoers rule and USB reset helper, rebuilds OP25 **only** if the pinned `OP25_REF` changed, then restarts `op25` and `op25-web` and checks both came back. Your config, `squelch.env`, database and recordings are left alone.
+
+If an update adds a database change, the first start copies `config/squelch.db` to `config/squelch.db.bak-v<N>` before changing it. To go back to an older version after that, restore that copy too.
+
+---
+
 ## Configure
 
 Pick a system in the web UI. Squelch writes `config/trunk.tsv` (and a talkgroup tags file) for OP25.
