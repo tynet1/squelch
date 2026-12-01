@@ -64,6 +64,7 @@ BASE_DIR     = Path(os.getenv("SQUELCH_SDRTRUNK_DIR", "").strip() or ROOT / "sdr
 APP_DIR      = BASE_DIR / "app"            # symlink to the unpacked release (install-sdrtrunk.sh)
 HOME_DIR     = BASE_DIR / "home"           # Java user.home: SDRTrunk keeps everything in HOME_DIR/SDRTrunk
 LAUNCHER     = APP_DIR / "bin" / "sdr-trunk"
+JMBE_DIR     = BASE_DIR / "jmbe"           # AMBE codec jar, built on the box by install-sdrtrunk.sh
 UPLOAD_PATH  = "/api/sdrtrunk/call-upload"
 
 TYPES = ("capacity_plus",)
@@ -277,7 +278,8 @@ def tuner_state(existing: Optional[dict], dongles: list, keep_serial: str) -> di
     return state
 
 
-def write_files(cfg: dict, dongles: list, home: Path = HOME_DIR, port: Optional[int] = None) -> list[Path]:
+def write_files(cfg: dict, dongles: list, home: Path = HOME_DIR, port: Optional[int] = None,
+                jmbe: Optional[Path] = None) -> list[Path]:
     root = home / "SDRTrunk"
     playlist = root / "playlist" / "default.xml"
     tuners = root / "configuration" / "tuner_configuration.json"
@@ -289,7 +291,62 @@ def write_files(cfg: dict, dongles: list, home: Path = HOME_DIR, port: Optional[
     except (FileNotFoundError, ValueError):
         existing = None
     _atomic_write(tuners, json.dumps(tuner_state(existing, dongles, cfg["serial"]), indent=2) + "\n")
-    return [playlist, tuners]
+    return [playlist, tuners] + write_java_prefs(home, jmbe if jmbe is not None else jmbe_library())
+
+
+# SDRTrunk keeps some settings in Java Preferences, which live under
+# <user.home>/.java/.userPrefs/<package path>/prefs.xml.
+PREFS_ROOT = Path(".java") / ".userPrefs" / "io" / "github" / "dsheirer"
+JMBE_PREFS = PREFS_ROOT / "preference" / "decoder" / "prefs.xml"         # JmbeLibraryPreference
+JMBE_KEY = "path.jmbe.library.1.0.0"
+VECTOR_PREFS = PREFS_ROOT / "preference" / "calibration" / "prefs.xml"   # VectorCalibrationPreference
+CALIBRATION_PREFS = PREFS_ROOT / "vector" / "calibrate" / "prefs.xml"    # Calibration results
+_PREFS_HEAD = ('<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+               '<!DOCTYPE map SYSTEM "http://java.sun.com/dtd/preferences.dtd">\n')
+
+
+def jmbe_library(jmbe_dir: Optional[Path] = None) -> Optional[Path]:
+    """The newest jmbe-X.Y.Z.jar install-sdrtrunk.sh built, or None."""
+    d = jmbe_dir or JMBE_DIR
+    jars = sorted(d.glob("jmbe-*.jar")) if d.is_dir() else []
+    jars = [j for j in jars if j.stat().st_size > 0]
+    return jars[-1].resolve() if jars else None
+
+
+def read_prefs(path: Path) -> dict:
+    try:
+        root = ET.fromstring(path.read_text())
+    except (FileNotFoundError, ET.ParseError):
+        return {}
+    return {e.get("key"): e.get("value", "") for e in root.iter("entry") if e.get("key")}
+
+
+def write_prefs(path: Path, values: dict) -> None:
+    """Merge values into a Java prefs.xml, keeping what SDRTrunk stored there."""
+    merged = read_prefs(path)
+    merged.update(values)
+    root = ET.Element("map", MAP_XML_VERSION="1.0")
+    for k in sorted(merged):
+        ET.SubElement(root, "entry", key=k, value=str(merged[k]))
+    ET.indent(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(path, _PREFS_HEAD + ET.tostring(root, encoding="unicode") + "\n")
+
+
+def write_java_prefs(home: Path, jmbe: Optional[Path]) -> list[Path]:
+    """Point SDRTrunk at the JMBE jar, and keep it off the uncalibrated vector
+    code: headless SDRTrunk never runs its calibration, and uncalibrated it logs
+    "Unrecognized complex mixer implementation: UNCALIBRATED" twice a second.
+    The plain (scalar) code is what it falls back to anyway. If someone has
+    calibrated by hand, their results and vector setting are left alone."""
+    out = []
+    if jmbe:
+        write_prefs(home / JMBE_PREFS, {JMBE_KEY: str(jmbe)})
+        out.append(home / JMBE_PREFS)
+    if not read_prefs(home / CALIBRATION_PREFS):
+        write_prefs(home / VECTOR_PREFS, {"vector.enabled": "false"})
+        out.append(home / VECTOR_PREFS)
+    return out
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -304,11 +361,20 @@ def installed() -> bool:
     return LAUNCHER.exists()
 
 
-def problems(cfg: dict, dongles: list, op25_serials: list[str]) -> list[str]:
+CODEC_MISSING = ("DMR audio codec missing: SDRTrunk can decode but can't make audio, so no "
+                 "calls reach Squelch. Run ./update.sh on the box to build it.")
+# Worth showing, but SDRTrunk can still start with these.
+NON_BLOCKING = ("OP25 is set", "DMR audio codec missing")
+
+
+def problems(cfg: dict, dongles: list, op25_serials: list[str],
+             jmbe: Optional[Path] = None) -> list[str]:
     """Why SDRTrunk can't run (or shouldn't), in plain words. Empty = good to go."""
     out = []
     if not installed():
         out.append("SDRTrunk isn't installed yet. Run ./update.sh on the box.")
+    elif (jmbe or jmbe_library()) is None:
+        out.append(CODEC_MISSING)
     if not cfg["systems"]:
         out.append("No DMR systems in config/sdrtrunk.json.")
     serial = cfg["serial"]
@@ -504,6 +570,7 @@ async def get_sdrtrunk():
         "config": _public(cfg),
         "config_error": error,
         "installed": installed(),
+        "codec": bool(jmbe_library()),
         "service": await asyncio.to_thread(service_state),
         "problems": ([error] if error else []) + problems(cfg, dongles, op25),
         "dongles": [{"serial": d.serial, "usb": d.sysname,
@@ -531,7 +598,7 @@ async def put_sdrtrunk(body: SdrtrunkUpdate):
     if cfg["enabled"]:
         blocking = problems(cfg, dongles, op25)
         # OP25 on "first dongle" is a warning, not a blocker: SDRTrunk starts after OP25.
-        blocking = [p for p in blocking if not p.startswith("OP25 is set")]
+        blocking = [p for p in blocking if not p.startswith(NON_BLOCKING)]
         if blocking:
             raise HTTPException(400, blocking[0])
     await asyncio.to_thread(save, cfg)
@@ -580,7 +647,7 @@ def main(argv: list[str]) -> int:
         if not cfg["enabled"]:
             print("SDRTrunk is turned off (Status → SDRTrunk).", file=sys.stderr)
             return 1
-        blocking = [p for p in problems(cfg, _dongles(), _op25_serials()) if not p.startswith("OP25 is set")]
+        blocking = [p for p in problems(cfg, _dongles(), _op25_serials()) if not p.startswith(NON_BLOCKING)]
         if blocking:
             print("Not starting SDRTrunk: " + " ".join(blocking), file=sys.stderr)
             return 1

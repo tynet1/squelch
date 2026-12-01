@@ -32,7 +32,8 @@
     const running = data.service === 'active';
     const systems = cfg.systems.map(s => s.name).join(', ') || 'no systems';
     let dot = 'inactive', label = 'Off';
-    if (running && (ing.last_test || ing.last_upload)) { dot = 'active'; label = 'Running, connected to Squelch'; }
+    if (running && data.installed && data.codec === false) { dot = 'warn'; label = 'Running, but no DMR audio codec, so no calls'; }
+    else if (running && (ing.last_test || ing.last_upload)) { dot = 'active'; label = 'Running, connected to Squelch'; }
     else if (running) { dot = 'warn'; label = 'Running, no contact yet (it checks in as it starts, then with each call)'; }
     else if (cfg.enabled) { dot = 'failed'; label = `Not running (${data.service})`; }
     const calls = `${ing.uploads || 0} call${ing.uploads === 1 ? '' : 's'} since Squelch started · last ${ago(ing.last_upload)}`;

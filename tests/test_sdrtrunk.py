@@ -133,12 +133,60 @@ def test_write_files(tmp_path):
 
 def test_problems(monkeypatch):
     monkeypatch.setattr(sdrtrunk, "installed", lambda: True)
+    monkeypatch.setattr(sdrtrunk, "jmbe_library", lambda: Path("/x/jmbe-2.1.1.jar"))
     dongles = [Dongle("1-1", "CC"), Dongle("1-2", "SDR3")]
     assert sdrtrunk.problems(example_cfg(serial="SDR3"), dongles, ["CC"]) == []
     assert "OP25's" in sdrtrunk.problems(example_cfg(serial="CC"), dongles, ["CC"])[0]
     assert "plugged in" in sdrtrunk.problems(example_cfg(serial="NOPE"), dongles, ["CC"])[0]
     assert "Pick the dongle" in sdrtrunk.problems(example_cfg(), dongles, ["CC"])[0]
     assert any("first dongle" in p for p in sdrtrunk.problems(example_cfg(serial="SDR3"), dongles, [""]))
+
+
+
+def test_missing_codec_is_shown_but_does_not_block(monkeypatch):
+    monkeypatch.setattr(sdrtrunk, "installed", lambda: True)
+    monkeypatch.setattr(sdrtrunk, "jmbe_library", lambda: None)
+    found = sdrtrunk.problems(example_cfg(serial="SDR3"), [Dongle("1-2", "SDR3")], ["CC"])
+    assert found == [sdrtrunk.CODEC_MISSING]
+    assert found[0].startswith("DMR audio codec missing")
+    assert found[0].startswith(sdrtrunk.NON_BLOCKING)
+
+
+def test_jmbe_library_picks_newest_built_jar(tmp_path):
+    assert sdrtrunk.jmbe_library(tmp_path / "none") is None
+    (tmp_path / "jmbe-2.1.1.jar").write_bytes(b"x")
+    (tmp_path / "jmbe-2.2.0.jar").write_bytes(b"")          # half-written: ignored
+    assert sdrtrunk.jmbe_library(tmp_path) == (tmp_path / "jmbe-2.1.1.jar").resolve()
+
+
+def test_java_prefs_point_at_jmbe_and_turn_off_uncalibrated_vector(tmp_path):
+    jar = tmp_path / "jmbe-2.1.1.jar"
+    decoder = tmp_path / sdrtrunk.JMBE_PREFS
+    decoder.parent.mkdir(parents=True)
+    decoder.write_text('''<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE map SYSTEM "http://java.sun.com/dtd/preferences.dtd">
+<map MAP_XML_VERSION="1.0"><entry key="alert.jmbe.required" value="false"/></map>''')
+    sdrtrunk.write_java_prefs(tmp_path, jar)
+    text = decoder.read_text()
+    assert text.startswith('<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n<!DOCTYPE map')
+    assert sdrtrunk.read_prefs(decoder) == {"alert.jmbe.required": "false",   # SDRTrunk's own entry kept
+                                            "path.jmbe.library.1.0.0": str(jar)}
+    assert sdrtrunk.read_prefs(tmp_path / sdrtrunk.VECTOR_PREFS) == {"vector.enabled": "false"}
+
+
+def test_java_prefs_leave_a_hand_calibration_alone(tmp_path):
+    cal = tmp_path / sdrtrunk.CALIBRATION_PREFS
+    cal.parent.mkdir(parents=True)
+    cal.write_text('<map MAP_XML_VERSION="1.0"><entry key="MIXER_COMPLEX - V2" value="VECTOR_SIMD_PREFERRED"/></map>')
+    assert sdrtrunk.write_java_prefs(tmp_path, None) == []
+    assert not (tmp_path / sdrtrunk.VECTOR_PREFS).exists()
+    assert not (tmp_path / sdrtrunk.JMBE_PREFS).exists()
+
+
+def test_write_files_includes_java_prefs(tmp_path):
+    jar = tmp_path / "jmbe-2.1.1.jar"
+    paths = sdrtrunk.write_files(example_cfg(serial="SDR3"), [], home=tmp_path, port=8888, jmbe=jar)
+    assert tmp_path / sdrtrunk.JMBE_PREFS in paths and tmp_path / sdrtrunk.VECTOR_PREFS in paths
 
 
 # ── uploads ───────────────────────────────────────────────────────────────────
