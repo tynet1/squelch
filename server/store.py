@@ -536,8 +536,17 @@ class Store:
         row = self._db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
         return dict(row) if row else None
 
+    CALL_SORTS = {
+        "newest":   "started DESC",
+        "oldest":   "started ASC",
+        "longest":  "duration DESC, started DESC",
+        "shortest": "duration ASC, started DESC",
+    }
+
     def list_calls(self, tgid: Optional[int] = None, q: str = "", before: Optional[float] = None,
-                   since: Optional[float] = None, kept: bool = False, limit: int = 50) -> list[dict]:
+                   since: Optional[float] = None, kept: bool = False, limit: int = 50, *,
+                   sort: str = "newest", offset: int = 0, ids: Optional[list[int]] = None,
+                   max_limit: int = 500) -> list[dict]:
         where, args = [], []
         if tgid is not None:
             where.append("tgid=?"); args.append(tgid)
@@ -552,11 +561,43 @@ class Store:
             where.append("started>=?"); args.append(since)
         if kept:
             where.append("keep=1")
+        if ids is not None:
+            ids = [int(i) for i in ids][:max_limit]
+            where.append(f"id IN ({','.join('?' * len(ids)) or 'NULL'})"); args += ids
         sql = "SELECT * FROM calls" + (" WHERE " + " AND ".join(where) if where else "")
-        sql += " ORDER BY started DESC LIMIT ?"
-        args.append(max(1, min(int(limit), 500)))
+        sql += f" ORDER BY {self.CALL_SORTS.get(sort, self.CALL_SORTS['newest'])}, id DESC LIMIT ? OFFSET ?"
+        args += [max(1, min(int(limit), max_limit)), max(0, int(offset))]
         with self._lock:
             return [dict(r) for r in self._db.execute(sql, args)]
+
+    def related_calls(self, call_id: int, n: int = 2, same_tg: bool = True,
+                      window: float = 600) -> Optional[list[dict]]:
+        """The call with up to n calls just before and n just after it, oldest
+        first. Neighbours must start within `window` seconds of the call and,
+        with same_tg, be on its talkgroup. None if the call does not exist."""
+        call = self.get_call(call_id)
+        if not call:
+            return None
+        n = max(0, min(int(n), 10))
+        tg = " AND tgid IS ?" if same_tg else ""
+        t = call["started"]
+        with self._lock:
+            before = self._db.execute(
+                f"SELECT * FROM calls WHERE id<>? AND started<=? AND started>=?{tg} "
+                "ORDER BY started DESC, id DESC LIMIT ?",
+                (call_id, t, t - window, *([call["tgid"]] if same_tg else []), n)).fetchall()
+            after = self._db.execute(
+                f"SELECT * FROM calls WHERE id<>? AND started>? AND started<=?{tg} "
+                "ORDER BY started ASC, id ASC LIMIT ?",
+                (call_id, t, t + window, *([call["tgid"]] if same_tg else []), n)).fetchall()
+        return [dict(r) for r in reversed(before)] + [call] + [dict(r) for r in after]
+
+    def call_talkgroups(self) -> list[dict]:
+        """Talkgroups in the call log, most recently heard first."""
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                """SELECT tgid, MAX(tag) AS tag, COUNT(*) AS calls, MAX(started) AS last
+                   FROM calls WHERE tgid IS NOT NULL GROUP BY tgid ORDER BY last DESC""")]
 
     def set_call_keep(self, call_id: int, keep: bool) -> bool:
         with self._lock, self._db:

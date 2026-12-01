@@ -447,7 +447,25 @@
           autocorrect="off" autocapitalize="off" spellcheck="false" />
         <button class="calls-filter" id="calls-starred" aria-pressed="false" title="Starred only">★</button>
       </div>
-      <button class="calls-chip" id="calls-tg-chip" hidden><span></span> ✕</button>
+      <div class="calls-toolbar calls-toolbar2">
+        <select id="calls-tg" class="calls-select" aria-label="Talkgroup">
+          <option value="">All talkgroups</option>
+        </select>
+        <select id="calls-sort" class="calls-select calls-sort" aria-label="Sort">
+          <option value="newest">Newest first</option>
+          <option value="oldest">Oldest first</option>
+          <option value="longest">Longest first</option>
+          <option value="shortest">Shortest first</option>
+        </select>
+        <details class="calls-export" id="calls-export">
+          <summary class="calls-select" aria-label="Export">Export</summary>
+          <div class="calls-export-menu">
+            <div class="calls-export-note" id="calls-export-note">Exports the calls shown (up to 5,000).</div>
+            <a id="calls-export-zip" download>Audio + list (.zip)</a>
+            <a id="calls-export-csv" download>List only (.csv)</a>
+          </div>
+        </details>
+      </div>
       <div class="groups-meta" id="calls-meta"></div>
       <ul class="tg-list" id="calls-list">
         <li class="call-item-empty">Loading calls…</li>

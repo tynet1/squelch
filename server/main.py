@@ -8,11 +8,11 @@ import subprocess
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import httpx
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -26,7 +26,7 @@ from .lists import KINDS, TalkgroupLists
 from .watchdog import Actions, Watchdog, find_rtl_dongles
 from . import analog
 from . import backup
-from .calls import CallLog
+from .calls import CallLog, EXPORT_MAX, export_csv, export_rows, export_zip
 from . import alerts
 from .security import RequestGuard
 from .signal_quality import SignalMeter
@@ -1283,11 +1283,49 @@ async def unit_delete(rid: int):
 
 # ── Call log ─────────────────────────────────────────────────────────────────
 
+CallSort = Literal["newest", "oldest", "longest", "shortest"]
+
+
 @app.get("/api/calls")
 async def calls_list(tgid: Optional[int] = None, q: str = "", before: Optional[float] = None,
-                     kept: bool = False, limit: int = 50):
-    rows = await asyncio.to_thread(store.list_calls, tgid, q.strip()[:100], before, None, kept, limit)
+                     kept: bool = False, limit: int = 50, sort: CallSort = "newest",
+                     offset: int = 0):
+    rows = await asyncio.to_thread(lambda: store.list_calls(
+        tgid, q.strip()[:100], before, None, kept, limit, sort=sort, offset=offset))
     return rows
+
+
+@app.get("/api/calls/talkgroups")
+async def calls_talkgroups():
+    """Talkgroups in the call log, for the talkgroup picker."""
+    return await asyncio.to_thread(store.call_talkgroups)
+
+
+@app.get("/api/calls/export")
+async def calls_export(tgid: Optional[int] = None, q: str = "", kept: bool = False,
+                       sort: CallSort = "newest", ids: str = "", format: Literal["zip", "csv"] = "zip"):
+    """Download calls as a zip (calls.csv + audio/) or just the CSV. Uses the
+    same filters as the list, or an explicit comma-separated list of ids."""
+    try:
+        id_list = [int(i) for i in ids.split(",") if i.strip()] if ids else None
+    except ValueError:
+        raise HTTPException(400, "Bad call ids")
+
+    def build():
+        calls = store.list_calls(tgid, q.strip()[:100], None, None, kept, EXPORT_MAX,
+                                 sort=sort, ids=id_list, max_limit=EXPORT_MAX)
+        return export_rows(calls, store.unit_tags(), call_log.path_of, audio=format == "zip")
+
+    rows = await asyncio.to_thread(build)
+    if not rows:
+        raise HTTPException(404, "No calls to export")
+    stamp = time.strftime("%Y%m%d-%H%M")
+    label = f"-tg{tgid}" if tgid is not None else ""
+    name = f"squelch-calls-{stamp}{label}.{format}"
+    headers = {"Content-Disposition": f'attachment; filename="{name}"'}
+    if format == "csv":
+        return Response(export_csv(rows), media_type="text/csv; charset=utf-8", headers=headers)
+    return StreamingResponse(export_zip(rows), media_type="application/zip", headers=headers)
 
 
 @app.get("/api/calls/stats")
@@ -1334,11 +1372,24 @@ async def calls_settings_update(body: CallSettings):
     return call_log.status()
 
 
+RELATED_WINDOW = 600     # seconds either side of a call for "related" calls
+
+
 def _call_or_404(call_id: int) -> dict:
     call = store.get_call(call_id)
     if not call:
         raise HTTPException(404, "Call not found")
     return call
+
+
+@app.get("/api/calls/{call_id}/related")
+async def call_related(call_id: int, scope: Literal["tg", "all"] = "tg", n: int = 2):
+    """A call with the calls just before and after it (within 10 minutes):
+    on the same talkgroup, or on any talkgroup."""
+    rows = await asyncio.to_thread(store.related_calls, call_id, n, scope == "tg", RELATED_WINDOW)
+    if rows is None:
+        raise HTTPException(404, "Call not found")
+    return {"scope": scope, "window": RELATED_WINDOW, "calls": rows}
 
 
 @app.get("/api/calls/{call_id}/audio")

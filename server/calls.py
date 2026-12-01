@@ -266,3 +266,108 @@ class CallLog:
             "in_call": self.current is not None,
             "last_error": self.last_error,
         }
+
+
+# ── Export ────────────────────────────────────────────────────────────────────
+EXPORT_MAX = 5000                   # calls per export
+CSV_COLUMNS = ["id", "date", "time", "started_unix", "duration_s", "tgid", "talkgroup",
+               "unit_id", "unit_name", "frequency_mhz", "system", "emergency", "muted",
+               "starred", "audio_file"]
+
+
+def _safe_name(s: str, limit: int = 40) -> str:
+    keep = "".join(c if c.isalnum() or c in "-_" else "-" for c in s.strip())
+    while "--" in keep:
+        keep = keep.replace("--", "-")
+    return keep.strip("-")[:limit]
+
+
+def export_rows(calls: list[dict], unit_tags: dict[int, str],
+                path_of: Callable[[dict], Optional[Path]], audio: bool) -> list[tuple[dict, Optional[Path]]]:
+    """CSV rows (oldest first) and the audio file to pack with each."""
+    out = []
+    for c in sorted(calls, key=lambda c: (c["started"], c["id"])):
+        t = datetime.fromtimestamp(c["started"])
+        src = None
+        if audio and c.get("file"):
+            p = path_of(c)
+            if p and p.is_file():
+                src = p
+        name = ""
+        if src:
+            tag = _safe_name(c.get("tag") or "")
+            name = (f"audio/{t:%Y-%m-%d_%H%M%S}_tg{c.get('tgid') or 0}"
+                    f"{'_' + tag if tag else ''}_{c['id']}.mp3")
+        freq = c.get("freq")
+        out.append(({
+            "id": c["id"], "date": f"{t:%Y-%m-%d}", "time": f"{t:%H:%M:%S}",
+            "started_unix": round(c["started"], 3), "duration_s": c.get("duration") or 0,
+            "tgid": c.get("tgid") if c.get("tgid") is not None else "",
+            "talkgroup": c.get("tag") or "",
+            "unit_id": c.get("src") if c.get("src") is not None else "",
+            "unit_name": unit_tags.get(c.get("src"), "") if c.get("src") else "",
+            "frequency_mhz": f"{freq / 1e6:.5f}" if freq else "",
+            "system": c.get("system") or "", "emergency": c.get("emergency") or 0,
+            "muted": c.get("muted") or 0, "starred": c.get("keep") or 0, "audio_file": name,
+        }, src))
+    return out
+
+
+def _csv_text(rows: list[dict]) -> str:
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, CSV_COLUMNS, lineterminator="\r\n")
+    w.writeheader()
+    for r in rows:
+        # A leading = + - @ would make a spreadsheet run the cell as a formula.
+        w.writerow({k: ("'" + v if isinstance(v, str) and v[:1] and v[0] in "=+-@" else v)
+                    for k, v in r.items()})
+    return buf.getvalue()
+
+
+def export_csv(rows: list[tuple[dict, Optional[Path]]]) -> bytes:
+    return ("﻿" + _csv_text([r for r, _ in rows])).encode()   # BOM: Excel reads UTF-8
+
+
+class _Sink:
+    """Write-only file object for zipfile that hands out what was written."""
+
+    def __init__(self):
+        self.parts: list[bytes] = []
+
+    def write(self, b) -> int:
+        self.parts.append(bytes(b))
+        return len(b)
+
+    def flush(self) -> None:
+        pass
+
+    def take(self) -> bytes:
+        data, self.parts = b"".join(self.parts), []
+        return data
+
+
+def export_zip(rows: list[tuple[dict, Optional[Path]]], chunk: int = 256 * 1024):
+    """Stream a zip of calls.csv and the call audio, without building it in
+    memory or on disk first. MP3 is already compressed, so audio is stored."""
+    import zipfile
+    sink = _Sink()
+    with zipfile.ZipFile(sink, "w", zipfile.ZIP_STORED) as zf:
+        zf.writestr(zipfile.ZipInfo("calls.csv", time.localtime()[:6]),
+                    export_csv(rows), compress_type=zipfile.ZIP_DEFLATED)
+        yield sink.take()
+        for row, src in rows:
+            if not src:
+                continue
+            when = datetime.fromtimestamp(max(row["started_unix"], 315619200))  # zip dates start 1980
+            info = zipfile.ZipInfo(row["audio_file"], when.timetuple()[:6])
+            try:
+                with open(src, "rb") as f, zf.open(info, "w", force_zip64=True) as out:
+                    while data := f.read(chunk):
+                        out.write(data)
+                        yield sink.take()
+            except OSError as e:          # pruned mid-export: skip it
+                log.warning("export: %s", e)
+            yield sink.take()
+    yield sink.take()

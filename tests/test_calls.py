@@ -272,3 +272,96 @@ def test_emergency_call_is_flagged(h):
         h.tick(voice=False)
     calls = {c["tgid"]: c for c in h.store.list_calls()}
     assert calls[100]["emergency"] == 1 and calls[200]["emergency"] == 0
+
+
+def test_sort_and_offset(tmp_path):
+    s = Store(tmp_path / "squelch.db")
+    for i, d in enumerate([5, 30, 1, 12]):
+        s.add_call(started=100 + i, duration=d, tgid=100)
+    assert [c["duration"] for c in s.list_calls(sort="longest")] == [30, 12, 5, 1]
+    assert [c["duration"] for c in s.list_calls(sort="shortest")] == [1, 5, 12, 30]
+    assert [c["started"] for c in s.list_calls(sort="oldest")] == [100, 101, 102, 103]
+    assert [c["duration"] for c in s.list_calls(sort="longest", limit=2, offset=2)] == [5, 1]
+    assert [c["started"] for c in s.list_calls(sort="bogus", limit=1)] == [103]
+
+
+def test_related_calls(tmp_path):
+    s = Store(tmp_path / "squelch.db")
+    ids = {}
+    for t, tg in [(0, 1), (100, 1), (200, 2), (300, 1), (400, 1), (500, 2), (600, 1), (700, 1), (2000, 1)]:
+        ids[t] = s.add_call(started=1000 + t, duration=5, tgid=tg)
+    got = [c["started"] - 1000 for c in s.related_calls(ids[400])]
+    assert got == [100, 300, 400, 600, 700]
+    got = [c["started"] - 1000 for c in s.related_calls(ids[400], same_tg=False)]
+    assert got == [200, 300, 400, 500, 600]
+    # nothing within the window: just the call itself
+    assert [c["id"] for c in s.related_calls(ids[2000])] == [ids[2000]]
+    assert [c["started"] - 1000 for c in s.related_calls(ids[0], n=1)] == [0, 100]
+    assert s.related_calls(9999) is None
+    # unknown talkgroup calls group with each other
+    a = s.add_call(started=5000, tgid=None)
+    b = s.add_call(started=5010, tgid=None)
+    assert [c["id"] for c in s.related_calls(a)] == [a, b]
+
+
+def test_call_talkgroups(tmp_path):
+    s = Store(tmp_path / "squelch.db")
+    s.add_call(started=1, tgid=100, tag="FD")
+    s.add_call(started=3, tgid=200, tag="PD")
+    s.add_call(started=2, tgid=100, tag="FD")
+    s.add_call(started=4, tgid=None)
+    assert [(t["tgid"], t["calls"]) for t in s.call_talkgroups()] == [(200, 1), (100, 2)]
+
+
+def test_export_api(tmp_path, monkeypatch):
+    import csv
+    import importlib
+    import io
+    import zipfile
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("SQUELCH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("SQUELCH_RECORDINGS_DIR", str(tmp_path / "rec"))
+    import server.paths as paths
+    importlib.reload(paths)
+    import server.main as main
+    main = importlib.reload(main)
+    try:
+        with TestClient(main.app) as c:
+            folder = tmp_path / "rec" / "calls" / "2026-11-30"
+            folder.mkdir(parents=True)
+            (folder / "a.mp3").write_bytes(b"ID3aaaa")
+            now = time.time()
+            a = main.store.add_call(started=now - 30, duration=3, tgid=100, tag="FD Dispatch",
+                                    src=7, freq=851.0125e6, file="2026-11-30/a.mp3", size=7)
+            b = main.store.add_call(started=now - 20, duration=9, tgid=100, tag="=cmd()")
+            main.store.add_call(started=now - 10, duration=1, tgid=200, tag="PD")
+            main.store.set_unit(7, "Engine 7")
+
+            assert [t["tgid"] for t in c.get("/api/calls/talkgroups").json()] == [200, 100]
+            assert [r["id"] for r in c.get("/api/calls?sort=longest&limit=1").json()] == [b]
+            assert c.get("/api/calls?sort=nope").status_code == 422
+            rel = c.get(f"/api/calls/{a}/related").json()
+            assert [r["id"] for r in rel["calls"]] == [a, b]
+            assert len(c.get(f"/api/calls/{a}/related?scope=all").json()["calls"]) == 3
+            assert c.get("/api/calls/9999/related").status_code == 404
+
+            r = c.get("/api/calls/export?tgid=100")
+            assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+            assert "squelch-calls-" in r.headers["content-disposition"]
+            z = zipfile.ZipFile(io.BytesIO(r.content))
+            names = z.namelist()
+            assert names[0] == "calls.csv" and len(names) == 2
+            assert z.read(names[1]) == b"ID3aaaa" and "FD-Dispatch" in names[1]
+            rows = list(csv.DictReader(io.StringIO(z.read("calls.csv").decode("utf-8-sig"))))
+            assert [int(x["id"]) for x in rows] == [a, b]
+            assert rows[0]["unit_name"] == "Engine 7" and rows[0]["frequency_mhz"] == "851.01250"
+            assert rows[0]["audio_file"] == names[1] and rows[1]["audio_file"] == ""
+            assert rows[1]["talkgroup"] == "'=cmd()"     # no spreadsheet formulas
+
+            r = c.get(f"/api/calls/export?ids={b}&format=csv")
+            assert r.headers["content-type"].startswith("text/csv")
+            assert len(list(csv.DictReader(io.StringIO(r.content.decode("utf-8-sig"))))) == 1
+            assert c.get("/api/calls/export?tgid=999").status_code == 404
+            assert c.get("/api/calls/export?ids=1,x").status_code == 400
+    finally:
+        importlib.reload(paths)

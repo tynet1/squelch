@@ -183,6 +183,11 @@ Live call display with talkgroup ID, name, frequency, source unit, NAC, and RSSI
 ### Calls tab
 Every call Squelch hears, newest first: time, talkgroup, length and radio unit. Tap ▶ to replay one (it carries on with the next call, like a scanner replay); tap a talkgroup name to show only that talkgroup; search by name, TGID or unit; ☆ stars a call so it's never cleaned up; ✕ deletes it. New calls appear as they end.
 
+- **Talkgroup picker:** every talkgroup in the log, most recently heard first, with its call count. Tapping a name in a row (or in Activity) picks it too.
+- **Sort:** newest, oldest, longest or shortest first. Sorted by length, each row leads with the length and its date. ▶ then carries on down the list.
+- **Related calls (⋯):** opens the two calls before and the two after that call on the same talkgroup, within 10 minutes either side, so you hear the whole exchange. Switch to **All talkgroups** for whatever else was on the air around it. **Play all** plays the group in order; **Export these** downloads just the group.
+- **Export:** downloads the calls the current search, talkgroup and ★ filter show (up to 5,000): **Audio + list** is a zip of `calls.csv` plus an `audio/` folder of MP3s named by date, time, talkgroup and call ID; **List only** is the CSV. The CSV is oldest first, with date, time, length, talkgroup, unit (and its name), frequency, emergency/muted/starred flags and the audio file name. On iPhone/iPad the download lands in Files → Downloads.
+
 **Instant replay:** the ⟲ button on Monitor plays the most recent saved call, like a scanner's replay key. Tap it again to stop. If live audio was on, it comes back when the replay ends.
 
 **Activity** (top of the Calls tab) charts calls per talkgroup per hour over the last 24 hours (or per 6 hours over 7 days), busiest first, with Mute and Lock out buttons right there, to decide what to silence.
