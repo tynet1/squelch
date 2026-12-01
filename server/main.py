@@ -25,6 +25,7 @@ from .lists import KINDS, TalkgroupLists
 from .watchdog import Actions, Watchdog, find_rtl_dongles
 from . import analog
 from . import backup
+from .calls import CallLog
 from .security import RequestGuard
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, WEB_DIR
@@ -77,6 +78,26 @@ audio_hub = AudioHub(AUDIO_SOURCE, stall_timeout=STALL_TIMEOUT,
 # Single active recording, fed from the shared audio hub (limits in recorder.py)
 recorder = Recorder(RECORDINGS_DIR, audio_hub)
 
+
+def _call_info(since: float) -> Optional[dict]:
+    """The current call's details, from a status taken after `since` (monotonic)."""
+    s = _last_status
+    if _last_status_at < since or not isinstance(s, dict):
+        return None
+    tgid = _status_tgid(s)
+    if not tgid:
+        return None
+    return {"tgid": tgid, "tag": s.get("tgid_tag") or "", "system": s.get("rx_sys") or "",
+            "src": s.get("src_addr") or None, "freq": s.get("du_freq") or None}
+
+
+async def _call_logged(row: dict) -> None:
+    await _broadcast(json.dumps({"type": "call", **row}))
+
+
+# Call log: every call, with its audio, cut from the shared stream (calls.py)
+call_log = CallLog(store, audio_hub, RECORDINGS_DIR / "calls", _call_info, _call_logged)
+
 async def _fetch_op25_status():
     """Raw multi_rx update reply for the watchdog (it reads last_tsbk)."""
     async with httpx.AsyncClient() as client:
@@ -120,6 +141,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_poll_status()),
         asyncio.create_task(watchdog.run()),
         asyncio.create_task(backup.daily_loop(store)),
+        asyncio.create_task(call_log.run()),
     ]
     yield
     for task in tasks:
@@ -192,7 +214,7 @@ async def _poll_status():
         while True:
             muting = audio_hub.listeners and tg_lists.count("mute")
             _poll_now.clear()
-            if ws_clients or tg_lists.count("lockout") or muting:
+            if ws_clients or tg_lists.count("lockout") or muting or call_log.enabled:
                 sent_at = time.monotonic()
                 status = await _get_status(client, timeout=2.0)
                 _last_status = status
@@ -205,9 +227,11 @@ async def _poll_status():
                 if ws_clients:
                     await _broadcast(_status_payload(status))
 
-            # Muting needs fresher status; a new call also wakes us at once.
+            # Muting and a call in progress need fresher status; a new call
+            # also wakes us at once.
+            fast = muting or call_log.current is not None
             try:
-                await asyncio.wait_for(_poll_now.wait(), 0.5 if muting else 1.0)
+                await asyncio.wait_for(_poll_now.wait(), 0.5 if fast else 1.0)
             except asyncio.TimeoutError:
                 pass
 
@@ -724,6 +748,7 @@ async def get_services():
         "audio": audio_hub.status(),
         "rtlsdr": rtlsdr,
         "watchdog": watchdog.snapshot(),
+        "call_log": call_log.status(),
         **recorder.status(),
     }
 
@@ -872,6 +897,61 @@ async def backup_restore(request: Request):
         if site and Store.control_channels(site):
             write_op25_config(system, site)
     return {"ok": True, "restored": counts, "created": data.get("created", "")}
+# ── Call log ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/calls")
+async def calls_list(tgid: Optional[int] = None, q: str = "", before: Optional[float] = None,
+                     kept: bool = False, limit: int = 50):
+    rows = await asyncio.to_thread(store.list_calls, tgid, q.strip()[:100], before, None, kept, limit)
+    return rows
+
+
+@app.get("/api/calls/settings")
+async def calls_settings():
+    return call_log.status()
+
+
+class CallSettings(BaseModel):
+    save_audio: bool
+
+
+@app.put("/api/calls/settings")
+async def calls_settings_update(body: CallSettings):
+    call_log.save_audio = body.save_audio
+    return call_log.status()
+
+
+def _call_or_404(call_id: int) -> dict:
+    call = store.get_call(call_id)
+    if not call:
+        raise HTTPException(404, "Call not found")
+    return call
+
+
+@app.get("/api/calls/{call_id}/audio")
+async def call_audio(call_id: int):
+    path = call_log.path_of(_call_or_404(call_id))
+    if not path or not path.exists():
+        raise HTTPException(404, "No audio saved for this call")
+    return FileResponse(path, media_type="audio/mpeg", filename=path.name)
+
+
+class CallUpdate(BaseModel):
+    keep: bool
+
+
+@app.patch("/api/calls/{call_id}")
+async def call_update(call_id: int, body: CallUpdate):
+    if not store.set_call_keep(call_id, body.keep):
+        raise HTTPException(404, "Call not found")
+    return store.get_call(call_id)
+
+
+@app.delete("/api/calls/{call_id}")
+async def call_delete(call_id: int):
+    if not await asyncio.to_thread(call_log.delete, call_id):
+        raise HTTPException(404, "Call not found")
+    return {"ok": True}
 
 
 # ── Static web UI (must be last) ──────────────────────────────────────────────

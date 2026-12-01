@@ -337,6 +337,29 @@
     </div>
   </main>
 
+  <!-- ── CALLS page ───────────────────────────────────────────────────────── -->
+  <main id="page-calls" class="page">
+    <div class="groups-page">
+      <div class="groups-search-wrap calls-toolbar">
+        <input id="calls-search" class="groups-search" type="search"
+          placeholder="Search name, TGID or unit…"
+          autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <button class="calls-filter" id="calls-starred" aria-pressed="false" title="Starred only">★</button>
+      </div>
+      <button class="calls-chip" id="calls-tg-chip" hidden><span></span> ✕</button>
+      <div class="groups-meta" id="calls-meta"></div>
+      <ul class="tg-list" id="calls-list">
+        <li class="call-item-empty">Loading calls…</li>
+      </ul>
+      <button class="calls-more" id="calls-more" hidden>Load older calls</button>
+      <div class="calls-footer">
+        <label class="calls-toggle"><input type="checkbox" id="calls-save-audio" /> Save call audio</label>
+        <div class="config-hint" id="calls-usage"></div>
+      </div>
+      <audio id="calls-player" preload="none"></audio>
+    </div>
+  </main>
+
   <!-- ── GROUPS page ──────────────────────────────────────────────────────── -->
   <main id="page-groups" class="page">
     <div class="groups-page">
@@ -457,6 +480,12 @@
       </svg>
       <span>Monitor</span>
     </button>
+    <button class="nav-tab" data-page="calls">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>
+      </svg>
+      <span>Calls</span>
+    </button>
     <button class="nav-tab" data-page="groups">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
@@ -481,5 +510,6 @@
   <script src="app.js"></script>
   <script src="receivers.js"></script>
   <script src="analog.js"></script>
+  <script src="calls.js"></script>
 </body>
 </html>

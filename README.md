@@ -13,12 +13,13 @@ A headless OP25 P25 trunked radio remote — stream audio, monitor calls, and ma
 - **Mute talkgroups** per-TG, shared by every browser
 - **Auto-lockout** — mark a TG locked out and Squelch fires the OP25 lockout command the instant it goes active, even with no browser open
 - **Self-healing audio** — the player reconnects on its own with backoff, and the server rides out OP25 feed drops
-- **Record calls** server-side to MP3, download or delete from the Status tab
+- **Call log** with per-call audio: search, replay, star the ones to keep (Calls tab)
+- **Record** a stretch of audio server-side to MP3, download or delete from the Status tab
 - **RadioReference import** — sign in with your RadioReference Premium account and import any trunked system by ID: every site, control channel and talkgroup, through RR's official API
 - **Saved systems** — imported and hand-entered systems are kept in a local database, so switching systems or sites is one tap and never needs a re-import
 - **Analog listening** — tune any conventional NBFM / AM / WFM / SSB frequency from the Analog tab, with saved presets
 - **Service dashboard** — live systemd status for `op25` and `op25-web` with one-tap restart buttons
-- **Four-tab UI** optimized for iPad: Monitor · Groups · Analog · Status
+- **Five-tab UI** optimized for iPad: Monitor · Calls · Groups · Analog · Status
 
 ---
 
@@ -178,6 +179,19 @@ Open Squelch in Safari, tap **Share → Add to Home Screen**. It then opens full
 
 ### Monitor tab
 Live call display with talkgroup ID, name, frequency, source unit, NAC, and RSSI bar. Tap the speaker icon to mute the current TG. HOLD / SKIP / LOCKOUT / SCAN controls. Recent calls list — tap any entry to hold it, tap the speaker to mute it.
+
+### Calls tab
+Every call Squelch hears, newest first: time, talkgroup, length and radio unit. Tap ▶ to replay one (it carries on with the next call, like a scanner replay); tap a talkgroup name to show only that talkgroup; search by name, TGID or unit; ☆ stars a call so it's never cleaned up; ✕ deletes it. New calls appear as they end.
+
+Audio is cut per call from the same stream you listen to, so muted talkgroups are logged without audio. Files go to `recordings/calls/<date>/`. Turn **Save call audio** off at the bottom of the tab to keep only the log.
+
+| Env var | Default | |
+|---|---|---|
+| `SQUELCH_CALL_LOG` | `1` | `0` turns the call log off (and stops the server listening to OP25 audio when nobody is) |
+| `SQUELCH_CALLS_KEEP_DAYS` | `30` | calls older than this are forgotten, audio and all (starred calls stay) |
+| `SQUELCH_CALLS_KEEP_MB` | `2000` | past this much call audio, the oldest unstarred audio is deleted (the log line stays) |
+
+Call audio is not written when the disk has less than `SQUELCH_REC_MIN_FREE_MB` free.
 
 ### Groups tab
 Full talkgroup list from OP25, searchable. Per-row mute (🔇) and lockout (⊘) toggles. Active call tracked with a live green dot. Mute and lockout lists are stored on the server, so every device sees the same lists.

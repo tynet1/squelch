@@ -112,8 +112,30 @@ def _v1(db: sqlite3.Connection) -> None:
 # (version, function taking the connection). Append only; never edit or
 # reorder a migration that has shipped. Example for a new column:
 #   (2, lambda db: db.execute("ALTER TABLE talkgroups ADD COLUMN keep INTEGER NOT NULL DEFAULT 0")),
+def _v2_calls(db: sqlite3.Connection) -> None:
+    """Call log: one row per call heard, with its audio file if saved."""
+    db.execute("""
+        CREATE TABLE calls (
+            id         INTEGER PRIMARY KEY,
+            started    REAL NOT NULL,                 -- unix time
+            duration   REAL NOT NULL DEFAULT 0,       -- seconds
+            tgid       INTEGER,                       -- NULL: never learned the talkgroup
+            tag        TEXT NOT NULL DEFAULT '',      -- talkgroup name at the time
+            system     TEXT NOT NULL DEFAULT '',
+            src        INTEGER,                       -- radio unit id
+            freq       REAL,                          -- Hz
+            muted      INTEGER NOT NULL DEFAULT 0,    -- muted while it played (no audio kept)
+            file       TEXT,                          -- path under the calls folder, NULL if none
+            size       INTEGER NOT NULL DEFAULT 0,
+            keep       INTEGER NOT NULL DEFAULT 0     -- starred: never pruned
+        )""")
+    db.execute("CREATE INDEX calls_started ON calls(started)")
+    db.execute("CREATE INDEX calls_tgid ON calls(tgid, started)")
+
+
 MIGRATIONS = [
     (1, _v1),
+    (2, _v2_calls),
 ]
 
 
@@ -408,3 +430,88 @@ class Store:
     @staticmethod
     def voice_channels(site: dict) -> list[float]:
         return [f["freq_mhz"] for f in site["freqs"] if f["use"] not in ("d", "a")]
+
+    # ── call log ──────────────────────────────────────────────────────────────
+    CALL_FIELDS = ("started", "duration", "tgid", "tag", "system", "src", "freq", "muted", "file", "size")
+
+    def add_call(self, **call) -> int:
+        cols = [k for k in self.CALL_FIELDS if k in call]
+        with self._lock, self._db:
+            cur = self._db.execute(
+                f"INSERT INTO calls({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                tuple(call[k] for k in cols))
+        return cur.lastrowid
+
+    def get_call(self, call_id: int) -> Optional[dict]:
+        row = self._db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_calls(self, tgid: Optional[int] = None, q: str = "", before: Optional[float] = None,
+                   since: Optional[float] = None, kept: bool = False, limit: int = 50) -> list[dict]:
+        where, args = [], []
+        if tgid is not None:
+            where.append("tgid=?"); args.append(tgid)
+        if q:
+            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            where.append("(tag LIKE ? ESCAPE '\\' OR CAST(tgid AS TEXT) LIKE ? ESCAPE '\\' "
+                         "OR CAST(src AS TEXT) LIKE ? ESCAPE '\\')")
+            args += [like, like, like]
+        if before is not None:
+            where.append("started<?"); args.append(before)
+        if since is not None:
+            where.append("started>=?"); args.append(since)
+        if kept:
+            where.append("keep=1")
+        sql = "SELECT * FROM calls" + (" WHERE " + " AND ".join(where) if where else "")
+        sql += " ORDER BY started DESC LIMIT ?"
+        args.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            return [dict(r) for r in self._db.execute(sql, args)]
+
+    def set_call_keep(self, call_id: int, keep: bool) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute("UPDATE calls SET keep=? WHERE id=?", (1 if keep else 0, call_id))
+        return cur.rowcount > 0
+
+    def delete_call(self, call_id: int) -> Optional[dict]:
+        with self._lock, self._db:
+            row = self._db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
+            if row:
+                self._db.execute("DELETE FROM calls WHERE id=?", (call_id,))
+        return dict(row) if row else None
+
+    def call_audio_bytes(self) -> int:
+        return self._db.execute("SELECT COALESCE(SUM(size),0) FROM calls WHERE file IS NOT NULL").fetchone()[0]
+
+    def prune_calls(self, older_than: float, keep_bytes: int) -> list[str]:
+        """Forget unstarred calls started before older_than, then drop the audio
+        of the oldest unstarred calls until the total is under keep_bytes.
+        Returns the audio files to delete."""
+        files = []
+        with self._lock, self._db:
+            for r in self._db.execute(
+                    "SELECT file FROM calls WHERE keep=0 AND started<? AND file IS NOT NULL", (older_than,)):
+                files.append(r["file"])
+            self._db.execute("DELETE FROM calls WHERE keep=0 AND started<?", (older_than,))
+            total = self._db.execute(
+                "SELECT COALESCE(SUM(size),0) FROM calls WHERE file IS NOT NULL").fetchone()[0]
+            if total > keep_bytes:
+                for r in self._db.execute(
+                        "SELECT id, file, size FROM calls WHERE keep=0 AND file IS NOT NULL "
+                        "ORDER BY started").fetchall():
+                    if total <= keep_bytes:
+                        break
+                    files.append(r["file"])
+                    total -= r["size"]
+                    self._db.execute("UPDATE calls SET file=NULL, size=0 WHERE id=?", (r["id"],))
+        return files
+
+    def call_stats(self, since: float, bucket: int = 3600) -> list[dict]:
+        """Calls and airtime per talkgroup per time bucket (local hour by default)."""
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                """SELECT tgid, MAX(tag) AS tag,
+                          CAST((started - ?) / ? AS INTEGER) AS bucket,
+                          COUNT(*) AS calls, SUM(duration) AS seconds
+                   FROM calls WHERE started>=? GROUP BY tgid, bucket""",
+                (since, bucket, since))]

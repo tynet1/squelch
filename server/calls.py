@@ -1,0 +1,259 @@
+"""
+Call log with per-call audio.
+
+Listens to the shared audio hub all the time (like a browser that never
+closes) and cuts the MP3 stream into one file per call:
+
+  * A call starts when OP25 sends voice, and ends TAIL seconds after the last
+    voice frame (MP3 encoding lags a little behind the PCM).
+  * Its talkgroup, name, source unit and frequency come from the OP25 status
+    poller, using only status taken after the call started. A talkgroup
+    change with no gap in between closes one call and opens the next.
+  * Muted calls are logged but their audio (silence) is not kept.
+
+Files: $SQUELCH_RECORDINGS_DIR/calls/YYYY-MM-DD/HHMMSS_tg<TGID>_<id>.mp3
+
+Settings (squelch.env):
+  SQUELCH_CALL_LOG=0             turn the call log off entirely
+  SQUELCH_CALLS_KEEP_DAYS=30     forget calls older than this (starred calls stay)
+  SQUELCH_CALLS_KEEP_MB=2000     drop the oldest call audio past this total
+"Save call audio" can be switched off in the UI; calls are then logged
+without audio.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+
+log = logging.getLogger("squelch.calls")
+
+
+def _env_num(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except ValueError:
+        return default
+
+
+ENABLED    = os.getenv("SQUELCH_CALL_LOG", "1") != "0"
+KEEP_DAYS  = _env_num("SQUELCH_CALLS_KEEP_DAYS", 30)
+KEEP_BYTES = int(_env_num("SQUELCH_CALLS_KEEP_MB", 2000) * 1024 * 1024)
+MIN_FREE   = int(_env_num("SQUELCH_REC_MIN_FREE_MB", 500) * 1024 * 1024)
+TAIL       = 2.0           # seconds after the last voice frame before a call is over
+MAX_CALL   = 600.0         # split a call (e.g. a stuck mic) after this long
+MIN_CALL   = 0.5           # ignore blips shorter than this with no talkgroup
+TICK       = 0.5
+PRUNE_EVERY = 600.0
+AUDIO_SETTING = "call_audio"
+
+
+class _Call:
+    def __init__(self, start_mono: float):
+        self.start_mono = start_mono
+        self.started = time.time() - (time.monotonic() - start_mono)
+        self.info: Optional[dict] = None
+        self.chunks: list[bytes] = []
+        self.size = 0
+        self.muted = False
+
+    @property
+    def tgid(self) -> Optional[int]:
+        return self.info.get("tgid") if self.info else None
+
+
+class CallLog:
+    def __init__(self, store, hub, directory: Path,
+                 call_info: Callable[[float], Optional[dict]],
+                 on_call: Optional[Callable[[dict], object]] = None, *,
+                 enabled: bool = ENABLED, keep_days: float = KEEP_DAYS,
+                 keep_bytes: int = KEEP_BYTES, min_free: int = MIN_FREE,
+                 tail: float = TAIL, max_call: float = MAX_CALL,
+                 disk_free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free):
+        """call_info(since_monotonic) returns the current call's details from a
+        status taken after since_monotonic ({tgid, tag, system, src, freq}),
+        or None if there is no such status yet."""
+        self.store = store
+        self.hub = hub
+        self.dir = directory
+        self.call_info = call_info
+        self.on_call = on_call
+        self.enabled = enabled
+        self.keep_days = keep_days
+        self.keep_bytes = keep_bytes
+        self.min_free = min_free
+        self.tail = tail
+        self.max_call = max_call
+        self.disk_free = disk_free
+        self.current: Optional[_Call] = None
+        self.last_error: Optional[str] = None
+        self._last_prune = 0.0
+
+    # ── settings ──────────────────────────────────────────────────────────────
+    @property
+    def save_audio(self) -> bool:
+        return self.store.get_setting(AUDIO_SETTING) != "0"
+
+    @save_audio.setter
+    def save_audio(self, on: bool) -> None:
+        self.store.set_setting(AUDIO_SETTING, "1" if on else "0")
+
+    def path_of(self, call: dict) -> Optional[Path]:
+        if not call.get("file"):
+            return None
+        p = (self.dir / call["file"]).resolve()
+        return p if p.is_relative_to(self.dir.resolve()) else None
+
+    # ── main loop ─────────────────────────────────────────────────────────────
+    async def run(self) -> None:
+        if not self.enabled:
+            return
+        queue = self.hub.subscribe()
+        try:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(queue.get(), TICK)
+                except asyncio.TimeoutError:
+                    chunk = None
+                try:
+                    await self.step(chunk, time.monotonic())
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:          # keep logging whatever happens
+                    self.last_error = str(e)
+                    log.warning("call log: %s", e)
+        finally:
+            self.hub.unsubscribe(queue)
+            if self.current:
+                await self._finish(self.current)
+                self.current = None
+
+    async def step(self, chunk: Optional[bytes], now: float) -> None:
+        last_voice = getattr(self.hub, "last_upstream_byte", None)
+        on_air = last_voice is not None and now - last_voice < self.tail
+        call = self.current
+
+        if call is None:
+            if not on_air:
+                await self._maybe_prune(now)
+                return
+            call = self.current = _Call(last_voice)
+
+        if on_air:
+            info = self.call_info(call.start_mono)
+            if info and info.get("tgid"):
+                if call.tgid and info["tgid"] != call.tgid:
+                    # New talkgroup with no gap: close this call, start the next.
+                    await self._finish(call, end=now)
+                    call = self.current = _Call(now)
+                call.info = info
+            if now - call.start_mono >= self.max_call:
+                # A stuck mic or a long call: split it so files stay manageable.
+                await self._finish(call, end=now)
+                prev, call = call.info, _Call(now)
+                call.info = prev
+                self.current = call
+        if getattr(self.hub, "muted_now", False):
+            call.muted = True
+        elif chunk:
+            call.chunks.append(chunk)
+            call.size += len(chunk)
+
+        if not on_air:
+            self.current = None
+            await self._finish(call)
+
+    async def _finish(self, call: _Call, end: Optional[float] = None) -> None:
+        if end is None:
+            end = getattr(self.hub, "last_upstream_byte", None) or call.start_mono
+        duration = max(0.0, end - call.start_mono)
+        info = call.info or {}
+        if not call.tgid and duration < MIN_CALL:
+            return
+        row = {
+            "started": call.started, "duration": round(duration, 1),
+            "tgid": call.tgid, "tag": info.get("tag") or "", "system": info.get("system") or "",
+            "src": info.get("src"), "freq": info.get("freq"), "muted": 1 if call.muted else 0,
+        }
+        if call.chunks and not call.muted and self.save_audio:
+            try:
+                rel, size = await asyncio.to_thread(self._write, call)
+                row.update(file=rel, size=size)
+            except OSError as e:
+                self.last_error = f"could not save call audio: {e}"
+                log.warning("call log: %s", self.last_error)
+        row["id"] = await asyncio.to_thread(lambda: self.store.add_call(**row))
+        if self.on_call:
+            try:
+                res = self.on_call(row)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                pass
+
+    def _write(self, call: _Call) -> tuple[str, int]:
+        t = datetime.fromtimestamp(call.started)
+        day = t.strftime("%Y-%m-%d")
+        name = f"{t:%H%M%S}_tg{call.tgid or 0}_{int(call.started * 1000) % 100000:05d}.mp3"
+        folder = self.dir / day
+        folder.mkdir(parents=True, exist_ok=True)
+        if self.disk_free(folder) < self.min_free:
+            raise OSError("disk nearly full")
+        data = b"".join(call.chunks)
+        (folder / name).write_bytes(data)
+        return f"{day}/{name}", len(data)
+
+    # ── retention ─────────────────────────────────────────────────────────────
+    async def _maybe_prune(self, now: float) -> None:
+        if now - self._last_prune < PRUNE_EVERY:
+            return
+        self._last_prune = now
+        await asyncio.to_thread(self.prune)
+
+    def prune(self) -> int:
+        cutoff = time.time() - self.keep_days * 86400
+        files = self.store.prune_calls(cutoff, self.keep_bytes)
+        for rel in files:
+            p = self.path_of({"file": rel})
+            if p:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        # Remove day folders left empty.
+        try:
+            for day in self.dir.iterdir():
+                if day.is_dir() and not any(day.iterdir()):
+                    day.rmdir()
+        except OSError:
+            pass
+        return len(files)
+
+    def delete(self, call_id: int) -> bool:
+        row = self.store.delete_call(call_id)
+        if not row:
+            return False
+        p = self.path_of(row)
+        if p:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return True
+
+    def status(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "save_audio": self.save_audio,
+            "keep_days": self.keep_days,
+            "keep_mb": round(self.keep_bytes / 1024 / 1024),
+            "audio_mb": round(self.store.call_audio_bytes() / 1024 / 1024, 1),
+            "in_call": self.current is not None,
+            "last_error": self.last_error,
+        }
