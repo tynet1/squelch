@@ -27,8 +27,15 @@ settled without another check when they were also candidates, and the ones
 the sweep never saw are added to the queue, so neighbouring sites get
 checked too.
 
-This OP25 runs on its own ports (HTTP 8090, audio UDP 23457), so the normal
-status poller and audio hub never see it. Its config goes next to the run's
+This OP25 runs on its own ports (HTTP 8090, audio UDP 23457; settable with
+SQUELCH_LEARN_OP25_PORT and SQUELCH_LEARN_AUDIO_PORT), so the normal status
+poller and audio hub never see it.
+
+A check where that OP25 never started (its port taken, the dongle busy, a
+crash) is not a verdict: the candidate gets "error" with the reason from
+OP25's log and counts as unchecked. If the first checks of a run all fail
+that way the run stops with the reason, instead of labelling every
+candidate. Its config goes next to the run's
 sweep files.
 
 Timing depends on the hardware spike: how long OP25 takes to lock a known
@@ -44,6 +51,7 @@ import logging
 import os
 import re
 import signal
+import socket
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -51,7 +59,7 @@ from typing import Any, Awaitable, Callable, Optional
 import httpx
 
 from . import op25_client, op25_config
-from .learn_mode import LearnRun
+from .learn_mode import LearnAbort, LearnRun
 from .learner import Learner, adjacent_sites, identity, site_of
 from .paths import ROOT
 from .watchdog import extract_progress
@@ -69,8 +77,10 @@ def _env_float(name: str, default: float) -> float:
 LOCK_SECONDS = _env_float("SQUELCH_LEARN_LOCK", 12)       # time to decode a control channel
 HARVEST_SECONDS = _env_float("SQUELCH_LEARN_HARVEST", 45)  # time on a found control channel
 STRONG_DB = 20.0
-HTTP_PORT = 8090
-AUDIO_PORT = 23457
+START_SECONDS = _env_float("SQUELCH_LEARN_START", 20)     # time for OP25 to start answering
+START_FAILURES = 3        # a run stops if its first this many checks all fail to start
+HTTP_PORT = op25_config.env_port("SQUELCH_LEARN_OP25_PORT", 8090)
+AUDIO_PORT = op25_config.env_port("SQUELCH_LEARN_AUDIO_PORT", 23457)
 OP25_APP = Path(os.getenv("SQUELCH_OP25_APP", str(ROOT / "op25" / "op25" / "gr-op25_repeater" / "apps")))
 # Development: a command template run instead of multi_rx, e.g.
 #   python3 scripts/mock_op25.py --http-port {port} --learn-cc {freq_hz} --audio udp://127.0.0.1:{audio}
@@ -199,6 +209,52 @@ async def fetch_update() -> Optional[list]:
         return await op25_client.fetch_update(client, f"http://127.0.0.1:{HTTP_PORT}", timeout=2.0)
 
 
+def port_problem(port: Optional[int] = None) -> Optional[str]:
+    """Why the learn OP25 couldn't open its http terminal, or None. Binding
+    127.0.0.1:N fails if anything holds 0.0.0.0:N, as waitress would."""
+    port = port or HTTP_PORT
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", port))
+    except OSError:
+        return (f"OP25 can't start: port {port} is in use by another program. "
+                "Set SQUELCH_LEARN_OP25_PORT to a free port in squelch.env and restart Squelch.")
+    finally:
+        s.close()
+    return None
+
+
+class NoStart(Exception):
+    """The learn OP25 never answered: it didn't run, so nothing was heard."""
+
+
+def log_tail(path: Path, offset: int = 0) -> str:
+    """The last non-empty line written to `path` after `offset`."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read()[-8192:]
+    except OSError:
+        return ""
+    lines = [ln.strip() for ln in data.decode("utf-8", "replace").splitlines() if ln.strip()]
+    return lines[-1][:300] if lines else ""
+
+
+def start_reason(tail: str, exited: bool) -> str:
+    """Plain words for why OP25 didn't start, from the last line of its log."""
+    low = tail.lower()
+    if "address already in use" in low:
+        why = f"port {HTTP_PORT} is in use (set SQUELCH_LEARN_OP25_PORT in squelch.env)"
+    elif "rtlsdr" in low or "usb_claim_interface" in low or "no supported devices" in low:
+        why = "the dongle is busy or missing"
+    elif exited:
+        why = "it exited"
+    else:
+        why = f"its http terminal on port {HTTP_PORT} never answered"
+    return f"{why}: {tail}" if tail else why
+
+
 def mhz(f: float) -> str:
     return f"{f:.5f}".rstrip("0").rstrip(".")
 
@@ -215,13 +271,15 @@ class Tracker:
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
                  clock: Callable[[], float] = time.monotonic,
                  lock_seconds: float = LOCK_SECONDS, harvest_seconds: float = HARVEST_SECONDS,
-                 sample_rate: Optional[int] = None,
+                 sample_rate: Optional[int] = None, start_seconds: float = START_SECONDS,
                  on_system: Optional[Callable[[LearnRun, int, bool], Awaitable[None]]] = None):
         self.store = store
         self.workdir = workdir
         self.launch, self.stop, self.fetch = launch, stop, fetch
         self.sleep, self.clock = sleep, clock
         self.lock_seconds, self.harvest_seconds = lock_seconds, harvest_seconds
+        self.start_seconds = start_seconds
+        self._starts: tuple[str, int, int] = ("", 0, 0)   # run id, checks that started, that didn't
         self.sample_rate = sample_rate
         self.on_system = on_system
         self.learner = Learner(store, enabled=True)
@@ -236,25 +294,47 @@ class Tracker:
         run.message = f"Checking {mhz(freq)} MHz with OP25."
         run.changed()
         strong = (cand.get("margin_db") or 0) >= STRONG_DB
-        update = await self._try(run, cand, dongle, c4fm=False)
-        if update is None and strong:
-            run.message = f"{mhz(freq)} MHz is strong but didn't decode; trying the C4FM demodulator."
+        try:
+            update = await self._try(run, cand, dongle, c4fm=False)
+            if update is None and strong:
+                run.message = f"{mhz(freq)} MHz is strong but didn't decode; trying the C4FM demodulator."
+                run.changed()
+                update = await self._try(run, cand, dongle, c4fm=True)
+            if update is None and smartnet_bandplan(freq):
+                run.message = f"{mhz(freq)} MHz isn't P25; trying it as a Motorola SmartNet control channel."
+                run.changed()
+                update = await self._try_smartnet(run, cand, dongle)
+        except NoStart as e:
+            # Nobody listened: not a verdict on the frequency.
+            reason = str(e)
+            cand.update(verdict="error", lsys_id=None, detail=f"not checked: OP25 didn't start ({reason})")
+            log.warning("learn: OP25 didn't start for %s MHz: %s", mhz(freq), reason)
+            self._count_start(run, ok=False)
+            _, ok, failed = self._starts
+            if ok == 0 and failed >= START_FAILURES:
+                run.message = f"Stopped: OP25 can't start, so no candidate can be checked. Last reason: {reason}"
+                run.changed()
+                raise LearnAbort(run.message)
             run.changed()
-            update = await self._try(run, cand, dongle, c4fm=True)
-        if update is None and smartnet_bandplan(freq):
-            run.message = f"{mhz(freq)} MHz isn't P25; trying it as a Motorola SmartNet control channel."
-            run.changed()
-            update = await self._try_smartnet(run, cand, dongle)
+            return self.take_pending()
+        self._count_start(run, ok=True)
         if update is None:
             cand["verdict"] = "undecodable" if strong else "not_p25"
         return self.take_pending()
 
+    def _count_start(self, run: LearnRun, ok: bool) -> None:
+        run_id, good, bad = self._starts
+        if run_id != run.id:
+            good = bad = 0
+        self._starts = (run.id, good + ok, bad + (not ok))
+
     async def _try(self, run: LearnRun, cand: dict, dongle: dict, c4fm: bool) -> Optional[list]:
         freq = cand["freq_mhz"]
         rate = self.sample_rate or self._sample_rate()
+        offset = self._log_size(run)
         proc = await self.launch(learn_config(freq, dongle, rate, c4fm), freq, self.workdir(run))
         try:
-            update = await self._wait_for_lock()
+            update = await self._wait_for_lock(proc=proc, run=run, offset=offset)
             if update is None:
                 return None
             await self._harvest(run, cand, update)
@@ -265,9 +345,10 @@ class Tracker:
     async def _try_smartnet(self, run: LearnRun, cand: dict, dongle: dict) -> Optional[list]:
         freq = cand["freq_mhz"]
         rate = self.sample_rate or self._sample_rate()
+        offset = self._log_size(run)
         proc = await self.launch(smartnet_config(freq, dongle, rate), freq, self.workdir(run))
         try:
-            update = await self._wait_for_lock(smartnet=True)
+            update = await self._wait_for_lock(smartnet=True, proc=proc, run=run, offset=offset)
             if update is None:
                 return None
             await self._harvest_smartnet(run, cand, update)
@@ -282,13 +363,36 @@ class Tracker:
         except Exception:
             return 1000000
 
-    async def _wait_for_lock(self, smartnet: bool = False) -> Optional[list]:
+    def _log_path(self, run: LearnRun) -> Path:
+        return Path(self.workdir(run)) / "op25-learn.log"
+
+    def _log_size(self, run: LearnRun) -> int:
+        try:
+            return self._log_path(run).stat().st_size
+        except OSError:
+            return 0
+
+    async def _wait_for_lock(self, smartnet: bool = False, proc: Any = None,
+                             run: Optional[LearnRun] = None, offset: int = 0) -> Optional[list]:
         """The first update showing control channel messages moving and the
-        system's identity, or None after lock_seconds."""
+        system's identity, or None after lock_seconds. Raises NoStart if
+        OP25 exits or its http terminal doesn't answer within start_seconds:
+        then nothing was heard. The lock time counts from the first answer."""
         start = self.clock()
+        answered = False
         baseline = None
-        while self.clock() - start < self.lock_seconds:
+        while True:
+            if not answered:
+                exited = getattr(proc, "returncode", None) is not None
+                if exited or self.clock() - start >= self.start_seconds:
+                    tail = log_tail(self._log_path(run), offset) if run is not None else ""
+                    raise NoStart(start_reason(tail, exited))
+            elif self.clock() - start >= self.lock_seconds:
+                return None
             update = await self.fetch()
+            if update is not None and not answered:
+                answered = True
+                start = self.clock()
             progress = extract_progress(update) if update else None
             if progress is not None:
                 if baseline is None:
@@ -297,7 +401,6 @@ class Tracker:
                                                else identity(op25_client.p25_system(update))):
                     return update
             await self.sleep(0.5)
-        return None
 
     async def _harvest(self, run: LearnRun, cand: dict, update: list) -> None:
         sys_ = op25_client.p25_system(update) or {}

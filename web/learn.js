@@ -170,6 +170,7 @@
     '': 'not checked yet', p25_cc: 'P25 control channel', smartnet_cc: 'Motorola SmartNet control channel',
     voice: 'voice channel', not_p25: 'not P25 or SmartNet',
     undecodable: 'strong but undecodable', no_signal: 'no signal', checking: 'checking…',
+    error: 'not checked (OP25 error)',
   };
   const REASONS = {
     stopped: 'you stopped it', 'time limit': 'it hit the time limit', finished: 'it finished',
@@ -253,7 +254,7 @@
           <span class="call-tg">${esc(VERDICTS[c.verdict || ''] || c.verdict)}</span>
           <span class="call-bits">${c.power_db != null ? `${Number(c.power_db).toFixed(1)} dB` : ''}${c.duty != null ? ` · on ${Math.round(c.duty * 100)}% of passes` : ''}${c.detail ? ' · ' + esc(c.detail) : ''}</span>
         </span>
-        ${!st?.active && ['not_p25', 'undecodable'].includes(c.verdict)
+        ${!st?.active && ['not_p25', 'undecodable', 'error'].includes(c.verdict)
           ? `<button class="tg-action-btn learn-analog" data-freq="${esc(c.freq_mhz)}" title="Listen in analog (NFM)">Listen</button>` : ''}
       </li>`;
 

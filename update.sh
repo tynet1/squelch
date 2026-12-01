@@ -40,6 +40,26 @@ print(db.execute("PRAGMA user_version").fetchone()[0])
 PY
 }
 
+# A KEY=value from squelch.env (quotes stripped), for settings update.sh uses itself.
+env_value() {
+    [ -f "$SCRIPT_DIR/squelch.env" ] || return 0
+    sed -n "s/^[[:space:]]*$1=//p" "$SCRIPT_DIR/squelch.env" | tail -n 1 | sed "s/^[\"']//; s/[\"']\$//"
+}
+
+# pip for the venv. A venv made by uv has no pip: try ensurepip, then uv.
+venv_pip() {
+    local py="$SCRIPT_DIR/venv/bin/python"
+    if "$py" -m pip --version >/dev/null 2>&1; then
+        "$py" -m pip "$@"
+    elif "$py" -m ensurepip --upgrade >/dev/null 2>&1 && "$py" -m pip --version >/dev/null 2>&1; then
+        "$py" -m pip "$@"
+    elif command -v uv >/dev/null 2>&1; then
+        uv pip "$@" --python "$py"
+    else
+        die "The venv has no pip, ensurepip isn't available and uv isn't installed. Install uv or python3-venv, then run update.sh again."
+    fi
+}
+
 op25_ref() { sed -n 's/^OP25_REF="\${OP25_REF:-\([0-9a-f]*\)}"$/\1/p' "$SCRIPT_DIR/install.sh"; }
 
 # ── 1. Pull ───────────────────────────────────────────────────────────────────
@@ -75,7 +95,7 @@ fi
 
 # ── 2. Python packages ────────────────────────────────────────────────────────
 echo -e "${YELLOW}[2/5] Refreshing Python packages...${NC}"
-"$SCRIPT_DIR/venv/bin/pip" install -q -r "$SCRIPT_DIR/server/requirements.txt"
+venv_pip install -q -r "$SCRIPT_DIR/server/requirements.txt"
 
 # ── 3. OP25, only if the pinned version changed ──────────────────────────────
 WANT=$(op25_ref)
@@ -85,9 +105,31 @@ if [ "$HAVE" = "$WANT" ]; then
     echo -e "${YELLOW}[3/5] OP25 is already at ${WANT:0:12}; no rebuild needed.${NC}"
 else
     echo -e "${YELLOW}[3/5] OP25 pin changed (${HAVE:0:12} → ${WANT:0:12}); rebuilding (takes a few minutes)...${NC}"
+    # OP25's build sets CMake policies (CMP0026/CMP0045) to OLD, which CMake 4
+    # removed. CMAKE=/path/to/cmake (3.x), in the environment or squelch.env,
+    # picks the cmake the build uses. Checked before anything is touched.
+    CMAKE=${CMAKE:-$(env_value CMAKE)}
+    CMAKE_PATH=$PATH
+    if [ -n "$CMAKE" ]; then
+        CMAKE=${CMAKE/#\~/$HOME}
+        [ -x "$CMAKE" ] || die "CMAKE=$CMAKE is not an executable. Nothing was changed."
+        CMAKE_PATH="$(cd "$(dirname "$CMAKE")" && pwd):$PATH"
+    else
+        CMAKE=$(command -v cmake || true)
+        [ -n "$CMAKE" ] || die "cmake is not installed (OP25's build needs CMake 3.x). Nothing was changed."
+    fi
+    CMAKE_VER=$("$CMAKE" --version 2>/dev/null | sed -n '1s/.* version \([0-9][0-9.]*\).*/\1/p')
+    if [ "${CMAKE_VER%%.*}" -ge 4 ] 2>/dev/null; then
+        die "$CMAKE is CMake $CMAKE_VER; OP25 needs CMake 3.x (CMake 4 removed policies OP25 uses).
+Nothing was changed. Install CMake 3 somewhere and point update.sh at it, e.g.:
+    python3 -m venv ~/cmake3 && ~/cmake3/bin/pip install 'cmake<4'
+    CMAKE=~/cmake3/bin/cmake ./update.sh --no-pull
+(or put CMAKE=/home/you/cmake3/bin/cmake in squelch.env)"
+    fi
+    echo "  Building with $CMAKE (CMake ${CMAKE_VER:-unknown version})"
     git -C "$OP25_DIR" fetch origin
     git -C "$OP25_DIR" -c advice.detachedHead=false checkout "$WANT"
-    (cd "$OP25_DIR" && sudo ./install.sh)
+    (cd "$OP25_DIR" && sudo env PATH="$CMAKE_PATH" ./install.sh)
 fi
 
 # SDRTrunk for DMR systems: downloads the pinned release once, then no-op.
@@ -111,6 +153,10 @@ for svc in op25 op25-web; do
     state=$(systemctl is-active "$svc" || true)
     if [ "$state" = "active" ]; then
         echo -e "  $svc: ${GREEN}$state${NC}"
+    elif [ "$(systemctl show -p Result --value "$svc" 2>/dev/null)" = "exec-condition" ] \
+         || [ "$(systemctl show -p ConditionResult --value "$svc" 2>/dev/null)" = "no" ]; then
+        # Skipped on purpose by the unit's own condition (e.g. a radio mode that doesn't use it).
+        echo -e "  $svc: ${GREEN}skipped by its start condition (not needed in this mode)${NC}"
     else
         echo -e "  $svc: ${RED}$state${NC}   (see: sudo journalctl -u $svc -n 50)"
         ok=0
