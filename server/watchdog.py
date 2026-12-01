@@ -20,6 +20,10 @@ dongle is fine and the control channel is what's missing (site down, control
 channel moved, signal faded), so it reports "lost control channel" and leaves
 the hardware alone until either decoding returns or the samples stop too.
 
+When the control channel is lost, it first tries control channels learned
+over the air (secondary CCs and adjacent sites, see learner.py) by handing
+OP25 a longer control channel list to hunt through, once per outage.
+
 Dongle presence is read straight from sysfs, so no lsusb is needed.
 """
 
@@ -327,6 +331,10 @@ class Actions:
     usb_reset:     Callable[[Dongle], tuple[bool, str]]  = usb_reset
     sleep:         Callable[[float], Awaitable[None]]    = asyncio.sleep
     clock:         Callable[[], float]                   = time.monotonic
+    # Point OP25 at control channels learned over the air (other sites of the
+    # system, secondary CCs) and restart it. Returns what it tried, or None
+    # when there is nothing to try.
+    try_fallback:  Optional[Callable[[], Awaitable[Optional[str]]]] = None
 
 
 class Watchdog:
@@ -349,6 +357,7 @@ class Watchdog:
         self.last_activity: Optional[tuple] = None      # see extract_rx_activity
         self.last_activity_at: Optional[float] = None
         self.history: list[dict] = []      # recent recovery events
+        self.fallback_tried = False        # learned control channels tried this outage
         self._lock = asyncio.Lock()
 
     # ── public ────────────────────────────────────────────────────────────────
@@ -392,6 +401,7 @@ class Watchdog:
         """Manual retry from the UI: start the ladder over and run it now."""
         async with self._lock:
             self.step = 0
+            self.fallback_tried = False
             self._log("manual_retry", "")
             await self._recover("manual retry")
 
@@ -460,6 +470,7 @@ class Watchdog:
                         self._log("recovered", "")
                     self.step = 0
                     self.settle_until = 0.0
+                self.fallback_tried = False
                 await self._set(OK, "")
                 return
 
@@ -502,7 +513,17 @@ class Watchdog:
         action = self.LADDER[self.step]
         if action == "usb_reset" and self._radio_alive():
             # Samples are flowing, so the dongle isn't stuck: the control
-            # channel is gone. Resetting hardware won't help; keep watching.
+            # channel is gone. Resetting hardware won't help. Try the control
+            # channels learned over the air once, then keep watching.
+            if self.a.try_fallback and not self.fallback_tried:
+                self.fallback_tried = True
+                tried = await self.a.try_fallback()
+                if tried:
+                    self._log("fallback_cc", tried)
+                    await self._set(RECOVERING, f"Lost the control channel. Trying control channels learned "
+                                                f"over the air ({tried}). Waiting for decode.")
+                    self._after_action()
+                    return
             if self.state != LOST_CC:
                 self._log("lost_control", reason)
             await self._set(LOST_CC, "OP25 is running and the dongle is receiving, but there is no control "

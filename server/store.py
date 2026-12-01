@@ -840,3 +840,30 @@ class Store:
     def prune_candidates(self, older_than: float) -> int:
         with self._lock, self._db:
             return self._db.execute("DELETE FROM learn_candidates WHERE created<?", (older_than,)).rowcount
+
+    def learned_sites_for_saved(self, system_id: int) -> list[dict]:
+        """Sites learned for the systems linked to a saved system, newest first."""
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                """SELECT ls.* FROM learned_sites ls JOIN learned_systems l ON l.id=ls.lsys_id
+                   WHERE l.system_id=? ORDER BY ls.rfss, ls.site""", (system_id,))]
+
+    def fallback_control_channels(self, system_id: int, exclude: list[float] = ()) -> list[dict]:
+        """Control channels learned for a saved system that it doesn't list
+        itself: secondaries of decoded sites first, then sites announced as
+        adjacent, most recently heard first. [{"mhz", "rfss", "site", "kind"}]"""
+        out, seen = [], {round(f, 5) for f in exclude}
+        sites = sorted(self.learned_sites_for_saved(system_id),
+                       key=lambda x: (x["source"] != "decoded", -(x["last_seen"] or 0)))
+        for site in sites:
+            freqs = []
+            if site["cc_mhz"]:
+                freqs.append((site["cc_mhz"], "primary"))
+            freqs += [(float(f), "secondary") for f in site["alt_cc"].split(",") if f.strip()]
+            for mhz, kind in freqs:
+                if round(mhz, 5) in seen:
+                    continue
+                seen.add(round(mhz, 5))
+                out.append({"mhz": mhz, "rfss": site["rfss"], "site": site["site"],
+                            "kind": kind, "source": site["source"]})
+        return out

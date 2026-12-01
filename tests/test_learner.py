@@ -194,3 +194,77 @@ def test_links_as_soon_as_a_system_is_activated(tmp_path):
     mine = s.save_manual_system("Mine", [851.0125], "", "", "")
     lr.observe(update(), now=2.0, link_to=mine)      # well inside the once-a-minute refresh
     assert s.get_learned_system(lr.lsys_id)["system_id"] == mine
+
+
+ADJ = {"852012500": {"rfid": 1, "stid": 4, "uplink": 807012500, "table": 0},
+       "853587500": {"rfid": 2, "stid": 1, "uplink": 808587500, "table": 0},
+       "851012500": {"rfid": 1, "stid": 3}}     # our own site, announced back
+
+
+def test_adjacent_sites_saved_without_downgrading_decoded(tmp_path):
+    s = Store(tmp_path / "squelch.db")
+    lr = Learner(s, enabled=True)
+    lr.observe(update(adjacent=ADJ), now=10.0)
+    sites = {(x["rfss"], x["site"]): x for x in s.list_learned_sites(lr.lsys_id)}
+    assert set(sites) == {(1, 3), (1, 4), (2, 1)}
+    assert sites[(1, 3)]["source"] == "decoded"
+    assert (sites[(1, 4)]["source"], sites[(1, 4)]["cc_mhz"], sites[(1, 4)]["last_verified"]) == \
+        ("adjacent", 852.0125, None)
+    # Later, decoding site 1-4 directly, while 1-3 announces it as adjacent again.
+    on_14 = update(rxchan=852012500, secondary=(), adjacent=ADJ)
+    on_14[0]["0"]["stid"] = 4
+    lr.observe(on_14, now=20.0)
+    lr.observe(update(adjacent={"852012500": {"rfid": 1, "stid": 4}}), now=200.0)
+    site = {(x["rfss"], x["site"]): x for x in s.list_learned_sites(lr.lsys_id)}[(1, 4)]
+    assert site["source"] == "decoded" and site["last_verified"] == 20.0
+
+
+def test_fallback_control_channels(tmp_path):
+    s = Store(tmp_path / "squelch.db")
+    mine = s.save_manual_system("Mine", [851.0125], "293", "", "")
+    lr = Learner(s, enabled=True)
+    lr.observe(update(adjacent=ADJ), now=10.0, link_to=mine)
+    fb = s.fallback_control_channels(mine, exclude=[851.0125])
+    assert [(f["mhz"], f["kind"], f["source"]) for f in fb] == [
+        (851.2625, "secondary", "decoded"), (852.0125, "primary", "adjacent"), (853.5875, "primary", "adjacent")]
+    assert s.fallback_control_channels(9999) == []
+
+
+def test_api_fallback_rewrites_trunk(tmp_path, monkeypatch):
+    monkeypatch.setenv("SQUELCH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("OP25_URL", "http://127.0.0.1:9")
+    import server.paths as paths
+    importlib.reload(paths)
+    import server.main as main
+    main = importlib.reload(main)
+    import server.watchdog as wd
+    restarts = []
+
+    async def fake_systemctl(action, unit="op25"):
+        restarts.append(action)
+        return True, ""
+    monkeypatch.setattr(wd, "systemctl", fake_systemctl)
+    try:
+        with TestClient(main.app) as c:
+            import asyncio
+            assert asyncio.run(main._try_fallback_ccs()) is None          # no system yet
+            r = c.post("/api/config", json={"name": "Mine", "control_channels": ["851.0125"], "nac": "293"})
+            sys_id = r.json()["system_id"]
+            assert asyncio.run(main._try_fallback_ccs()) is None          # nothing learned yet
+            main.learner.observe(update(adjacent=ADJ), now=1e9, link_to=sys_id)
+            tried = asyncio.run(main._try_fallback_ccs())
+            assert tried.startswith("851.2625, 852.0125 site 1-4")
+            assert restarts == ["restart"]
+            row = (tmp_path / "trunk.tsv").read_text().splitlines()[1].split("\t")
+            assert row[1] == '"851.0125,851.2625,852.0125,853.5875"'
+            assert row[3] == '"0"'                                         # any NAC: other sites
+            learned = c.get(f"/api/systems/{sys_id}").json()["learned_sites"]
+            assert [(x["rfss"], x["site"]) for x in learned] == [(1, 3), (1, 4), (2, 1)]
+            # Using the system again puts its own list back.
+            c.post(f"/api/systems/{sys_id}/activate", json={})
+            assert (tmp_path / "trunk.tsv").read_text().splitlines()[1].split("\t")[1] == '"851.0125"'
+    finally:
+        monkeypatch.delenv("SQUELCH_CONFIG_DIR")
+        monkeypatch.delenv("OP25_URL")
+        importlib.reload(paths)
+        importlib.reload(main)

@@ -372,3 +372,59 @@ def test_extract_rx_activity():
     upd = [{"json_type": "channel_update", "channels": [0, 1],
             "0": {"error": 12}, "1": {"error": None}}]
     assert extract_rx_activity(upd) == (("0", 12.0),)
+
+
+def test_lost_control_tries_learned_channels_once(box):
+    _multi_rx_box(box)
+    tried = []
+
+    async def fallback():
+        tried.append(1)
+        box.calls.append("fallback")
+        return "852.0125 (site 1-4)"
+
+    wd = make(box)
+    wd.a.try_fallback = fallback
+    run_for(wd, box, 30)
+    box.decoding = False
+    run_for(wd, box, 600)
+    assert box.calls == ["restart", "fallback"]       # once per outage, never a USB reset
+    assert wd.state == "lost_control"
+    assert any(h["event"] == "fallback_cc" for h in wd.history)
+
+    box.decoding = True                                # back (on the fallback, say)
+    run_for(wd, box, 30)
+    assert wd.state == "ok"
+    box.decoding = False                               # a new outage tries again
+    run_for(wd, box, 600)
+    assert box.calls.count("fallback") == 2
+
+
+def test_lost_control_fallback_that_finds_decode(box):
+    _multi_rx_box(box)
+
+    async def fallback():
+        box.decoding = True
+        return "852.0125"
+
+    wd = make(box)
+    wd.a.try_fallback = fallback
+    run_for(wd, box, 30)
+    box.decoding = False
+    run_for(wd, box, 300)
+    assert wd.state == "ok"
+
+
+def test_no_learned_channels_goes_straight_to_lost_control(box):
+    _multi_rx_box(box)
+
+    async def nothing():
+        return None
+
+    wd = make(box)
+    wd.a.try_fallback = nothing
+    run_for(wd, box, 30)
+    box.decoding = False
+    run_for(wd, box, 300)
+    assert wd.state == "lost_control"
+    assert not any(h["event"] == "fallback_cc" for h in wd.history)

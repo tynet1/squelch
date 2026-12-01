@@ -1065,6 +1065,27 @@ async function loadSystems() {
   details.filter(Boolean).forEach(sys => systemsList.appendChild(renderSystem(sys)));
 }
 
+// Sites Squelch heard over the air for this system (server/learner.py): the
+// one OP25 decodes, plus neighbours its control channel announces. The
+// watchdog tries their control channels when the control channel is lost.
+function learnedSitesHtml(sites) {
+  if (!sites || !sites.length) return '';
+  const ago = t => {
+    const m = Math.round((Date.now() / 1000 - t) / 60);
+    return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
+  };
+  const rows = sites.map(x => {
+    const cc = [x.cc_mhz, ...(x.alt_cc ? x.alt_cc.split(',') : [])].filter(Boolean).join(', ');
+    const how = x.source === 'decoded'
+      ? `decoded ${ago(x.last_verified || x.last_seen)}`
+      : `announced by a neighbour ${ago(x.last_seen)}`;
+    return `<li><b>Site ${escHtml(x.rfss)}-${escHtml(x.site)}</b> · ${escHtml(cc)} · ${escHtml(how)}</li>`;
+  }).join('');
+  return `<details class="learned-sites"><summary>Heard over the air: ${sites.length} site${sites.length === 1 ? '' : 's'}</summary>
+    <ul>${rows}</ul>
+    <div class="config-hint">If the control channel is lost, the watchdog tries these before giving up.</div></details>`;
+}
+
 function renderSystem(sys) {
   const li = document.createElement('li');
   li.className = 'system-card' + (sys.active ? ' active' : '');
@@ -1084,6 +1105,7 @@ function renderSystem(sys) {
       ${sys.active ? '<span class="system-badge">IN USE</span>' : ''}
     </div>
     <div class="system-meta">${escHtml(meta)}</div>
+    ${learnedSitesHtml(sys.learned_sites)}
     <div class="system-controls">
       <select class="site-select" aria-label="Site">${options}</select>
       <select class="mod-select" aria-label="Modulation">
