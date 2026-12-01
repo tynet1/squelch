@@ -1621,6 +1621,7 @@ select.calls-select {
 .learn-cands { flex: none; overflow: visible; }
 .learn-cand.v-p25_cc .call-tg, .learn-cand.v-smartnet_cc .call-tg { color: var(--accent); }
 .learn-cand.v-undecodable .call-tg { color: var(--warn); }
+.learn-cand.v-error .call-tg { color: var(--danger); }
 .learn-cand.v-not_p25 .call-tg, .learn-cand.v-no_signal .call-tg, .learn-cand.v-voice .call-tg { color: var(--text-dim); }
 .learn-sys { align-items: flex-start; }
 .learn-sys .call-bits { white-space: normal; }

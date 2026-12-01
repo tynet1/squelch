@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from . import sweeper
-from .learn_mode import BANDS, LearnRun
+from .learn_mode import BANDS, LearnAbort, LearnRun
 from .paths import DATA_DIR
 
 log = logging.getLogger("squelch.learn")
@@ -43,13 +43,18 @@ CheckFn = Callable[[LearnRun, dict, dict], Awaitable[None]]
 def summarize(cands: list[dict]) -> str:
     def n(count: int, word: str) -> str:
         return f"{count} {word}{'s' if count != 1 else ''}"
-    count = {v: sum(1 for c in cands if c.get("verdict") == v) for v in ("p25_cc", "smartnet_cc", "voice")}
+    count = {v: sum(1 for c in cands if c.get("verdict") == v)
+             for v in ("p25_cc", "smartnet_cc", "voice", "error")}
     parts = [n(count["p25_cc"], "P25 control channel")]
     if count["smartnet_cc"]:
         parts.append(n(count["smartnet_cc"], "SmartNet control channel"))
     if count["voice"]:
         parts.append(n(count["voice"], "voice channel") + " of found systems")
-    return f"Checked {len(cands)} candidates: " + ", ".join(parts) + "."
+    text = f"Checked {len(cands) - count['error']} candidates: " + ", ".join(parts) + "."
+    if count["error"]:
+        text += (f" {n(count['error'], 'candidate')} couldn't be checked because OP25 didn't start"
+                 " (see each one for the reason).")
+    return text
 
 
 class Engine:
@@ -165,7 +170,11 @@ class Engine:
                 except Exception:
                     pass
                 continue
-            more = await self.check(run, cand, dongle)
+            try:
+                more = await self.check(run, cand, dongle)
+            except LearnAbort:
+                self._save_verdict(run, cand)
+                raise
             extra.extend(more or [])
             try:
                 if cand.get("source") == "announced":
@@ -181,6 +190,13 @@ class Engine:
             except Exception:
                 log.exception("learn: saving a verdict")
             run.changed()
+
+    def _save_verdict(self, run: LearnRun, cand: dict) -> None:
+        try:
+            self.store.set_candidate_verdict(run.id, cand["freq_mhz"], cand.get("verdict", ""),
+                                             cand.get("lsys_id"), detail=cand.get("detail", ""))
+        except Exception:
+            log.exception("learn: saving a verdict")
 
     def _prune(self) -> None:
         cutoff = time.time() - KEEP_DAYS * 86400

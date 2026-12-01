@@ -77,6 +77,11 @@ class LearnError(RuntimeError):
     pass
 
 
+class LearnAbort(RuntimeError):
+    """Raised by the engine to end a run that can't do anything useful
+    (e.g. its OP25 can't start); the message says why."""
+
+
 @dataclass
 class LearnRun:
     """One learn mode run, as the UI sees it. Engines update it in place and
@@ -126,11 +131,13 @@ async def idle_engine(run: LearnRun) -> None:
 class LearnMode:
     def __init__(self, store, engine: Optional[Engine] = None,
                  on_change: Optional[Callable[[dict], Awaitable[None]]] = None,
-                 analog_busy: Optional[Callable[[], bool]] = None):
+                 analog_busy: Optional[Callable[[], bool]] = None,
+                 preflight: Optional[Callable[[], Optional[str]]] = None):
         self.store = store
         self.engine = engine or idle_engine
         self.on_change = on_change
         self.analog_busy = analog_busy or (lambda: ANALOG_MARKER.exists())
+        self.preflight = preflight      # returns why a run can't start, or None
         self.run: Optional[LearnRun] = None
         self.task: Optional[asyncio.Task] = None
         self.lock = asyncio.Lock()
@@ -177,6 +184,9 @@ class LearnMode:
                 raise LearnError("Learn mode is already running")
             if self.analog_busy():
                 raise LearnError("Stop analog listening first: it is using a dongle")
+            problem = self.preflight() if self.preflight else None
+            if problem:
+                raise LearnError(problem)
             now = time.time()
             run = LearnRun(id=time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4], bands=bands,
                            minutes=minutes, started=now, deadline=now + minutes * SECONDS_PER_MINUTE,
@@ -216,6 +226,10 @@ class LearnMode:
             reason = "stopped"
             await self._finish(run, reason)
             raise
+        except LearnAbort as e:
+            log.warning("learn mode stopped: %s", e)
+            reason = "OP25 couldn't start"
+            run.message = str(e)
         except Exception as e:
             log.exception("learn mode engine")
             reason = f"error: {e}"
