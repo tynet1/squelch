@@ -27,7 +27,8 @@ class Fake:
         self.calls: list[str] = []
         self.cfg = WatchdogConfig(enabled=True, poll_seconds=5, stall_seconds=45,
                                   settle_seconds=60, sdr_json=tmp_path / "sdr.json",
-                                  analog_marker=tmp_path / ".analog_active")
+                                  analog_marker=tmp_path / ".analog_active",
+                                  learn_marker=tmp_path / ".learn_active")
 
     async def fetch_status(self):
         if not self.api_up:
@@ -428,3 +429,20 @@ def test_no_learned_channels_goes_straight_to_lost_control(box):
     run_for(wd, box, 300)
     assert wd.state == "lost_control"
     assert not any(h["event"] == "fallback_cc" for h in wd.history)
+
+
+def test_learn_marker_pauses_watchdog(box):
+    wd = make(box)
+    run_for(wd, box, 30)
+    box.cfg.learn_marker.write_text("")
+    box.decoding = False
+    box.api_up = False
+    run_for(wd, box, 300)
+    assert wd.state == "paused"
+    assert wd.snapshot()["message"] == "Learn mode is using the dongles."
+    assert box.calls == []
+    box.cfg.learn_marker.unlink()
+    box.api_up = True
+    box.decoding = True
+    run_for(wd, box, 30)
+    assert wd.state == "ok"

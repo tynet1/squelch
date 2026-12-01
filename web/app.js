@@ -197,6 +197,10 @@ function connectWS() {
         renderWatchdog(status);
         return;
       }
+      if (status.type === 'learn') {
+        window.onLearnStatus?.(status);
+        return;
+      }
       if (status.type === 'call') {
         window.onCallLogged?.(status);
         return;
@@ -257,7 +261,7 @@ const WD_LABELS = {
   replug_needed: 'replug needed',
   lost_control: 'no control channel',
   op25_stopped: 'OP25 stopped',
-  paused: 'paused for analog',
+  paused: 'paused (analog or learn mode)',
   disabled: 'disabled',
 };
 
@@ -269,6 +273,7 @@ const WD_EVENTS = {
   dongle_back: 'Dongle plugged back in',
   recovered: 'Decoding again',
   lost_control: 'Lost control channel (dongle OK)',
+  fallback_cc: 'Trying learned control channels',
   gave_up: 'Gave up; replug needed',
   manual_retry: 'Manual recovery',
   armed: 'Watching decode',
@@ -282,6 +287,7 @@ function renderWatchdog(wd) {
   // Banner
   const banner = $('wd-banner');
   const show = ['replug_needed', 'stalled', 'recovering', 'lost_control'].includes(wd.state);
+  if (window.learnActive) return renderWatchdogCard(wd);   // learn.js owns the banner meanwhile
   banner.hidden = !show;
   banner.classList.toggle('danger', wd.state === 'replug_needed');
   if (show) {
@@ -289,7 +295,12 @@ function renderWatchdog(wd) {
     $('wd-banner-detail').textContent = wd.detail || '';
     // Retry only makes sense when the dongle is on the bus but recovery gave up.
     $('wd-banner-retry').hidden = !(wd.state === 'replug_needed' && wd.dongle_present);
+    $('learn-banner-stop').hidden = true;
   }
+  renderWatchdogCard(wd);
+}
+
+function renderWatchdogCard(wd) {
 
   // Status tab card
   const dot = $('wd-dot');

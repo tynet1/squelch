@@ -35,3 +35,5 @@ ANALOG_JSON    = CONFIG_DIR / "analog.json"
 UNITS_TSV      = CONFIG_DIR / "squelch_units.tsv"
 # Present only while analog listening has stopped OP25 to borrow its dongle.
 ANALOG_MARKER  = CONFIG_DIR / ".analog_active"
+# Present only while learn mode has stopped OP25 and holds the dongles.
+LEARN_MARKER   = CONFIG_DIR / ".learn_active"

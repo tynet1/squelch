@@ -31,6 +31,7 @@ from . import alerts
 from .security import RequestGuard
 from .signal_quality import SignalMeter
 from .learner import Learner
+from . import learn_mode
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
@@ -196,6 +197,14 @@ async def _try_fallback_ccs() -> Optional[str]:
                      for e in extra[:4]) + (f" +{len(extra) - 4} more" if len(extra) > 4 else "")
 
 
+async def _learn_changed(snapshot: dict):
+    await _broadcast(json.dumps(snapshot))
+
+
+# Learn mode (learn_mode.py): takes the dongles off OP25 to find systems.
+learn = learn_mode.LearnMode(store, on_change=_learn_changed, analog_busy=lambda: analog.tuner.running)
+
+
 watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status, try_fallback=_try_fallback_ccs),
                     on_change=_watchdog_changed)
 
@@ -205,6 +214,7 @@ async def lifespan(app: FastAPI):
     global _poll_now
     _poll_now = asyncio.Event()
     await analog.recover_after_crash()
+    await learn.recover_after_crash()
     tasks = [
         asyncio.create_task(_poll_status()),
         asyncio.create_task(watchdog.run()),
@@ -220,6 +230,7 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
     await recorder.stop("server shutting down")
+    await learn.stop("server shutting down")    # give the dongles back to OP25
     await audio_hub.shutdown()
     await analog.tuner.stop()   # give a borrowed dongle back to OP25
 
@@ -309,8 +320,12 @@ async def _poll_status():
                         await _maybe_auto_lockout(client, _last_tgid)
                         if learner.enabled:
                             rate = (status.get("signal") or {}).get("rate")
-                            await asyncio.to_thread(learner.observe, _last_update, None,
-                                                    _active_system_id(), "passive", rate)
+                            # In learn mode OP25 runs on whatever it found, not
+                            # the saved system: don't tie what it hears to that.
+                            await asyncio.to_thread(
+                                learner.observe, _last_update, None,
+                                None if learn.active else _active_system_id(),
+                                "learn" if learn.active else "passive", rate)
 
                     if ws_clients:
                         await _broadcast(_status_payload(status))
@@ -571,6 +586,7 @@ async def websocket_endpoint(websocket: WebSocket):
         async with httpx.AsyncClient() as client:
             await websocket.send_text(_status_payload(await _get_status(client)))
         await websocket.send_text(json.dumps(watchdog.snapshot()))
+        await websocket.send_text(json.dumps(learn.status()))
 
         while True:
             # Keep socket open; client sends pings
@@ -745,6 +761,31 @@ async def activate_system(system_id: int, body: Activate):
     store.set_setting(ACTIVE_SYSTEM, str(system_id))
     store.set_setting(ACTIVE_SITE, str(site["id"]))
     return {"ok": True, "path": str(path), "system_id": system_id, "site_id": site["id"]}
+
+
+# ── Learn mode ───────────────────────────────────────────────────────────────
+
+class LearnStart(BaseModel):
+    bands: list[str] = [b for b, v in learn_mode.BANDS.items() if v["default"]]
+    minutes: int = learn_mode.DEFAULT_MINUTES
+
+
+@app.get("/api/learn")
+async def learn_status():
+    return learn.status()
+
+
+@app.post("/api/learn/start")
+async def learn_start(body: LearnStart):
+    try:
+        return await learn.start(body.bands, body.minutes)
+    except learn_mode.LearnError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.post("/api/learn/stop")
+async def learn_stop():
+    return await learn.stop("stopped")
 
 
 # ── Learned talkgroups and units (learner.py) ─────────────────────────────────
