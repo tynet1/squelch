@@ -66,6 +66,39 @@ def test_watchdog_alerts_once_per_change(n):
     assert not run(n.watchdog({"state": "lost_control"}))
 
 
+@pytest.mark.parametrize("path", [
+    ["replug_needed", "recovering", "ok"],
+    ["lost_control", "stalled", "recovering", "ok"],
+    ["replug_needed", "recovering", "replug_needed", "recovering", "ok"],
+])
+def test_all_clear_after_recovery_states(n, path):
+    """Review round 3: the all-clear came only when ok directly followed an alarm."""
+    n.update(url="https://ntfy.sh/x")
+    for state in path:
+        run(n.watchdog({"state": state}))
+    titles = [h["Title"] for _, _, h in n.sent_log]
+    assert titles[-1] == "Squelch: back to normal"
+    assert titles.count("Squelch: back to normal") == 1
+    run(n.watchdog({"state": "recovering"}))
+    run(n.watchdog({"state": "ok"}))                       # no second all-clear
+    assert [h["Title"] for _, _, h in n.sent_log].count("Squelch: back to normal") == 1
+
+
+def test_non_ascii_title_is_rfc2047_encoded(n):
+    """Review round 3: httpx only allows ASCII headers; accents raised."""
+    import base64
+    import httpx
+    from server.alerts import header_text
+    n.update(url="https://ntfy.sh/x")
+    assert run(n.talkgroup(100, "Bomberos – Peña Blanca"))
+    title = n.sent_log[-1][2]["Title"]
+    assert title.startswith("=?UTF-8?B?") and title.endswith("?=")
+    assert base64.b64decode(title[10:-2]).decode() == "Bomberos – Peña Blanca"
+    httpx.Request("POST", "https://ntfy.sh/x", headers=n.sent_log[-1][2])   # encodable
+    assert header_text("FD Dispatch") == "FD Dispatch"
+    assert header_text("a\r\nX-Evil: 1") == "a X-Evil: 1"
+
+
 def test_bad_url_refused(n):
     for bad in ("ntfy.sh/x", "ftp://ntfy.sh/x", "https://ntfy.sh/", "javascript:alert(1)"):
         with pytest.raises(AlertError):

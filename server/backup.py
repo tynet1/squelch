@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from . import op25_config
+from . import analog, lists, op25_config
 from .paths import ANALOG_JSON, DATA_DIR, LISTS_FILE, SDR_JSON
 
 log = logging.getLogger("squelch.backup")
@@ -102,6 +102,14 @@ def restore(store, data: dict, files: Optional[dict[str, Path]] = None) -> dict:
             sdr = op25_config.normalize_sdr(sdr)
         except op25_config.ConfigError as e:
             raise BackupError(f"sdr.json in the backup is not valid: {e}")
+    # Check every file before changing anything: a bad lists.json would stop
+    # op25-web from starting.
+    for name, check in (("lists.json", lists.check_shape), ("analog.json", analog.check_shape)):
+        if name in data.get("files", {}):
+            try:
+                check(data["files"][name])
+            except ValueError as e:
+                raise BackupError(f"{name} in the backup is not valid: {e}")
 
     counts = {}
     with store._lock:

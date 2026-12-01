@@ -13,6 +13,23 @@ log = logging.getLogger("squelch.lists")
 KINDS = ("mute", "lockout", "alert")   # alert: push a notification when it goes active
 
 
+def check_shape(raw) -> None:
+    """Raise ValueError unless `raw` looks like a lists.json (used by restore)."""
+    if not isinstance(raw, dict):
+        raise ValueError("lists.json must be an object")
+    for kind in KINDS:
+        entries = raw.get(kind, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"lists.json: {kind} must be a list")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError(f"lists.json: {kind} entries must be objects")
+            try:
+                int(entry["tgid"])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError(f"lists.json: {kind} entry without a talkgroup number")
+
+
 class TalkgroupLists:
     def __init__(self, path: Path):
         self.path = path
@@ -27,11 +44,18 @@ class TalkgroupLists:
         except (OSError, ValueError) as e:
             log.warning("could not read %s: %s — starting with empty lists", self.path, e)
             return
+        if not isinstance(raw, dict):
+            log.warning("%s is not a JSON object — starting with empty lists", self.path)
+            return
         for kind in KINDS:
-            for entry in raw.get(kind, []):
+            entries = raw.get(kind, [])
+            if not isinstance(entries, list):
+                log.warning("%s: %r is not a list — ignored", self.path, kind)
+                continue
+            for entry in entries:
                 try:
                     self._data[kind][int(entry["tgid"])] = str(entry.get("tag") or "Unknown")
-                except (KeyError, TypeError, ValueError):
+                except (KeyError, TypeError, ValueError, AttributeError):
                     continue
 
     def _save(self) -> None:

@@ -19,6 +19,7 @@ still works.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import time
@@ -41,6 +42,17 @@ WATCHDOG_ALERTS = {
 }
 
 
+def header_text(value: str) -> str:
+    """HTTP headers are ASCII. ntfy decodes RFC 2047 encoded-words, so a
+    talkgroup name like "Bomberos – Peña Blanca" goes as =?UTF-8?B?...?=."""
+    value = " ".join(value.split())        # no CR/LF in a header
+    try:
+        value.encode("ascii")
+        return value
+    except UnicodeEncodeError:
+        return "=?UTF-8?B?" + base64.b64encode(value.encode("utf-8")).decode("ascii") + "?="
+
+
 class AlertError(ValueError):
     pass
 
@@ -60,6 +72,7 @@ class Notifier:
         self.clock = clock
         self._last_tg: dict[int, float] = {}
         self._wd_state: Optional[str] = None
+        self._wd_outstanding = False    # an alarm went out and no all-clear yet
         self.sent = 0
         self.failed = 0
         self.last_error: Optional[str] = None
@@ -117,7 +130,7 @@ class Notifier:
         url = self.url
         if not url:
             return False
-        headers = {"Title": title, "Priority": priority}
+        headers = {"Title": header_text(title), "Priority": priority}
         if tags:
             headers["Tags"] = tags
         if self.token:
@@ -160,8 +173,12 @@ class Notifier:
             msg = snapshot.get("message") or title
             if snapshot.get("detail"):
                 msg += f"\n{snapshot['detail']}"
+            self._wd_outstanding = True
             return await self.send(msg, title=f"Squelch: {title}", tags=tags, priority=prio)
-        if state == "ok" and prev in WATCHDOG_ALERTS:
+        # Recovery passes through other states (replug_needed → recovering →
+        # ok), so remember the alarm rather than looking at the last state.
+        if state == "ok" and self._wd_outstanding:
+            self._wd_outstanding = False
             return await self.send("OP25 is decoding again.", title="Squelch: back to normal",
                                    tags="white_check_mark")
         return False

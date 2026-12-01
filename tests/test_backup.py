@@ -78,6 +78,48 @@ def test_bad_sdr_is_refused_before_anything_changes(tmp_path):
     assert s.list_systems()
 
 
+@pytest.mark.parametrize("name,bad", [
+    ("lists.json", []),
+    ("lists.json", {"mute": "100"}),
+    ("lists.json", {"lockout": [{"tag": "no tgid"}]}),
+    ("analog.json", []),
+    ("analog.json", {"presets": {"a": 1}}),
+    ("analog.json", {"settings": "x"}),
+])
+def test_bad_lists_or_analog_refused_before_anything_changes(tmp_path, name, bad):
+    """Review round 3: a lists.json that isn't an object crashed op25-web at start."""
+    s = seeded(tmp_path)
+    before = (tmp_path / name).read_text()
+    data = backup.export(s, files_in(tmp_path))
+    data["files"][name] = bad
+    data["tables"]["systems"] = []
+    with pytest.raises(backup.BackupError, match=name):
+        backup.restore(s, data, files_in(tmp_path))
+    assert s.list_systems()
+    assert (tmp_path / name).read_text() == before
+
+
+@pytest.mark.parametrize("raw", ["[]", '"x"', '{"mute": 5, "lockout": [1, {"tgid": "7"}]}'])
+def test_lists_loader_shrugs_off_bad_shapes(tmp_path, raw):
+    from server.lists import TalkgroupLists
+    p = tmp_path / "lists.json"
+    p.write_text(raw)
+    tl = TalkgroupLists(p)
+    assert tl.count("mute") == 0
+    assert tl.has("lockout", 7) == (raw.startswith("{"))
+
+
+@pytest.mark.parametrize("raw", ["[]", '{"settings": 3, "presets": {"a": 1}}', '{"presets": [1, {"id": "a"}]}'])
+def test_analog_loader_shrugs_off_bad_shapes(tmp_path, monkeypatch, raw):
+    from server import analog
+    p = tmp_path / "analog.json"
+    p.write_text(raw)
+    monkeypatch.setattr(analog, "CONFIG_PATH", p)
+    cfg = analog._load()
+    assert isinstance(cfg["settings"], dict) and cfg["settings"]["device"] == "0"
+    assert all(isinstance(x, dict) for x in cfg["presets"])
+
+
 def test_daily_copies_are_pruned(tmp_path):
     s = Store(tmp_path / "squelch.db")
     d = tmp_path / "backups"

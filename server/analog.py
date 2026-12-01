@@ -84,12 +84,28 @@ DEFAULT_CONFIG = {
 def _load() -> dict:
     try:
         data = json.loads(CONFIG_PATH.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
         data = {}
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    cfg["settings"].update(data.get("settings", {}))
-    cfg["presets"] = data.get("presets", [])
+    settings = data.get("settings", {})
+    if isinstance(settings, dict):
+        cfg["settings"].update(settings)
+    presets = data.get("presets", [])
+    cfg["presets"] = [p for p in presets if isinstance(p, dict)] if isinstance(presets, list) else []
     return cfg
+
+
+def check_shape(raw) -> None:
+    """Raise ValueError unless `raw` looks like an analog.json (used by restore)."""
+    if not isinstance(raw, dict):
+        raise ValueError("analog.json must be an object")
+    if not isinstance(raw.get("settings", {}), dict):
+        raise ValueError("analog.json: settings must be an object")
+    presets = raw.get("presets", [])
+    if not isinstance(presets, list) or not all(isinstance(p, dict) for p in presets):
+        raise ValueError("analog.json: presets must be a list of objects")
 
 
 def _save(cfg: dict) -> None:
