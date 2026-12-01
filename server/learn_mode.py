@@ -230,6 +230,7 @@ class LearnMode:
                 "id": run.id, "bands": run.bands, "started": run.started, "ended": time.time(),
                 "reason": reason, "message": run.message, "candidates": len(run.candidates),
                 "control_channels": sum(1 for c in run.candidates if c.get("verdict") == "p25_cc"),
+                "smartnet": sum(1 for c in run.candidates if c.get("verdict") == "smartnet_cc"),
                 "systems": run.systems,
             }
             try:

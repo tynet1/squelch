@@ -6,10 +6,21 @@ the learn dongle with that one frequency as its control channel list and NAC
 "any". If control-channel messages decode within LOCK_SECONDS it is a P25
 control channel: OP25 stays on it for HARVEST_SECONDS while a learner keeps
 the system's identity, site, secondary control channels, adjacent sites,
-grants and units. Otherwise it is "not P25", or "strong but undecodable"
-when it stood STRONG_DB or more above the floor (simulcast, or C4FM that the
-CQPSK demodulator can't take: a strong miss is retried once with the C4FM
-demodulator).
+grants and units. A strong miss (STRONG_DB or more above the floor: simulcast,
+or C4FM that the CQPSK demodulator can't take) is retried once with the C4FM
+demodulator.
+
+What doesn't decode as P25 gets one more try as a Motorola SmartNet/SmartZone
+control channel (OP25's tk_smartnet, 3600 baud FSK) when it sits in a band
+those systems use: 800 and 900 MHz, and VHF/UHF ("OBT"). SmartNet systems are
+found and labelled with their system ID and site, but Squelch can't follow
+them yet (its OP25 config is P25 only). Otherwise the candidate is "not P25",
+or "strong but undecodable".
+
+While OP25 sits on a P25 control channel it also sees the system's voice
+frequencies (grants). Candidates on one of those are labelled "voice channel"
+instead of "not P25": a busy Phase 2 TDMA voice channel is on nearly all the
+time, so the sweep picks it up, but it carries no control channel messages.
 
 Control channels the found system announces (secondaries, other sites) are
 settled without another check when they were also candidates, and the ones
@@ -31,6 +42,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import time
 from pathlib import Path
@@ -65,6 +77,21 @@ OP25_APP = Path(os.getenv("SQUELCH_OP25_APP", str(ROOT / "op25" / "op25" / "gr-o
 OP25_CMD = os.getenv("SQUELCH_LEARN_OP25_CMD", "")
 
 
+# SmartNet/SmartZone downlink bands and the tk_smartnet bandplan for each. The
+# bandplan only turns channel numbers into voice frequencies; system ID and
+# site decode without it. Most US 800 MHz systems are rebanded. VHF/UHF
+# ("OBT") needs a per-system table we don't have, so there the bp_ values are
+# placeholders: the system ID is right, voice frequencies are not.
+SMARTNET_BANDS = [(851.0, 870.0, "800_rebanded"), (935.0, 941.0, "900"),
+                  (136.0, 174.0, "OBT"), (380.0, 512.0, "OBT")]
+SN_ID = re.compile(r"System ID ([0-9A-Fa-f]{4})")
+SN_SITE = re.compile(r"Site (\d+)")
+
+
+def smartnet_bandplan(freq_mhz: float) -> Optional[str]:
+    return next((bp for lo, hi, bp in SMARTNET_BANDS if lo <= freq_mhz < hi), None)
+
+
 def learn_config(freq_mhz: float, dongle: dict, sample_rate: int = 1000000, c4fm: bool = False) -> dict:
     """multi_rx config: one dongle, one channel, one candidate, NAC any."""
     system = {"name": "Learn", "control_channels": [f"{freq_mhz:.6f}".rstrip("0").rstrip(".")],
@@ -76,6 +103,57 @@ def learn_config(freq_mhz: float, dongle: dict, sample_rate: int = 1000000, c4fm
     for ch in cfg["channels"]:
         ch["destination"] = f"udp://127.0.0.1:{AUDIO_PORT}"
     return cfg
+
+
+def smartnet_config(freq_mhz: float, dongle: dict, sample_rate: int = 1000000) -> dict:
+    """multi_rx config: one dongle on one candidate as a SmartNet control
+    channel. No voice channel: this is only to identify the system."""
+    cfg = learn_config(freq_mhz, dongle, sample_rate)
+    ch = cfg["channels"][0]
+    ch.update(demod_type="fsk", filter_type="fsk2", symbol_rate=3600, if_rate=18000, excess_bw=0.35,
+              destination="smartnet", enable_analog="off")
+    ch.pop("squelch_role", None)
+    bandplan = smartnet_bandplan(freq_mhz) or "800_rebanded"
+    chan = {"sysname": "Learn", "control_channel_list": cfg["trunking"]["chans"][0]["control_channel_list"],
+            "tgid_tags_file": "", "tgid_hold_time": 2.0, "blacklist": "", "whitelist": "",
+            "bandplan": bandplan}
+    if bandplan == "OBT":
+        chan.update(bp_base=round(freq_mhz - 1.0, 4), bp_base_spacing=0.0125, bp_base_offset=380)
+    cfg["trunking"] = {"module": "tk_smartnet.py", "chans": [chan]}
+    return cfg
+
+
+def smartnet_system(update: Optional[list]) -> Optional[dict]:
+    for msg in update or []:
+        if isinstance(msg, dict) and msg.get("json_type") == "trunk_update":
+            for val in msg.values():
+                if isinstance(val, dict) and val.get("type") == "smartnet":
+                    return val
+    return None
+
+
+def smartnet_identity(sys_: Optional[dict]) -> Optional[tuple[int, Optional[int]]]:
+    """(system ID, site or None) from tk_smartnet's top_line; None until the
+    system ID has been decoded."""
+    line = (sys_ or {}).get("top_line") or ""
+    m = SN_ID.search(line)
+    if not m:
+        return None
+    site = SN_SITE.search(line)
+    return int(m.group(1), 16), (int(site.group(1)) if site else None)
+
+
+def voice_freqs(sys_: Optional[dict]) -> set[float]:
+    """Voice frequencies (MHz) a trunk_update entry lists in frequency_data
+    (keyed by Hz; JSON makes the keys strings)."""
+    out = set()
+    for k, v in ((sys_ or {}).get("frequency_data") or {}).items():
+        if isinstance(v, dict) and v.get("type") == "voice":
+            try:
+                out.add(int(float(k)) / 1e6)
+            except (TypeError, ValueError):
+                pass
+    return out
 
 
 async def launch_op25(cfg: dict, freq_mhz: float, workdir: Path) -> asyncio.subprocess.Process:
@@ -163,6 +241,10 @@ class Tracker:
             run.message = f"{mhz(freq)} MHz is strong but didn't decode; trying the C4FM demodulator."
             run.changed()
             update = await self._try(run, cand, dongle, c4fm=True)
+        if update is None and smartnet_bandplan(freq):
+            run.message = f"{mhz(freq)} MHz isn't P25; trying it as a Motorola SmartNet control channel."
+            run.changed()
+            update = await self._try_smartnet(run, cand, dongle)
         if update is None:
             cand["verdict"] = "undecodable" if strong else "not_p25"
         return self.take_pending()
@@ -180,6 +262,19 @@ class Tracker:
         finally:
             await self.stop(proc)
 
+    async def _try_smartnet(self, run: LearnRun, cand: dict, dongle: dict) -> Optional[list]:
+        freq = cand["freq_mhz"]
+        rate = self.sample_rate or self._sample_rate()
+        proc = await self.launch(smartnet_config(freq, dongle, rate), freq, self.workdir(run))
+        try:
+            update = await self._wait_for_lock(smartnet=True)
+            if update is None:
+                return None
+            await self._harvest_smartnet(run, cand, update)
+            return update
+        finally:
+            await self.stop(proc)
+
     @staticmethod
     def _sample_rate() -> int:
         try:
@@ -187,7 +282,7 @@ class Tracker:
         except Exception:
             return 1000000
 
-    async def _wait_for_lock(self) -> Optional[list]:
+    async def _wait_for_lock(self, smartnet: bool = False) -> Optional[list]:
         """The first update showing control channel messages moving and the
         system's identity, or None after lock_seconds."""
         start = self.clock()
@@ -198,7 +293,8 @@ class Tracker:
             if progress is not None:
                 if baseline is None:
                     baseline = progress
-                elif progress != baseline and identity(op25_client.p25_system(update)):
+                elif progress != baseline and (smartnet_identity(smartnet_system(update)) if smartnet
+                                               else identity(op25_client.p25_system(update))):
                     return update
             await self.sleep(0.5)
         return None
@@ -226,14 +322,74 @@ class Tracker:
 
         end = self.clock() + self.harvest_seconds
         last = update
+        voice = voice_freqs(sys_)
         while self.clock() < end and run.deadline - time.time() > 2:
             await self.sleep(1.0)
             u = await self.fetch()
             if u:
                 self.learner.observe(u, source="learn")
                 last = u
+                voice |= voice_freqs(op25_client.p25_system(u))
         self.learner.flush()
         self._settle_announced(run, last)
+        self.label_voice(run, voice, label, lsys)
+
+    def label_voice(self, run: LearnRun, voice: set[float], label: str, lsys: Optional[int] = None,
+                    save: bool = False) -> None:
+        """Candidates on a voice frequency of a system found this run are its
+        voice channels, not unknown carriers. Ones already checked and
+        marked "not P25" or undecodable are relabelled too."""
+        for c in run.candidates:
+            if c.get("verdict") not in ("", "not_p25", "undecodable") or c.get("source") == "announced":
+                continue
+            if any(_same(c["freq_mhz"], f) for f in voice):
+                c.update(verdict="voice", lsys_id=lsys, detail=f"voice channel of {label}")
+                if save:
+                    try:
+                        self.store.set_candidate_verdict(run.id, c["freq_mhz"], "voice", lsys, detail=c["detail"])
+                    except Exception:
+                        log.exception("learn: saving a voice channel verdict")
+        run.changed()
+
+    async def _harvest_smartnet(self, run: LearnRun, cand: dict, update: list) -> None:
+        """Note what a SmartNet control channel says about itself: system ID,
+        site, alternate control channels and adjacent sites. Talkgroups are
+        not learned: Squelch can't follow a SmartNet system yet."""
+        sys_ = smartnet_system(update) or {}
+        sysid, site = smartnet_identity(sys_) or (0, None)
+        kind = "SmartZone" if site is not None else "SmartNet"
+        label = f"{kind} system {sysid:04X}" + (f", site {site}" if site is not None else "")
+        cand.update(verdict="smartnet_cc", lsys_id=None, detail=label)
+        run.stage = "tracking"
+        run.message = (f"{mhz(cand['freq_mhz'])} MHz is a Motorola {label} control channel. "
+                       "Noting its other control channels and sites.")
+        run.changed()
+        end = self.clock() + min(self.harvest_seconds, 20)
+        last = sys_
+        voice = voice_freqs(sys_)
+        while self.clock() < end and run.deadline - time.time() > 2:
+            await self.sleep(1.0)
+            s = smartnet_system(await self.fetch())
+            if s:
+                last = s
+                voice |= voice_freqs(s)
+        sysid, site = smartnet_identity(last) or (sysid, site)
+        announced = [(int(f) / 1e6, f"alternate control channel of {label}")
+                     for f in last.get("secondary") or [] if isinstance(f, (int, float))]
+        for k, v in (last.get("adjacent_data") or {}).items():
+            try:
+                f = int(float(k)) / 1e6
+            except (TypeError, ValueError):
+                continue
+            announced.append((f, f"{kind} system {sysid:04X}, site {(v or {}).get('stid')} (announced)"))
+        for freq, why in announced:
+            match = next((c for c in run.candidates if _same(c["freq_mhz"], freq)), None)
+            if match is not None and match.get("verdict") in ("", "not_p25", "undecodable") \
+                    and match.get("source") != "announced":
+                match.update(verdict="smartnet_cc", lsys_id=None, detail=why)
+        if smartnet_bandplan(cand["freq_mhz"]) != "OBT":     # OBT voice frequencies are guesses
+            self.label_voice(run, voice, label)
+        run.changed()
 
     def _settle_announced(self, run: LearnRun, update: list) -> None:
         """Mark candidates the found system announces as its control
@@ -267,6 +423,7 @@ class Tracker:
         proc = await self.launch(learn_config(freq, dongle, self.sample_rate or self._sample_rate()),
                                  freq, self.workdir(run))
         run.stage = "listening"
+        voice: set[float] = set()
         try:
             while run.deadline - time.time() > 1:
                 sent = self.clock()
@@ -274,6 +431,11 @@ class Tracker:
                 if u:
                     self.learner.observe(u, source="learn")
                     self.status, self.status_at = op25_client.normalize_update(u), sent
+                    new = voice_freqs(op25_client.p25_system(u)) - voice
+                    if new:
+                        voice |= new
+                        label = (cand.get("detail") or "the system").split(" (")[0]
+                        self.label_voice(run, new, label, self.learner.lsys_id, save=True)
                 lsys = self.learner.lsys_id
                 n = len(self.store.learned_talkgroups(lsys, unknown_only=True)) if lsys else 0
                 msg = (f"Listening on {mhz(freq)} MHz until the time limit: {n} talkgroup"

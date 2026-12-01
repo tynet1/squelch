@@ -167,7 +167,8 @@
     listening: 'Listening for talkgroups', done: 'Done',
   };
   const VERDICTS = {
-    '': 'not checked yet', p25_cc: 'P25 control channel', not_p25: 'not P25',
+    '': 'not checked yet', p25_cc: 'P25 control channel', smartnet_cc: 'Motorola SmartNet control channel',
+    voice: 'voice channel', not_p25: 'not P25 or SmartNet',
     undecodable: 'strong but undecodable', no_signal: 'no signal', checking: 'checking…',
   };
   const REASONS = {
@@ -223,7 +224,7 @@
       bandsEl.dataset.ready = '1';
     }
     const last = st.last;
-    const lastText = last ? `Last run ${new Date((last.ended || 0) * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}: ended because ${REASONS[last.reason] || last.reason}; ${last.candidates} candidate${last.candidates === 1 ? '' : 's'}, ${last.control_channels} control channel${last.control_channels === 1 ? '' : 's'}.` : '';
+    const lastText = last ? `Last run ${new Date((last.ended || 0) * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}: ended because ${REASONS[last.reason] || last.reason}; ${last.candidates} candidate${last.candidates === 1 ? '' : 's'}, ${last.control_channels} control channel${last.control_channels === 1 ? '' : 's'}${last.smartnet ? `, ${last.smartnet} SmartNet` : ''}.` : '';
     const dongles = st.dongles > 1 ? 'Uses both dongles: one sweeps while the other checks.'
       : 'Uses your one dongle: it sweeps first, then checks what it found.';
     $('learn-note').textContent = [dongles, lastText].filter(Boolean).join(' ');

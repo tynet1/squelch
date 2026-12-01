@@ -40,6 +40,18 @@ SweepFn = Callable[..., Awaitable[list]]
 CheckFn = Callable[[LearnRun, dict, dict], Awaitable[None]]
 
 
+def summarize(cands: list[dict]) -> str:
+    def n(count: int, word: str) -> str:
+        return f"{count} {word}{'s' if count != 1 else ''}"
+    count = {v: sum(1 for c in cands if c.get("verdict") == v) for v in ("p25_cc", "smartnet_cc", "voice")}
+    parts = [n(count["p25_cc"], "P25 control channel")]
+    if count["smartnet_cc"]:
+        parts.append(n(count["smartnet_cc"], "SmartNet control channel"))
+    if count["voice"]:
+        parts.append(n(count["voice"], "voice channel") + " of found systems")
+    return f"Checked {len(cands)} candidates: " + ", ".join(parts) + "."
+
+
 class Engine:
     def __init__(self, store, sweep: SweepFn = sweeper.sweep, check: Optional[CheckFn] = None,
                  passes: int = PASSES, sweep_dir: Optional[Path] = None):
@@ -79,8 +91,7 @@ class Engine:
             else:
                 await self._check_loop(run, queue, sweeper_dongle)
             found = [c for c in run.candidates if c.get("verdict") == "p25_cc"]
-            summary = (f"Checked {len(run.candidates)} candidates: {len(found)} P25 control "
-                       f"channel{'s' if len(found) != 1 else ''}.")
+            summary = summarize(run.candidates)
             listen = getattr(self.check, "listen", None)
             found = [c for c in found if c.get("lsys_id")]
             if found and listen and run.deadline - time.time() > LISTEN_MIN:
@@ -150,7 +161,7 @@ class Engine:
                 # Already settled (announced by a system found earlier).
                 try:
                     self.store.set_candidate_verdict(run.id, cand["freq_mhz"], cand["verdict"],
-                                                     cand.get("lsys_id"))
+                                                     cand.get("lsys_id"), detail=cand.get("detail", ""))
                 except Exception:
                     pass
                 continue
@@ -160,7 +171,13 @@ class Engine:
                 if cand.get("source") == "announced":
                     self.store.save_candidates(run.id, [cand])
                 self.store.set_candidate_verdict(run.id, cand["freq_mhz"], cand.get("verdict", ""),
-                                                 cand.get("lsys_id"))
+                                                 cand.get("lsys_id"), detail=cand.get("detail", ""))
+                # A check can settle others too (voice channels of the system
+                # it found, a SmartNet system's alternates): save those now.
+                for c in run.candidates:
+                    if c is not cand and c.get("verdict") in ("voice", "smartnet_cc"):
+                        self.store.set_candidate_verdict(run.id, c["freq_mhz"], c["verdict"],
+                                                         c.get("lsys_id"), detail=c.get("detail", ""))
             except Exception:
                 log.exception("learn: saving a verdict")
             run.changed()
