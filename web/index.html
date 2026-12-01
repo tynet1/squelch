@@ -41,6 +41,7 @@
       <div class="wd-banner-detail" id="wd-banner-detail"></div>
     </div>
     <button class="wd-retry-btn" id="wd-banner-retry" hidden>Try again</button>
+    <button class="wd-retry-btn" id="learn-banner-stop" hidden>Stop learning</button>
   </div>
 
   <!-- Config Sheet -->
@@ -488,6 +489,58 @@
     </div>
   </main>
 
+  <!-- ── LEARN page ───────────────────────────────────────────────────────── -->
+  <main id="page-learn" class="page">
+    <div class="status-page learn-page">
+
+      <section class="status-block" id="learn-setup">
+        <div class="section-header">FIND SYSTEMS</div>
+        <div class="status-cards">
+          <div class="svc-card learn-card">
+            <div class="config-hint">Learn mode takes the dongles off OP25, sweeps the bands for control
+              channels, and keeps every P25 system, site and talkgroup it decodes. Live audio stops while it
+              runs; OP25 comes back on your saved system when it ends.</div>
+            <div class="learn-bands" id="learn-bands"></div>
+            <label class="learn-limit">Time limit
+              <select id="learn-minutes">
+                <option value="15">15 minutes</option>
+                <option value="30" selected>30 minutes</option>
+                <option value="60">1 hour</option>
+                <option value="120">2 hours</option>
+                <option value="240">4 hours</option>
+              </select>
+            </label>
+            <button class="rr-fetch-btn" id="learn-start">Start learning</button>
+            <div class="config-hint" id="learn-note"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="status-block" id="learn-progress" hidden>
+        <div class="section-header">LEARNING</div>
+        <div class="status-cards">
+          <div class="svc-card learn-card">
+            <div class="learn-head">
+              <span class="svc-name" id="learn-stage"></span>
+              <span class="svc-state" id="learn-left"></span>
+            </div>
+            <div class="config-hint" id="learn-message"></div>
+            <div id="learn-strips"></div>
+            <button class="muted-clear-btn" id="learn-stop">Stop and give the dongles back</button>
+          </div>
+        </div>
+        <div class="section-header">CANDIDATES</div>
+        <ul class="tg-list learn-cands" id="learn-cands"></ul>
+      </section>
+
+      <section class="status-block">
+        <div class="section-header">SYSTEMS HEARD</div>
+        <div class="status-cards" id="learn-systems"></div>
+      </section>
+
+    </div>
+  </main>
+
   <!-- ── ANALOG page ──────────────────────────────────────────────────────── -->
   <main id="page-analog" class="page">
     <div class="analog-page">
@@ -617,6 +670,12 @@
         <rect x="2" y="8" width="20" height="13" rx="2"/><path d="M6 8l12-5"/><circle cx="8" cy="14.5" r="2.5"/><line x1="14" y1="13" x2="18" y2="13"/><line x1="14" y1="16" x2="18" y2="16"/>
       </svg>
       <span>Analog</span>
+    </button>
+    <button class="nav-tab" data-page="learn">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49M7.76 16.24a6 6 0 0 1 0-8.49M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14"/>
+      </svg>
+      <span>Learn</span>
     </button>
     <button class="nav-tab" data-page="status">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">

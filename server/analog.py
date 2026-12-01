@@ -505,6 +505,9 @@ async def analog_status():
 
 @router.post("/api/analog/tune")
 async def analog_tune(req: TuneRequest):
+    from . import learn_mode
+    if learn_mode.LEARN_MARKER.exists():
+        raise HTTPException(409, "Learn mode is using the dongles. Stop it first.")
     settings = _load()["settings"]
     if not settings["share_with_op25"] and collides_with_op25(settings["device"]):
         raise HTTPException(409, f"Device {settings['device']} is in use by OP25. "

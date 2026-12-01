@@ -153,3 +153,168 @@
     });
   });
 })();
+
+// ── Learn tab and the "learn mode is running" banner ────────────────────────
+(() => {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const hex = n => Number(n || 0).toString(16).toUpperCase();
+
+  const STAGES = {
+    starting: 'Starting', waiting: 'Waiting', sweeping: 'Sweeping the bands',
+    checking: 'Checking candidates', tracking: 'Tracking a control channel',
+    listening: 'Listening for talkgroups', done: 'Done',
+  };
+  const VERDICTS = {
+    '': 'not checked yet', p25_cc: 'P25 control channel', not_p25: 'not P25',
+    undecodable: 'strong but undecodable', no_signal: 'no signal', checking: 'checking…',
+  };
+  const REASONS = {
+    stopped: 'you stopped it', 'time limit': 'it hit the time limit', finished: 'it finished',
+    'server shutting down': 'Squelch restarted',
+  };
+
+  let st = null;
+  let tick = null;
+  let pageOpen = false;
+
+  async function api(method, url, body) {
+    const r = await fetch(url, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.detail || `Request failed (${r.status})`);
+    return data;
+  }
+
+  const mins = s => s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m`
+    : s >= 60 ? `${Math.round(s / 60)} min` : `${s}s`;
+
+  function secondsLeft() {
+    return st?.run ? Math.max(0, Math.round(st.run.deadline - Date.now() / 1000)) : 0;
+  }
+
+  function banner() {
+    const b = $('wd-banner');
+    window.learnActive = !!st?.active;
+    if (!st?.active) {
+      $('learn-banner-stop').hidden = true;
+      if (typeof wdState !== 'undefined' && wdState) renderWatchdog(wdState);
+      else b.hidden = true;
+      return;
+    }
+    b.hidden = false;
+    b.classList.remove('danger');
+    $('wd-banner-title').textContent = 'Learn mode is running. Live audio is paused.';
+    $('wd-banner-detail').textContent =
+      `${STAGES[st.run.stage] || st.run.stage} · ${mins(secondsLeft())} left. OP25 comes back when it ends.`;
+    $('wd-banner-retry').hidden = true;
+    $('learn-banner-stop').hidden = false;
+  }
+
+  function renderSetup() {
+    const bandsEl = $('learn-bands');
+    if (!bandsEl.dataset.ready) {
+      bandsEl.innerHTML = st.bands.map(b => `<label class="learn-band">
+        <input type="checkbox" value="${esc(b.id)}" ${b.default ? 'checked' : ''}> ${esc(b.label)}</label>`).join('');
+      bandsEl.dataset.ready = '1';
+    }
+    const last = st.last;
+    const lastText = last ? `Last run ${new Date((last.ended || 0) * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}: ended because ${REASONS[last.reason] || last.reason}; ${last.candidates} candidate${last.candidates === 1 ? '' : 's'}, ${last.control_channels} control channel${last.control_channels === 1 ? '' : 's'}.` : '';
+    const dongles = st.dongles > 1 ? 'Uses both dongles: one sweeps while the other checks.'
+      : 'Uses your one dongle: it sweeps first, then checks what it found.';
+    $('learn-note').textContent = [dongles, lastText].filter(Boolean).join(' ');
+  }
+
+  function renderRun() {
+    const run = st.run;
+    $('learn-stage').textContent = STAGES[run.stage] || run.stage;
+    $('learn-left').textContent = `${mins(secondsLeft())} left`;
+    $('learn-message').textContent = run.message || '';
+    $('learn-strips').innerHTML = run.bands.map(id => {
+      const band = st.bands.find(b => b.id === id) || { label: id };
+      const sw = run.sweep[id] || { done: 0, passes: 0 };
+      return `<div class="learn-strip"><span>${esc(band.label)}</span>
+        <span class="learn-bar"><span style="width:${Math.round((sw.done || 0) * 100)}%"></span></span>
+        <span class="learn-passes">${sw.passes || 0} pass${sw.passes === 1 ? '' : 'es'}</span></div>`;
+    }).join('');
+    $('learn-cands').innerHTML = run.candidates.length ? run.candidates.map(c => `
+      <li class="tg-item learn-cand v-${esc(c.verdict || 'none')}">
+        <span class="tg-tgid">${Number(c.freq_mhz).toFixed(4)}</span>
+        <span class="call-info">
+          <span class="call-tg">${esc(VERDICTS[c.verdict || ''] || c.verdict)}</span>
+          <span class="call-bits">${c.power_db != null ? `${Number(c.power_db).toFixed(1)} dB` : ''}${c.duty != null ? ` · on ${Math.round(c.duty * 100)}% of passes` : ''}${c.detail ? ' · ' + esc(c.detail) : ''}</span>
+        </span>
+      </li>`).join('') : '<li class="call-item-empty">No candidates yet</li>';
+  }
+
+  async function renderSystems() {
+    let systems = [];
+    try { systems = await api('GET', '/api/learned/systems'); } catch (_) { return; }
+    $('learn-systems').innerHTML = systems.length ? systems.map(s => `
+      <div class="svc-card learn-sys">
+        <div class="call-info">
+          <span class="call-tg">${esc(s.saved_name || `System ${hex(s.wacn)}-${hex(s.sysid)}`)}</span>
+          <span class="call-bits">WACN ${hex(s.wacn)} · System ${hex(s.sysid)} · NAC ${hex(s.nac)} ·
+            ${s.site_count} site${s.site_count === 1 ? '' : 's'} · ${s.talkgroup_count} talkgroup${s.talkgroup_count === 1 ? '' : 's'} ·
+            ${s.unit_count} unit${s.unit_count === 1 ? '' : 's'}</span>
+          <span class="call-bits">${s.saved_name ? 'Saved system' : 'Not saved yet'} · ${s.source === 'learn' ? 'found by learn mode' : 'heard while scanning'}</span>
+        </div>
+      </div>`).join('') : '<div class="config-hint learn-empty">Nothing heard yet.</div>';
+  }
+
+  function render() {
+    banner();
+    if (!st) return;
+    $('learn-setup').hidden = st.active;
+    $('learn-progress').hidden = !st.active;
+    if (st.active) renderRun(); else renderSetup();
+  }
+
+  window.onLearnStatus = s => {
+    const wasActive = st?.active;
+    st = s;
+    render();
+    if (pageOpen && wasActive && !s.active) renderSystems();
+    clearInterval(tick);
+    if (s.active) tick = setInterval(() => { banner(); if (pageOpen) $('learn-left').textContent = `${mins(secondsLeft())} left`; }, 15000);
+  };
+
+  async function refresh() {
+    try { window.onLearnStatus(await api('GET', '/api/learn')); } catch (_) {}
+  }
+
+  async function stop(btn) {
+    btn.disabled = true;
+    try { window.onLearnStatus(await api('POST', '/api/learn/stop')); }
+    catch (e) { $('learn-message').textContent = e.message; }
+    finally { btn.disabled = false; }
+  }
+
+  $('learn-start').addEventListener('click', async () => {
+    const bands = [...document.querySelectorAll('#learn-bands input:checked')].map(i => i.value);
+    const btn = $('learn-start');
+    btn.disabled = true;
+    $('learn-note').textContent = 'Stopping OP25…';
+    try {
+      window.onLearnStatus(await api('POST', '/api/learn/start', { bands, minutes: Number($('learn-minutes').value) }));
+    } catch (e) {
+      $('learn-note').textContent = e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('learn-stop').addEventListener('click', e => stop(e.target));
+  $('learn-banner-stop').addEventListener('click', e => stop(e.target));
+
+  document.querySelectorAll('.nav-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      pageOpen = tab.dataset.page === 'learn';
+      if (pageOpen) { refresh(); renderSystems(); }
+    });
+  });
+  refresh();
+})();

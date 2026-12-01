@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from .paths import ANALOG_MARKER, SDR_JSON
+from .paths import ANALOG_MARKER, LEARN_MARKER, SDR_JSON
 
 RTL_VENDOR   = "0bda"
 RTL_PRODUCTS = ("2832", "2838", "2840")
@@ -293,7 +293,7 @@ RECOVERING    = "recovering"     # a recovery step ran; waiting for decode
 REPLUG        = "replug_needed"  # dongle gone, or nothing helped
 LOST_CC       = "lost_control"   # radio receiving fine, but no control channel
 STOPPED       = "op25_stopped"   # op25 deliberately stopped; hands off
-PAUSED        = "paused"         # analog listening has the dongle; hands off
+PAUSED        = "paused"         # analog listening or learn mode has the dongle; hands off
 DISABLED      = "disabled"
 
 MESSAGES = {
@@ -317,6 +317,8 @@ class WatchdogConfig:
     sdr_json:       Path  = SDR_JSON
     # Present while analog listening has stopped OP25 to borrow its dongle.
     analog_marker:  Path  = ANALOG_MARKER
+    # Present while learn mode has stopped OP25 and holds the dongles.
+    learn_marker:   Path  = LEARN_MARKER
 
 
 @dataclass
@@ -421,6 +423,9 @@ class Watchdog:
         # 0. Analog listening borrowed the dongle (and stopped OP25). Hands off.
         if self.cfg.analog_marker.exists():
             await self._set(PAUSED, "")
+            return
+        if self.cfg.learn_marker.exists():
+            await self._set(PAUSED, "Learn mode is using the dongles. OP25 comes back when it ends.")
             return
 
         # 1. P25 dongle(s) on the bus?
@@ -589,6 +594,8 @@ class Watchdog:
     def _message(self) -> str:
         if self.state == REPLUG:
             return "Replug the P25 dongle."
+        if self.state == PAUSED and self.detail.startswith("Learn mode"):
+            return "Learn mode is using the dongles."
         return MESSAGES.get(self.state, "")
 
     def _log(self, event: str, detail: str):
