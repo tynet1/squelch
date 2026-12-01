@@ -180,7 +180,28 @@ def ui_command(cmd, arg1):
                 if call and call["tgid"] == tgid:
                     end_call()
         elif cmd == "reload":
-            state["blacklist"].clear()
+            # Like squelch_tk_p25: runtime lockouts go, the blacklist file stays.
+            state["blacklist"] = read_blacklist(state.get("blacklist_file"))
+
+
+def read_blacklist(path):
+    """Talkgroups in an OP25 blacklist file (tgid, or tgid<TAB>end of range)."""
+    out = set()
+    if not path:
+        return out
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        parts = line.split("\t")
+        try:
+            lo = int(parts[0])
+            hi = int(parts[1]) if len(parts) > 1 and int(parts[1]) > lo else lo
+        except ValueError:
+            continue
+        out.update(range(lo, hi + 1))
+    return out
 
 
 def audio_sender(host, port):
@@ -285,7 +306,11 @@ def main():
     ap.add_argument("--audio", default="udp://127.0.0.1:23456", help="UDP audio destination")
     ap.add_argument("--signal", default="34",
                     help="control-channel TSBKs per second, or 'wander' (default 34)")
+    ap.add_argument("--blacklist", default="",
+                    help="OP25 blacklist file, re-read on reload (e.g. config/squelch_blacklist.tsv)")
     args = ap.parse_args()
+    state["blacklist_file"] = args.blacklist
+    state["blacklist"] = read_blacklist(args.blacklist)
     state["signal"] = set_signal(args.signal)
     dest = urlparse(args.audio)
     threading.Thread(target=audio_sender, args=(dest.hostname, dest.port), daemon=True).start()

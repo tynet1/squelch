@@ -26,6 +26,8 @@ from pathlib import Path
 
 from .paths import CONFIG_DIR, OP25_JSON, ROOT, SDR_JSON, TRUNK_TSV, UNITS_TSV  # noqa: F401
 
+BLACKLIST_TSV = "squelch_blacklist.tsv"   # Squelch's lockouts, written by main.py
+
 HTTP_PORT   = 8080     # OP25 http terminal (Squelch's server talks to this)
 AUDIO_PORT  = 23456    # OP25 voice audio out (UDP, s16le 8 kHz)
 
@@ -151,7 +153,12 @@ def load_trunk(path: Path = TRUNK_TSV) -> dict:
         "modulation": modulation if modulation in ("cqpsk", "c4fm") else "cqpsk",
         "tgid_tags_file": config_file(get("tgid tags file")),
         "whitelist": config_file(get("whitelist")),
-        "blacklist": config_file(get("blacklist")),
+        # Squelch's Lockout list lives in squelch_blacklist.tsv; use it when
+        # trunk.tsv names no blacklist of its own (manual setups, or a
+        # trunk.tsv written before every system named it).
+        "blacklist": config_file(get("blacklist")) or (
+            str((path.parent / BLACKLIST_TSV).resolve())
+            if (path.parent / BLACKLIST_TSV).exists() else ""),
         # Unit names Squelch keeps (⚙ unit names), next to trunk.tsv.
         "rid_tags_file": str((path.parent / UNITS_TSV.name).resolve())
                          if (path.parent / UNITS_TSV.name).exists() else "",

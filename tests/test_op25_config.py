@@ -102,3 +102,11 @@ def test_load_trunk_quoted_store_format(tmp_path):
     chan = cfg["trunking"]["chans"][0]
     assert chan["tgid_tags_file"].endswith("squelch_tags.tsv")
     assert chan["blacklist"].endswith("squelch_blacklist.tsv")
+
+
+def test_load_trunk_falls_back_to_squelch_blacklist(tmp_path):
+    p = tmp_path / "trunk.tsv"
+    p.write_text(TSV)
+    assert oc.load_trunk(p)["blacklist"] == ""
+    (tmp_path / oc.BLACKLIST_TSV).write_text("100\n")
+    assert oc.load_trunk(p)["blacklist"] == str((tmp_path / oc.BLACKLIST_TSV).resolve())
