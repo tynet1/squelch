@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -28,8 +29,21 @@ from .paths import CONFIG_DIR, OP25_JSON, ROOT, SDR_JSON, TRUNK_TSV, UNITS_TSV  
 
 BLACKLIST_TSV = "squelch_blacklist.tsv"   # Squelch's lockouts, written by main.py
 
-HTTP_PORT   = 8080     # OP25 http terminal (Squelch's server talks to this)
-AUDIO_PORT  = 23456    # OP25 voice audio out (UDP, s16le 8 kHz)
+
+
+def env_port(name: str, default: int) -> int:
+    """A port number from the environment (squelch.env), or the default."""
+    try:
+        port = int(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+    return port if 0 < port < 65536 else default
+
+
+# Both are settable in squelch.env, for boxes where something else already
+# holds the default (binding 127.0.0.1:N fails if anything holds 0.0.0.0:N).
+HTTP_PORT   = env_port("SQUELCH_OP25_HTTP_PORT", 8080)     # OP25 http terminal (Squelch's server talks to this)
+AUDIO_PORT  = env_port("SQUELCH_OP25_AUDIO_PORT", 23456)   # OP25 voice audio out (UDP, s16le 8 kHz)
 
 DEFAULT_DEVICE = {"serial": "", "gain": "LNA:39", "ppm": 0.0}
 DEFAULT_SDR = {

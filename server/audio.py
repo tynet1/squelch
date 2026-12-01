@@ -59,6 +59,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .op25_config import AUDIO_PORT as OP25_AUDIO_PORT
+
 log = logging.getLogger("squelch.audio")
 
 SAMPLE_RATE      = 8000
@@ -71,7 +73,7 @@ MAX_BACKOFF      = 30.0
 BURST_BYTES      = 12 * 1024                # recent audio sent on connect (~3s @ 32 kbps)
 UDP_QUEUE        = 500                      # datagrams buffered between socket and ffmpeg (~10s)
 LIVE_HOLD        = 2.0                      # "live" this long after the last UDP frame (s)
-DEFAULT_SOURCE   = "udp://127.0.0.1:23456"
+DEFAULT_SOURCE   = f"udp://127.0.0.1:{OP25_AUDIO_PORT}"   # SQUELCH_OP25_AUDIO_PORT
 MUTE_DECIDE_MAX  = 1.5                      # hold a new call's audio this long for a mute decision (s)
 CLIP_IDLE        = 2.5                      # OP25 quiet this long before a clip plays (s)
 CLIP_MAX_AGE     = 90.0                     # drop clips that waited longer than this (s)

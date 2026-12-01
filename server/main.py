@@ -36,7 +36,7 @@ from . import sdrtrunk
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
-OP25_URL       = os.getenv("OP25_URL", "http://127.0.0.1:8080")
+OP25_URL       = os.getenv("OP25_URL", f"http://127.0.0.1:{op25_config.HTTP_PORT}")
 
 store      = Store(DATA_DIR / "squelch.db")
 rr_creds   = CredentialStore(DATA_DIR / "rr_account.json")
@@ -50,7 +50,7 @@ LOCKOUT_REPEAT = 3.0
 ws_clients: list[WebSocket] = []
 
 # Where OP25's decoded voice comes from. op25.json points every channel's
-# "destination" at udp://127.0.0.1:23456; an http(s):// URL is also accepted.
+# "destination" at udp://127.0.0.1:23456 (SQUELCH_OP25_AUDIO_PORT); an http(s):// URL is also accepted.
 AUDIO_SOURCE   = os.getenv("SQUELCH_AUDIO_SOURCE", DEFAULT_AUDIO_SOURCE)
 
 log = logging.getLogger("squelch.main")
@@ -264,7 +264,7 @@ async def _learn_with_clips(run) -> None:
 
 
 learn = learn_mode.LearnMode(store, engine=_learn_with_clips, on_change=_learn_changed,
-                             analog_busy=lambda: analog.tuner.running)
+                             analog_busy=lambda: analog.tuner.running, preflight=tracker.port_problem)
 
 
 watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status, try_fallback=_try_fallback_ccs),
