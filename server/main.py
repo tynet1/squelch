@@ -31,7 +31,7 @@ from . import alerts
 from .security import RequestGuard
 from .signal_quality import SignalMeter
 from .learner import Learner
-from . import learn_mode, learn_engine
+from . import learn_mode, learn_engine, tracker
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
@@ -202,7 +202,9 @@ async def _learn_changed(snapshot: dict):
 
 
 # Learn mode (learn_mode.py): takes the dongles off OP25 to find systems.
-learn = learn_mode.LearnMode(store, engine=learn_engine.Engine(store), on_change=_learn_changed,
+_learn_engine = learn_engine.Engine(store)
+_learn_engine.check = tracker.Tracker(store, workdir=lambda run: _learn_engine.sweep_dir / run.id)
+learn = learn_mode.LearnMode(store, engine=_learn_engine, on_change=_learn_changed,
                              analog_busy=lambda: analog.tuner.running)
 
 

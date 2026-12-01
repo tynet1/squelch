@@ -212,6 +212,10 @@ class Learner:
             live.units |= g["units"]
         self._end_stale(now, force=False)
 
+    def flush(self) -> None:
+        """Close out every call in progress (OP25 is about to go away)."""
+        self._end_stale(time.time(), force=True)
+
     def _end_stale(self, now: float, force: bool) -> None:
         for tgid, live in list(self._live.items()):
             if force or now - live.last >= HANG_SECONDS:
