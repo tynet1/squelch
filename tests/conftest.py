@@ -1,4 +1,5 @@
 import os
+import tempfile
 
 # Starlette's TestClient sends "Host: testserver"; allow it alongside the
 # defaults so the API tests reach the routes. tests/test_security.py checks
@@ -23,3 +24,10 @@ def _tc_init(self, *args, client=("127.0.0.1", 50000), **kw):
 
 
 _stc.TestClient.__init__ = _tc_init
+
+# Never touch the real config/ (squelch.db, lists.json, backups/) from tests:
+# API tests that start the app with default paths would otherwise write into
+# the repository's folder, or a live install's when run on the box.
+_test_home = tempfile.mkdtemp(prefix="squelch-tests-")
+os.environ.setdefault("SQUELCH_CONFIG_DIR", os.path.join(_test_home, "config"))
+os.environ.setdefault("SQUELCH_RECORDINGS_DIR", os.path.join(_test_home, "recordings"))

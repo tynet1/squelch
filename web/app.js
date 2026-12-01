@@ -541,6 +541,7 @@ playBtn.addEventListener('click', () => {
 
 function startAudio() {
   window.stopCallReplay?.();
+  setMediaTarget({ play: startAudio, pause: stopAudio });
   wantAudio = true;
   setNowPlaying(p25NowPlaying.title, p25NowPlaying.artist);
   audioAttempt = 0;
@@ -665,13 +666,18 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && wantAudio && audioRetryTimer) retryAudioNow();
 });
 
-// Lock-screen / Control Center buttons
+// Lock-screen / Control Center buttons act on whichever player was started
+// last: live P25, analog listening (analog.js) or a call replay (calls.js).
+// With none, play starts live P25.
+let mediaTarget = null;
+function setMediaTarget(t) { mediaTarget = t; }
+window.setMediaTarget = setMediaTarget;
 if ('mediaSession' in navigator) {
   try {
     setNowPlaying('Squelch', 'Live scanner audio');
-    navigator.mediaSession.setActionHandler('play',  () => { if (!wantAudio) startAudio(); });
-    navigator.mediaSession.setActionHandler('pause', () => { if (wantAudio) stopAudio(); });
-    navigator.mediaSession.setActionHandler('stop',  () => { if (wantAudio) stopAudio(); });
+    navigator.mediaSession.setActionHandler('play',  () => { if (mediaTarget) mediaTarget.play(); else startAudio(); });
+    navigator.mediaSession.setActionHandler('pause', () => { mediaTarget?.pause(); });
+    navigator.mediaSession.setActionHandler('stop',  () => { mediaTarget?.pause(); });
   } catch (_) {}
 }
 
@@ -852,6 +858,7 @@ const alertStatus = $('alert-status');
 function renderAlerts(a) {
   $('alert-url').value = a.url || '';
   $('alert-token').placeholder = a.token_set ? 'Access token (saved; type to replace)' : 'Access token (optional)';
+  $('alert-token-clear').style.display = a.token_set ? '' : 'none';
   $('alert-watchdog').checked = a.watchdog;
   const watched = alertList.size;
   let line = a.url
@@ -873,6 +880,16 @@ $('alert-save').addEventListener('click', async () => {
     renderAlerts(await api('PUT', '/api/alerts', body));
     $('alert-token').value = '';
     setStatus(alertStatus, 'success', 'Saved');
+  } catch (e) { setStatus(alertStatus, 'error', e.message); }
+});
+
+// Save only sends a token when one is typed, so clearing needs its own button
+// (e.g. moving from a self-hosted ntfy to ntfy.sh).
+$('alert-token-clear').addEventListener('click', async () => {
+  try {
+    renderAlerts(await api('PUT', '/api/alerts', { token: '' }));
+    $('alert-token').value = '';
+    setStatus(alertStatus, 'success', 'Token cleared');
   } catch (e) { setStatus(alertStatus, 'error', e.message); }
 });
 

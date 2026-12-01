@@ -18,7 +18,9 @@ SQUELCH_SIGNAL_FAIR (TSBKs per second) in squelch.env.
 
 With one dongle, OP25 leaves the control channel to follow voice calls, so
 the rate drops to zero during every call. The meter holds its last reading
-("paused") while that happens instead of flashing red.
+("paused") while that happens instead of flashing red. The first reading
+back on the control channel is only a baseline: last_tsbk still dates from
+before the call then, so it would read as "no control channel".
 """
 
 from __future__ import annotations
@@ -119,6 +121,7 @@ class SignalMeter:
         self._bucket: list[float] = []           # rates since the last history point
         self._bucket_levels: list[str] = []
         self._next_point: Optional[float] = None
+        self._resuming = False                   # first sample after a pause
         self.history: deque = deque(maxlen=HISTORY_POINTS)
 
     @staticmethod
@@ -141,11 +144,21 @@ class SignalMeter:
         if control_paused(update):
             # One dongle, off on a voice call: keep the last reading.
             self.reset()
+            self._resuming = True
             reading = dict(self._last, paused=True, at=now)
             self._last = reading
             return reading
 
         count = tsbk_count(update)
+        if self._resuming:
+            # Back on the control channel: take this sample as the baseline
+            # and keep showing "paused" until the next poll.
+            self._resuming = False
+            if count is not None:
+                self._samples.append((now, count))
+            reading = dict(self._last, paused=True, at=now)
+            self._last = reading
+            return reading
         if count is not None:
             if self._samples and count < self._samples[-1][1]:
                 self._samples.clear()            # OP25 restarted

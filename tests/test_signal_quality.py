@@ -169,3 +169,21 @@ def test_status_and_signal_api(monkeypatch):
         snap = c.get("/api/signal").json()
         assert set(snap) >= {"current", "history", "thresholds", "step"}
         assert snap["thresholds"]["good"] == sq.GOOD_RATE
+
+
+def test_first_sample_after_a_call_is_a_baseline():
+    """Review round 3: back on the CC, last_tsbk still predates the call, so
+    the first poll used to read "no control channel" and paint history red."""
+    clock = Clock()
+    m = sq.SignalMeter(clock)
+    _, n = feed(m, clock, 34, 12, single=True)
+    stale = clock.t - 0.1
+    for _ in range(20):                       # a 20 s call on the only dongle
+        clock.t += 1
+        m.update(upd(n, stale, single=True, call_tgid=2101))
+    clock.t += 1
+    r = m.update(upd(n, stale, single=True))  # back on CC, last_tsbk not refreshed yet
+    assert r["paused"] and r["level"] == "good"
+    r, _ = feed(m, clock, 34, 3, n, single=True)
+    assert not r["paused"] and r["level"] == "good"
+    assert all(p["level"] != "poor" for p in m.history)
