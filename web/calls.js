@@ -144,12 +144,19 @@
 
   window.stopCallReplay = () => { if (playingId !== null) { stopPlayback(); render(); } };
 
+  // Lock-screen play/pause during a replay pause and resume this player.
+  const replayTarget = {
+    play: () => { if (el.player.getAttribute('src')) el.player.play().catch(() => {}); },
+    pause: () => el.player.pause(),
+  };
+
   function play(c) {
     if (playingId === c.id) { stopPlayback(); render(); return; }
     // One thing at a time: pause live P25 and analog audio.
     if (typeof wantAudio !== 'undefined' && wantAudio && typeof stopAudio === 'function') stopAudio();
     if (typeof window.stopAnalogAudio === 'function') window.stopAnalogAudio();
     playingId = c.id;
+    window.setMediaTarget?.(replayTarget);
     el.player.src = `/api/calls/${c.id}/audio`;
     el.player.play().catch(() => { playingId = null; render(); });
     window.setNowPlaying?.(c.tag || `TG ${c.tgid}`, `Replay · ${fmtDay(c.started)} ${fmtTime(c.started)}`);

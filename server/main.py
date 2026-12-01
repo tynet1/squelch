@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -49,6 +50,7 @@ ws_clients: list[WebSocket] = []
 # "destination" at udp://127.0.0.1:23456; an http(s):// URL is also accepted.
 AUDIO_SOURCE   = os.getenv("SQUELCH_AUDIO_SOURCE", DEFAULT_AUDIO_SOURCE)
 
+log = logging.getLogger("squelch.main")
 tg_lists  = TalkgroupLists(LISTS_FILE)
 
 # Most recent status seen by the poller, and auto-lockout bookkeeping
@@ -238,26 +240,33 @@ async def _poll_status():
     last_poll = 0.0
     async with httpx.AsyncClient() as client:
         while True:
-            muting = audio_hub.listeners and tg_lists.count("mute")
-            _poll_now.clear()
-            if (ws_clients or tg_lists.count("lockout") or muting or call_log.enabled
-                    or (tg_lists.count("alert") and notifier.url)
-                    or time.monotonic() - last_poll >= SIGNAL_SAMPLE_EVERY):
-                sent_at = last_poll = time.monotonic()
-                status = await _get_status(client, timeout=2.0)
-                _last_status = status
+            muting = False
+            try:
+                muting = audio_hub.listeners and tg_lists.count("mute")
+                _poll_now.clear()
+                if (ws_clients or tg_lists.count("lockout") or muting or call_log.enabled
+                        or (tg_lists.count("alert") and notifier.url)
+                        or time.monotonic() - last_poll >= SIGNAL_SAMPLE_EVERY):
+                    sent_at = last_poll = time.monotonic()
+                    status = await _get_status(client, timeout=2.0)
+                    _last_status = status
 
-                if isinstance(status, dict):
-                    prev_tgid, _last_tgid = _last_tgid, _status_tgid(status)
-                    if _last_tgid and _last_tgid != prev_tgid and tg_lists.has("alert", _last_tgid):
-                        alerts.fire(notifier.talkgroup(
-                            _last_tgid, status.get("tgid_tag") or "", status.get("rx_sys") or ""))
-                    _last_status_at = sent_at
-                    await _maybe_auto_lockout(client, _last_tgid)
+                    if isinstance(status, dict):
+                        prev_tgid, _last_tgid = _last_tgid, _status_tgid(status)
+                        if _last_tgid and _last_tgid != prev_tgid and tg_lists.has("alert", _last_tgid):
+                            alerts.fire(notifier.talkgroup(
+                                _last_tgid, status.get("tgid_tag") or "", status.get("rx_sys") or ""))
+                        _last_status_at = sent_at
+                        await _maybe_auto_lockout(client, _last_tgid)
 
-                if ws_clients:
-                    await _broadcast(_status_payload(status))
-
+                    if ws_clients:
+                        await _broadcast(_status_payload(status))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # This loop drives lockouts, mute, alerts and call tagging:
+                # one bad status must not stop it for good.
+                log.exception("status poller")
             # Muting and a call in progress need fresher status; a new call
             # also wakes us at once.
             fast = muting or call_log.current is not None

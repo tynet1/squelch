@@ -70,6 +70,11 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
+# Secrets on disk: squelch.env holds the LAN password; config/ holds
+# squelch.db and backups/ (ntfy token). Only the Squelch user needs them.
+[ -f "$SCRIPT_DIR/squelch.env" ] && chmod 600 "$SCRIPT_DIR/squelch.env"
+[ -d "$SCRIPT_DIR/config" ] && chmod 700 "$SCRIPT_DIR/config"
+
 sudo systemctl daemon-reload
 sudo systemctl enable op25.service op25-web.service
 

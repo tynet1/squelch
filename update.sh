@@ -27,10 +27,25 @@ fi
 [ -d "$SCRIPT_DIR/venv" ] || die "No venv here. This looks like a fresh checkout: run ./install.sh first."
 [ -d "$OP25_DIR/.git" ] || die "No op25/ checkout here. Run ./install.sh first."
 
+# The database, as op25-web finds it (squelch.env may move it).
+db_path() {
+    (set -a; [ -f "$SCRIPT_DIR/squelch.env" ] && . "$SCRIPT_DIR/squelch.env"; set +a
+     cd "$SCRIPT_DIR" && "$SCRIPT_DIR/venv/bin/python" -c 'from server.paths import DATA_DIR; print(DATA_DIR / "squelch.db")') 2>/dev/null || true
+}
+schema_version() {
+    "$SCRIPT_DIR/venv/bin/python" - "$1" <<'PY' 2>/dev/null || echo 0
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+print(db.execute("PRAGMA user_version").fetchone()[0])
+PY
+}
+
 op25_ref() { sed -n 's/^OP25_REF="\${OP25_REF:-\([0-9a-f]*\)}"$/\1/p' "$SCRIPT_DIR/install.sh"; }
 
 # ── 1. Pull ───────────────────────────────────────────────────────────────────
-OLD_HEAD=$(git rev-parse HEAD)
+# Kept across the re-exec below, so the rollback hint names the version
+# that was running before this update, not the freshly pulled one.
+OLD_HEAD=${SQUELCH_UPDATE_OLD_HEAD:-$(git rev-parse HEAD)}
 if [ "${1:-}" != "--no-pull" ]; then
     echo -e "${YELLOW}[1/5] Pulling the latest Squelch...${NC}"
     if ! git diff --quiet || ! git diff --cached --quiet; then
@@ -55,7 +70,7 @@ fi
 if [ "${SQUELCH_UPDATE_REEXEC:-}" != "1" ] && [ "$OLD_HEAD" != "$NEW_HEAD" ] \
    && ! git diff --quiet "$OLD_HEAD" "$NEW_HEAD" -- update.sh; then
     echo "  update.sh itself changed; restarting it."
-    SQUELCH_UPDATE_REEXEC=1 exec "$SCRIPT_DIR/update.sh" --no-pull
+    SQUELCH_UPDATE_REEXEC=1 SQUELCH_UPDATE_OLD_HEAD="$OLD_HEAD" exec "$SCRIPT_DIR/update.sh" --no-pull
 fi
 
 # ── 2. Python packages ────────────────────────────────────────────────────────
@@ -81,6 +96,8 @@ echo -e "${YELLOW}[4/5] Rewriting systemd units...${NC}"
 
 # ── 5. Restart ────────────────────────────────────────────────────────────────
 echo -e "${YELLOW}[5/5] Restarting op25 and op25-web...${NC}"
+DB=$(db_path)
+OLD_SCHEMA=$( [ -n "$DB" ] && [ -f "$DB" ] && schema_version "$DB" || echo 0)
 sudo systemctl restart op25 op25-web
 sleep 3
 ok=1
@@ -98,6 +115,12 @@ if [ "$ok" = 1 ]; then
     echo -e "${GREEN}Squelch is updated and running ($(git log -1 --format='%h %s')).${NC}"
 else
     echo -e "${RED}Updated, but a service is not running. To go back to the previous version:"
+    NEW_SCHEMA=$( [ -n "$DB" ] && [ -f "$DB" ] && schema_version "$DB" || echo 0)
+    if [ "$NEW_SCHEMA" != "$OLD_SCHEMA" ] && [ -f "$DB.bak-v$OLD_SCHEMA" ]; then
+        # The new code migrated the database; the old code refuses a newer one.
+        echo -e "    sudo systemctl stop op25-web"
+        echo -e "    cp '$DB.bak-v$OLD_SCHEMA' '$DB'"
+    fi
     echo -e "    git checkout $OLD_HEAD && ./update.sh --no-pull${NC}"
     exit 1
 fi
