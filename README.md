@@ -240,6 +240,8 @@ Squelch can push a notification to your phone through [ntfy](https://ntfy.sh) (f
 
 You then get an alert when a 🔔 talkgroup goes active (at most once every 5 minutes per talkgroup), and when the watchdog says to replug the dongle or that the control channel is lost (and when it recovers). A self-hosted ntfy server works too; put its topic address in instead, plus an access token if it needs one.
 
+**Emergencies.** When a call carries the P25 emergency flag (a radio's emergency button), Monitor shows a red banner that stays, with the time, until you dismiss it; the call is marked EMERGENCY in Calls; and an urgent ntfy push goes out for any talkgroup, watched or not (turn that off under ⚙ → Alerts). To try it with the mock: `curl http://127.0.0.1:8080/_mock/emergency`.
+
 A go box with no internet can't reach ntfy.sh. Failed alerts are counted under ⚙ → Alerts and never affect anything else. `SQUELCH_NTFY_URL` / `SQUELCH_NTFY_TOKEN` in `squelch.env` are used when nothing is set in the UI.
 
 ---

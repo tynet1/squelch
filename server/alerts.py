@@ -4,6 +4,8 @@ Push alerts through ntfy (https://ntfy.sh, or your own ntfy server).
   * A talkgroup on the "alert" list goes active (at most once per
     talkgroup per cooldown, default 5 minutes, so a busy talkgroup
     doesn't buzz your phone every few seconds).
+  * Any P25 emergency call, watched or not, as an urgent push (on unless
+    turned off in ⚙ → Alerts; per-talkgroup cooldown as above).
   * The watchdog needs you: "replug the dongle" or "lost the control
     channel", and again when it is back to normal.
 
@@ -34,6 +36,7 @@ KEY_URL = "alerts_url"
 KEY_TOKEN = "alerts_token"
 KEY_WATCHDOG = "alerts_watchdog"
 KEY_COOLDOWN = "alerts_cooldown_min"
+KEY_EMERGENCY = "alerts_emergency"
 DEFAULT_COOLDOWN_MIN = 5
 
 WATCHDOG_ALERTS = {
@@ -71,6 +74,7 @@ class Notifier:
         self._send_override = send
         self.clock = clock
         self._last_tg: dict[int, float] = {}
+        self._last_emergency: dict[int, float] = {}
         self._wd_state: Optional[str] = None
         self._wd_outstanding = False    # an alarm went out and no all-clear yet
         self.sent = 0
@@ -92,6 +96,10 @@ class Notifier:
         return self.store.get_setting(KEY_WATCHDOG) != "0"
 
     @property
+    def emergency_on(self) -> bool:
+        return self.store.get_setting(KEY_EMERGENCY) != "0"
+
+    @property
     def cooldown(self) -> float:
         try:
             return max(0.0, float(self.store.get_setting(KEY_COOLDOWN) or DEFAULT_COOLDOWN_MIN)) * 60
@@ -103,6 +111,7 @@ class Notifier:
             "url": self.url,
             "token_set": bool(self.token),
             "watchdog": self.watchdog_on,
+            "emergency": self.emergency_on,
             "cooldown_min": self.cooldown / 60,
             "sent": self.sent,
             "failed": self.failed,
@@ -111,13 +120,16 @@ class Notifier:
         }
 
     def update(self, url: Optional[str] = None, token: Optional[str] = None,
-               watchdog: Optional[bool] = None, cooldown_min: Optional[float] = None) -> dict:
+               watchdog: Optional[bool] = None, cooldown_min: Optional[float] = None,
+               emergency: Optional[bool] = None) -> dict:
         if url is not None:
             self.store.set_setting(KEY_URL, check_url(url) if url.strip() else None)
         if token is not None:
             self.store.set_setting(KEY_TOKEN, token.strip() or None)
         if watchdog is not None:
             self.store.set_setting(KEY_WATCHDOG, "1" if watchdog else "0")
+        if emergency is not None:
+            self.store.set_setting(KEY_EMERGENCY, "1" if emergency else "0")
         if cooldown_min is not None:
             if not 0 <= cooldown_min <= 1440:
                 raise AlertError("Cooldown must be 0 to 1440 minutes")
@@ -162,6 +174,25 @@ class Notifier:
         where = f" on {system}" if system else ""
         return await self.send(f"{name} (TG {tgid}) is active{where}.", title=name,
                                tags="loudspeaker", priority="high")
+
+    async def emergency(self, tgid: int, tag: str = "", system: str = "",
+                        src: Optional[int] = None, src_tag: str = "") -> bool:
+        """A call with the P25 emergency bit set: urgent push, watched or not."""
+        if not self.emergency_on:
+            return False
+        now = self.clock()
+        last = self._last_emergency.get(tgid)
+        if last is not None and now - last < self.cooldown:
+            return False
+        self._last_emergency[tgid] = now
+        name = tag or f"Talkgroup {tgid}"
+        who = ""
+        if src:
+            who = f" from {src_tag} ({src})" if src_tag else f" from unit {src}"
+        where = f" on {system}" if system else ""
+        return await self.send(f"Emergency on {name} (TG {tgid}){who}{where}.",
+                               title=f"EMERGENCY: {name}", tags="rotating_light,sos",
+                               priority="urgent")
 
     async def watchdog(self, snapshot: dict) -> bool:
         state = snapshot.get("state")

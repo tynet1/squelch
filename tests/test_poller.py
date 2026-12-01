@@ -33,3 +33,36 @@ def test_poller_survives_an_exception(monkeypatch, tmp_path):
     finally:
         importlib.reload(paths)
     assert calls["n"] >= 2
+
+
+def test_poller_sends_emergency_alerts(monkeypatch, tmp_path):
+    monkeypatch.setenv("SQUELCH_CONFIG_DIR", str(tmp_path))
+    import server.paths as paths
+    importlib.reload(paths)
+    import server.main as main
+    main = importlib.reload(main)
+    sent = []
+
+    async def fake_emergency(tgid, tag="", system="", src=None, src_tag=""):
+        sent.append((tgid, tag, src))
+        return True
+
+    async def status(client, timeout=2.0):
+        return {"tgid": 100, "tgid_tag": "FD", "rx_sys": "County", "src_addr": 4455,
+                "emergency": True, "call_active": True}
+
+    monkeypatch.setattr(main, "_get_status", status)
+    monkeypatch.setattr(main.notifier, "emergency", fake_emergency)
+    monkeypatch.setattr(main, "SIGNAL_SAMPLE_EVERY", 0.0)
+
+    async def go():
+        main._poll_now = asyncio.Event()
+        task = asyncio.create_task(main._poll_status())
+        await asyncio.sleep(0.3)
+        task.cancel()
+
+    try:
+        asyncio.run(go())
+    finally:
+        importlib.reload(paths)
+    assert sent and sent[0] == (100, "FD", 4455)

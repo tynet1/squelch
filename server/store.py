@@ -143,10 +143,16 @@ def _v3_units(db: sqlite3.Connection) -> None:
         )""")
 
 
+def _v4_call_emergency(db: sqlite3.Connection) -> None:
+    """Flag calls that carried the P25 emergency bit."""
+    db.execute("ALTER TABLE calls ADD COLUMN emergency INTEGER NOT NULL DEFAULT 0")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
     (3, _v3_units),
+    (4, _v4_call_emergency),
 ]
 
 
@@ -443,7 +449,8 @@ class Store:
         return [f["freq_mhz"] for f in site["freqs"] if f["use"] not in ("d", "a")]
 
     # ── call log ──────────────────────────────────────────────────────────────
-    CALL_FIELDS = ("started", "duration", "tgid", "tag", "system", "src", "freq", "muted", "file", "size")
+    CALL_FIELDS = ("started", "duration", "tgid", "tag", "system", "src", "freq", "muted", "file", "size",
+                   "emergency")
 
     def add_call(self, **call) -> int:
         cols = [k for k in self.CALL_FIELDS if k in call]

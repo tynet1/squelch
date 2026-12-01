@@ -79,6 +79,7 @@
     const unit = c.src ? (window.unitTags?.get(c.src) || `Unit ${c.src}`) : '';
     const bits = [c.tgid ? `TG ${c.tgid}` : '', fmtDur(c.duration), c.muted ? 'muted' : '']
       .filter(Boolean).join(' · ');
+    const sos = c.emergency ? '<span class="call-emergency">EMERGENCY</span> · ' : '';
     const unitBtn = c.src ? ` · <button class="call-unit" data-act="unit" title="Name this unit">${esc(unit)}</button>` : '';
     const play = c.file
       ? `<button class="tg-action-btn call-play ${playingId === c.id ? 'active' : ''}" data-act="play" aria-label="Play">${playingId === c.id ? '❚❚' : '▶'}</button>`
@@ -87,7 +88,7 @@
       <span class="call-time">${fmtTime(c.started)}</span>
       <span class="call-info">
         <button class="call-tg" data-act="filter">${esc(name)}</button>
-        <span class="call-bits">${esc(bits)}${unitBtn}</span>
+        <span class="call-bits">${sos}${esc(bits)}${unitBtn}</span>
       </span>
       <span class="tg-actions">
         ${play}

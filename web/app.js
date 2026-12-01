@@ -72,8 +72,9 @@ function onListsChanged() {
   renderTgList();
   if (currentCall) {
     const muted = isMuted(currentCall.tgid);
-    callBadge.textContent = muted ? 'MUTED' : 'ACTIVE';
-    callBadge.className   = muted ? 'call-badge muted' : 'call-badge active';
+    const sos = !!lastEmergency?.live;
+    callBadge.textContent = sos ? 'EMERGENCY' : muted ? 'MUTED' : 'ACTIVE';
+    callBadge.className   = sos ? 'call-badge emergency' : muted ? 'call-badge muted' : 'call-badge active';
     updateMuteBtn(currentCall.tgid, currentCall.tag, muted);
   }
 }
@@ -343,8 +344,8 @@ function updateStatus(s) {
     const muted = isMuted(tgid);
     tgidEl.textContent = tgid;
     tgNameEl.textContent = tgTag || 'Unknown Group';
-    callBadge.textContent = muted ? 'MUTED' : 'ACTIVE';
-    callBadge.className   = muted ? 'call-badge muted' : 'call-badge active';
+    callBadge.textContent = s.emergency ? 'EMERGENCY' : muted ? 'MUTED' : 'ACTIVE';
+    callBadge.className   = s.emergency ? 'call-badge emergency' : muted ? 'call-badge muted' : 'call-badge active';
     updateMuteBtn(tgid, tgTag, muted);
   } else {
     tgidEl.textContent = '—';
@@ -384,6 +385,8 @@ function updateStatus(s) {
   // Decode quality (RTL-SDR has no real RSSI; see server/signal_quality.py)
   renderSignal(s.signal);
 
+  renderEmergency(s, tgid, tgTag);
+
   // Auto-lockout is enforced by the server (see _maybe_auto_lockout).
 
   // Keep Groups tab active dot in sync
@@ -399,6 +402,38 @@ function updateStatus(s) {
     currentCall = null;
   }
 }
+
+// ── P25 emergency banner ──────────────────────────────────────────────────────
+// Red while an emergency call is on the air; afterwards it stays (not pulsing)
+// with the time, until dismissed, so one isn't missed while looking away.
+let lastEmergency = null;   // { tgid, tag, src, at, live }
+function renderEmergency(s, tgid, tgTag) {
+  const live = !!(s.emergency && tgid);
+  if (live) {
+    const src = s.src_addr ? (s.src_tag || unitTags.get(Number(s.src_addr)) || `Unit ${s.src_addr}`) : '';
+    if (!lastEmergency || !lastEmergency.live || lastEmergency.tgid !== tgid) {
+      lastEmergency = { tgid, tag: tgTag, src, at: new Date(), live: true };
+    } else if (src) {
+      lastEmergency.src = src;
+    }
+  } else if (lastEmergency) {
+    lastEmergency.live = false;
+  }
+  const banner = $('emergency-banner');
+  if (!lastEmergency) { banner.hidden = true; return; }
+  const e = lastEmergency;
+  const name = e.tag || `Talkgroup ${e.tgid}`;
+  const when = e.at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  $('emergency-title').textContent = e.live ? 'EMERGENCY' : `EMERGENCY at ${when}`;
+  $('emergency-detail').textContent = [name, `TG ${e.tgid}`, e.src].filter(Boolean).join(' · ');
+  banner.classList.toggle('live', e.live);
+  $('emergency-dismiss').hidden = e.live;
+  banner.hidden = false;
+}
+$('emergency-dismiss').addEventListener('click', () => {
+  lastEmergency = null;
+  $('emergency-banner').hidden = true;
+});
 
 // ── Mute helpers ──────────────────────────────────────────────────────────────
 // Muting happens on the server: it feeds silence into the shared stream (and
@@ -860,6 +895,7 @@ function renderAlerts(a) {
   $('alert-token').placeholder = a.token_set ? 'Access token (saved; type to replace)' : 'Access token (optional)';
   $('alert-token-clear').style.display = a.token_set ? '' : 'none';
   $('alert-watchdog').checked = a.watchdog;
+  $('alert-emergency').checked = a.emergency !== false;
   const watched = alertList.size;
   let line = a.url
     ? `${watched} talkgroup${watched === 1 ? '' : 's'} watched (🔔 in Groups). ${a.sent} sent${a.failed ? `, ${a.failed} failed` : ''}.`
@@ -873,7 +909,8 @@ async function loadAlerts() {
 }
 
 $('alert-save').addEventListener('click', async () => {
-  const body = { url: $('alert-url').value.trim(), watchdog: $('alert-watchdog').checked };
+  const body = { url: $('alert-url').value.trim(), watchdog: $('alert-watchdog').checked,
+                 emergency: $('alert-emergency').checked };
   const token = $('alert-token').value.trim();
   if (token) body.token = token;
   try {
