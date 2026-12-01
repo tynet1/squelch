@@ -30,6 +30,7 @@ from .calls import CallLog
 from . import alerts
 from .security import RequestGuard
 from .signal_quality import SignalMeter
+from .learner import Learner
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
@@ -57,6 +58,7 @@ tg_lists  = TalkgroupLists(LISTS_FILE)
 _last_tgid: Optional[int] = None
 _last_status: Optional[dict] = None
 _last_status_at: float = 0.0          # monotonic time the last status request was sent
+_last_update: Optional[list] = None   # raw multi_rx update behind _last_status (for the learner)
 _last_lockout: tuple[Optional[int], float] = (None, 0.0)
 _poll_now: Optional[asyncio.Event] = None   # set to make the poller refresh now (made in lifespan)
 
@@ -114,13 +116,24 @@ signal_meter = SignalMeter()
 SIGNAL_SAMPLE_EVERY = 5.0   # keep the history going with nobody watching
 
 
+# Talkgroups, units and sites learned from every status poll (learner.py).
+learner = Learner(store)
+
+
+def _active_system_id() -> Optional[int]:
+    sys_id = store.get_setting(ACTIVE_SYSTEM)
+    return int(sys_id) if sys_id and sys_id.isdigit() else None
+
+
 # Radio unit names (units table), kept in memory for the 1 s status poll.
 _unit_tags: dict[int, str] = store.unit_tags()
 
 
 async def _get_status(client: httpx.AsyncClient, timeout: float = 3.0) -> Optional[dict]:
     """OP25 status in the Monitor tab's shape, or None if OP25 is unreachable."""
+    global _last_update
     update = await op25_client.fetch_update(client, OP25_URL, timeout)
+    _last_update = update
     signal_meter.update(update)
     status = op25_client.normalize_update(update)
     if status is not None:
@@ -245,7 +258,7 @@ async def _poll_status():
             try:
                 muting = audio_hub.listeners and tg_lists.count("mute")
                 _poll_now.clear()
-                if (ws_clients or tg_lists.count("lockout") or muting or call_log.enabled
+                if (ws_clients or tg_lists.count("lockout") or muting or call_log.enabled or learner.enabled
                         or (tg_lists.count("alert") and notifier.url)
                         or time.monotonic() - last_poll >= SIGNAL_SAMPLE_EVERY):
                     sent_at = last_poll = time.monotonic()
@@ -265,6 +278,10 @@ async def _poll_status():
                                 status.get("src_addr") or None, status.get("src_tag") or ""))
                         _last_status_at = sent_at
                         await _maybe_auto_lockout(client, _last_tgid)
+                        if learner.enabled:
+                            rate = (status.get("signal") or {}).get("rate")
+                            await asyncio.to_thread(learner.observe, _last_update, None,
+                                                    _active_system_id(), "passive", rate)
 
                     if ws_clients:
                         await _broadcast(_status_payload(status))
@@ -698,6 +715,96 @@ async def activate_system(system_id: int, body: Activate):
     return {"ok": True, "path": str(path), "system_id": system_id, "site_id": site["id"]}
 
 
+# ── Learned talkgroups and units (learner.py) ─────────────────────────────────
+
+def _learned_system_or_default(lsys: Optional[int]) -> Optional[dict]:
+    """The learned system asked for, else the one OP25 is decoding now, else
+    the one linked to the active saved system."""
+    if lsys is not None:
+        found = store.get_learned_system(lsys)
+        if not found:
+            raise HTTPException(404, "Learned system not found")
+        return found
+    if learner.current is not None:
+        return store.get_learned_system(learner.current)
+    active = _active_system_id()
+    return store.learned_system_for_saved(active) if active is not None else None
+
+
+@app.get("/api/learned/systems")
+async def learned_systems():
+    return await asyncio.to_thread(store.list_learned_systems)
+
+
+@app.get("/api/learned/talkgroups")
+async def learned_talkgroups(lsys: Optional[int] = None, unknown: bool = False, hidden: bool = False,
+                             limit: int = 500):
+    """Talkgroups heard on a learned system (default: the one on the air).
+    unknown=true: only those with no name yet (Groups → Unknown)."""
+    system = _learned_system_or_default(lsys)
+    if not system:
+        return {"system": None, "talkgroups": [], "hidden": 0}
+    rows = await asyncio.to_thread(store.learned_talkgroups, system["id"], unknown, hidden, limit)
+    hidden_count = 0
+    if not hidden:
+        everything = await asyncio.to_thread(store.learned_talkgroups, system["id"], unknown, True, limit)
+        hidden_count = len(everything) - len(rows)
+    return {"system": system, "talkgroups": rows, "hidden": hidden_count}
+
+
+class LearnedTalkgroupUpdate(BaseModel):
+    name: Optional[str] = None
+    hidden: Optional[bool] = None
+
+
+@app.patch("/api/learned/talkgroups/{lsys_id}/{tgid}")
+async def learned_talkgroup_update(lsys_id: int, tgid: int, body: LearnedTalkgroupUpdate):
+    """Name a learned talkgroup, or hide it from the Unknown list. A name
+    goes into OP25's tags at once when the system is the one in use."""
+    name = _sanitize_tsv(body.name)[:60] if body.name is not None else None
+    if not store.update_learned_talkgroup(lsys_id, tgid, name=name, hidden=body.hidden):
+        raise HTTPException(404, "Talkgroup not found")
+    applied = False
+    system = store.get_learned_system(lsys_id)
+    if system and system["system_id"] is None and lsys_id == learner.current and _active_system_id():
+        # OP25 is decoding it right now, so it belongs to the system in use.
+        store.learned_system(system["wacn"], system["sysid"], link_to=_active_system_id())
+        system = store.get_learned_system(lsys_id)
+    if name is not None and system and system["system_id"] is not None \
+            and system["system_id"] == _active_system_id():
+        applied = await _rewrite_active_config(reload=True)
+    return {"ok": True, "lsys_id": lsys_id, "tgid": tgid, "name": name, "applied_now": applied}
+
+
+@app.get("/api/learned/units")
+async def learned_units(lsys: Optional[int] = None, limit: int = 500):
+    system = _learned_system_or_default(lsys)
+    if not system:
+        return {"system": None, "units": []}
+    return {"system": system, "units": await asyncio.to_thread(store.list_learned_units, system["id"], limit)}
+
+
+async def _rewrite_active_config(reload: bool = False) -> bool:
+    """Rewrite trunk.tsv and tags for the active saved system; optionally
+    have OP25 re-read them. True if OP25 took the reload."""
+    system_id, site_id = _active_system_id(), store.get_setting(ACTIVE_SITE)
+    system = store.get_system(system_id) if system_id is not None else None
+    if not system or not system["sites"]:
+        return False
+    site = next((x for x in system["sites"] if str(x["id"]) == site_id), None) or system["sites"][0]
+    if not Store.control_channels(site):
+        return False
+    write_op25_config(system, site)
+    if not reload:
+        return False
+    async with httpx.AsyncClient() as client:
+        try:
+            await _op25_command(client, "reload")
+            return True
+        except Exception:
+            return False
+
+
 # ── trunk.tsv for OP25 (boatbod) ─────────────────────────────────────────────
 
 TRUNK_HEADER = ["Sysname", "Control Channel List", "Offset", "NAC", "Modulation",
@@ -752,12 +859,18 @@ def _write_blacklist(saved_locked: Optional[list] = None) -> None:
 def write_op25_config(system: dict, site: dict) -> Path:
     CONFIG_DIR.mkdir(exist_ok=True)
     talkgroups = store.list_talkgroups(system["id"])
+    # Names you gave learned talkgroups (Groups → Unknown) fill in where the
+    # saved system has none.
+    learned = store.learned_names_for_saved(system["id"])
 
     tags_name = ""
-    if talkgroups:
+    if talkgroups or learned:
         tags_name = "squelch_tags.tsv"
-        lines = [f"{t['tgid']}\t{_sanitize_tsv(t['alpha'] or t['description'] or str(t['tgid']))}\t{t['priority']}"
-                 for t in talkgroups]
+        lines = []
+        for t in talkgroups:
+            name = t['alpha'] or t['description'] or learned.pop(t['tgid'], "") or str(t['tgid'])
+            lines.append(f"{t['tgid']}\t{_sanitize_tsv(name)}\t{t['priority']}")
+        lines += [f"{tgid}\t{_sanitize_tsv(name)}\t3" for tgid, name in sorted(learned.items())]
         (CONFIG_DIR / tags_name).write_text("\n".join(lines) + "\n")
 
     # Always named, even when empty, so the Lockout list can be added later

@@ -148,11 +148,83 @@ def _v4_call_emergency(db: sqlite3.Connection) -> None:
     db.execute("ALTER TABLE calls ADD COLUMN emergency INTEGER NOT NULL DEFAULT 0")
 
 
+def _v5_learned(db: sqlite3.Connection) -> None:
+    """What Squelch learns over the air (server/learner.py, learn mode).
+
+    Keyed by WACN + system ID, so it lines up with a saved system whether that
+    came from RadioReference, a manual entry, or learn mode."""
+    db.execute("""
+        CREATE TABLE learned_systems (
+            id          INTEGER PRIMARY KEY,
+            wacn        INTEGER NOT NULL,
+            sysid       INTEGER NOT NULL,
+            nac         INTEGER NOT NULL DEFAULT 0,
+            system_id   INTEGER REFERENCES systems(id) ON DELETE SET NULL,  -- linked saved system
+            source      TEXT NOT NULL DEFAULT 'passive',    -- 'passive' | 'learn'
+            first_seen  REAL NOT NULL,
+            last_seen   REAL NOT NULL,
+            UNIQUE (wacn, sysid)
+        )""")
+    db.execute("""
+        CREATE TABLE learned_sites (
+            id            INTEGER PRIMARY KEY,
+            lsys_id       INTEGER NOT NULL REFERENCES learned_systems(id) ON DELETE CASCADE,
+            rfss          INTEGER NOT NULL,
+            site          INTEGER NOT NULL,
+            cc_mhz        REAL,                               -- control channel
+            alt_cc        TEXT NOT NULL DEFAULT '',           -- secondary control channels, MHz, comma-separated
+            source        TEXT NOT NULL DEFAULT 'decoded',    -- 'decoded' | 'adjacent' | 'sweep'
+            first_seen    REAL NOT NULL,
+            last_seen     REAL NOT NULL,                      -- last decoded or announced
+            last_verified REAL,                               -- last time we decoded it ourselves
+            decode_rate   REAL,                               -- control-channel messages/s when verified
+            UNIQUE (lsys_id, rfss, site)
+        )""")
+    db.execute("""
+        CREATE TABLE learned_talkgroups (
+            lsys_id      INTEGER NOT NULL REFERENCES learned_systems(id) ON DELETE CASCADE,
+            tgid         INTEGER NOT NULL,
+            name         TEXT NOT NULL DEFAULT '',            -- your name for it (written to OP25's tags)
+            hidden       INTEGER NOT NULL DEFAULT 0,          -- hidden from the Unknown list
+            first_heard  REAL NOT NULL,
+            last_heard   REAL NOT NULL,
+            calls        INTEGER NOT NULL DEFAULT 0,
+            enc_calls    INTEGER NOT NULL DEFAULT 0,
+            clear_calls  INTEGER NOT NULL DEFAULT 0,
+            hours        TEXT NOT NULL DEFAULT '',            -- 24 comma-separated call counts, local hour
+            PRIMARY KEY (lsys_id, tgid)
+        )""")
+    db.execute("""
+        CREATE TABLE learned_units (
+            lsys_id      INTEGER NOT NULL REFERENCES learned_systems(id) ON DELETE CASCADE,
+            unit         INTEGER NOT NULL,
+            first_heard  REAL NOT NULL,
+            last_heard   REAL NOT NULL,
+            calls        INTEGER NOT NULL DEFAULT 0,
+            talkgroups   TEXT NOT NULL DEFAULT '',            -- recent talkgroups, comma-separated
+            PRIMARY KEY (lsys_id, unit)
+        )""")
+    db.execute("""
+        CREATE TABLE learn_candidates (
+            id          INTEGER PRIMARY KEY,
+            run_id      TEXT NOT NULL,
+            freq_mhz    REAL NOT NULL,
+            power_db    REAL,
+            duty        REAL,                                 -- share of sweep passes it was on, 0..1
+            verdict     TEXT NOT NULL DEFAULT '',             -- '' unchecked | p25_cc | not_p25 | undecodable | no_signal
+            lsys_id     INTEGER REFERENCES learned_systems(id) ON DELETE SET NULL,
+            created     REAL NOT NULL,
+            checked_at  REAL,
+            UNIQUE (run_id, freq_mhz)
+        )""")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
     (3, _v3_units),
     (4, _v4_call_emergency),
+    (5, _v5_learned),
 ]
 
 
@@ -551,3 +623,220 @@ class Store:
                     (rid, tag, time.time()))
             else:
                 self._db.execute("DELETE FROM units WHERE rid=?", (rid,))
+
+    # ── learned over the air (server/learner.py) ─────────────────────────────
+    @staticmethod
+    def _hex_int(v) -> Optional[int]:
+        v = (str(v or "")).strip().lower().removeprefix("0x")
+        try:
+            return int(v, 16) if v else None
+        except ValueError:
+            return None
+
+    def saved_system_for(self, wacn: int, sysid: int) -> Optional[int]:
+        """The saved system with this WACN and system ID, if there is one."""
+        for r in self._db.execute("SELECT id, wacn, sysid FROM systems"):
+            if self._hex_int(r["wacn"]) == wacn and self._hex_int(r["sysid"]) == sysid:
+                return r["id"]
+        return None
+
+    def learned_system(self, wacn: int, sysid: int, nac: int = 0, now: Optional[float] = None,
+                       source: str = "passive", link_to: Optional[int] = None) -> int:
+        """Find or create the learned system for WACN + system ID; refresh its
+        last_seen and NAC. A new one is linked to the saved system with the
+        same IDs, else to link_to (the saved system OP25 is running)."""
+        now = time.time() if now is None else now
+        with self._lock, self._db:
+            row = self._db.execute("SELECT id, system_id FROM learned_systems WHERE wacn=? AND sysid=?",
+                                   (wacn, sysid)).fetchone()
+            if row:
+                self._db.execute("UPDATE learned_systems SET last_seen=?, nac=CASE WHEN ?>0 THEN ? ELSE nac END "
+                                 "WHERE id=?", (now, nac, nac, row["id"]))
+                lsys_id, linked = row["id"], row["system_id"]
+            else:
+                lsys_id = self._db.execute(
+                    "INSERT INTO learned_systems(wacn, sysid, nac, source, first_seen, last_seen) "
+                    "VALUES(?,?,?,?,?,?)", (wacn, sysid, nac, source, now, now)).lastrowid
+                linked = None
+            if linked is None:
+                target = self.saved_system_for(wacn, sysid)
+                if target is None and link_to is not None:
+                    # Only a saved system that doesn't name a different WACN/system ID.
+                    row = self._db.execute("SELECT wacn, sysid FROM systems WHERE id=?", (link_to,)).fetchone()
+                    if row and self._hex_int(row["wacn"]) in (None, 0, wacn) \
+                            and self._hex_int(row["sysid"]) in (None, 0, sysid):
+                        target = link_to
+                if target is not None:
+                    self._db.execute("UPDATE learned_systems SET system_id=? WHERE id=?", (target, lsys_id))
+        return lsys_id
+
+    def link_learned_system(self, lsys_id: int, system_id: Optional[int]) -> None:
+        with self._lock, self._db:
+            self._db.execute("UPDATE learned_systems SET system_id=? WHERE id=?", (system_id, lsys_id))
+
+    def get_learned_system(self, lsys_id: int) -> Optional[dict]:
+        row = self._db.execute("SELECT * FROM learned_systems WHERE id=?", (lsys_id,)).fetchone()
+        return dict(row) if row else None
+
+    def learned_system_for_saved(self, system_id: int) -> Optional[dict]:
+        row = self._db.execute("SELECT * FROM learned_systems WHERE system_id=? ORDER BY last_seen DESC LIMIT 1",
+                               (system_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_learned_systems(self) -> list[dict]:
+        with self._lock:
+            rows = [dict(r) for r in self._db.execute(
+                """SELECT l.*, s.name AS saved_name,
+                          (SELECT COUNT(*) FROM learned_sites WHERE lsys_id=l.id) AS site_count,
+                          (SELECT COUNT(*) FROM learned_talkgroups WHERE lsys_id=l.id) AS talkgroup_count,
+                          (SELECT COUNT(*) FROM learned_units WHERE lsys_id=l.id) AS unit_count
+                   FROM learned_systems l LEFT JOIN systems s ON s.id=l.system_id
+                   ORDER BY l.last_seen DESC""")]
+        return rows
+
+    def learned_site(self, lsys_id: int, rfss: int, site: int, cc_mhz: Optional[float],
+                     alt_cc: list[float], source: str, now: Optional[float] = None,
+                     verified: bool = False, decode_rate: Optional[float] = None) -> None:
+        """Record a site. A site we decoded ourselves stays 'decoded' even when
+        another site later announces it as adjacent."""
+        now = time.time() if now is None else now
+        alt = ",".join(f"{f:.5f}".rstrip("0").rstrip(".") for f in alt_cc)
+        with self._lock, self._db:
+            row = self._db.execute("SELECT id, source FROM learned_sites WHERE lsys_id=? AND rfss=? AND site=?",
+                                   (lsys_id, rfss, site)).fetchone()
+            if row is None:
+                self._db.execute(
+                    "INSERT INTO learned_sites(lsys_id, rfss, site, cc_mhz, alt_cc, source, first_seen, last_seen, "
+                    "last_verified, decode_rate) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (lsys_id, rfss, site, cc_mhz, alt, source, now, now,
+                     now if verified else None, decode_rate if verified else None))
+                return
+            keep_source = row["source"] == "decoded" and source != "decoded"
+            sets = ["last_seen=?"]
+            vals: list = [now]
+            if cc_mhz:
+                sets.append("cc_mhz=?"); vals.append(cc_mhz)
+            if alt and not keep_source:
+                sets.append("alt_cc=?"); vals.append(alt)
+            if not keep_source:
+                sets.append("source=?"); vals.append(source)
+            if verified:
+                sets.append("last_verified=?"); vals.append(now)
+                if decode_rate is not None:
+                    sets.append("decode_rate=?"); vals.append(decode_rate)
+            self._db.execute(f"UPDATE learned_sites SET {', '.join(sets)} WHERE id=?", (*vals, row["id"]))
+
+    def list_learned_sites(self, lsys_id: int) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                "SELECT * FROM learned_sites WHERE lsys_id=? ORDER BY rfss, site", (lsys_id,))]
+
+    def learned_call(self, lsys_id: int, tgid: int, now: float, hour: int) -> None:
+        """A call started on tgid: count it and its local hour."""
+        with self._lock, self._db:
+            row = self._db.execute("SELECT hours FROM learned_talkgroups WHERE lsys_id=? AND tgid=?",
+                                   (lsys_id, tgid)).fetchone()
+            hours = [0] * 24
+            if row and row["hours"]:
+                try:
+                    hours = [int(x) for x in row["hours"].split(",")][:24] + [0] * 24
+                    hours = hours[:24]
+                except ValueError:
+                    hours = [0] * 24
+            hours[hour % 24] += 1
+            text = ",".join(map(str, hours))
+            self._db.execute(
+                """INSERT INTO learned_talkgroups(lsys_id, tgid, first_heard, last_heard, calls, hours)
+                   VALUES(?,?,?,?,1,?)
+                   ON CONFLICT(lsys_id, tgid) DO UPDATE SET last_heard=excluded.last_heard,
+                     calls=calls+1, hours=excluded.hours""",
+                (lsys_id, tgid, now, now, text))
+
+    def learned_call_end(self, lsys_id: int, tgid: int, now: float, encrypted: Optional[bool],
+                         units: list[int]) -> None:
+        """A call ended: note whether it was encrypted (None: never followed,
+        so unknown) and the radio units heard on it."""
+        with self._lock, self._db:
+            col = {True: "enc_calls", False: "clear_calls"}.get(encrypted)
+            self._db.execute(
+                f"UPDATE learned_talkgroups SET last_heard=?{f', {col}={col}+1' if col else ''} "
+                "WHERE lsys_id=? AND tgid=?", (now, lsys_id, tgid))
+            for unit in units:
+                row = self._db.execute("SELECT talkgroups FROM learned_units WHERE lsys_id=? AND unit=?",
+                                       (lsys_id, unit)).fetchone()
+                tgs = [t for t in (row["talkgroups"].split(",") if row and row["talkgroups"] else []) if t]
+                if str(tgid) in tgs:
+                    tgs.remove(str(tgid))
+                tgs = ([str(tgid)] + tgs)[:20]
+                self._db.execute(
+                    """INSERT INTO learned_units(lsys_id, unit, first_heard, last_heard, calls, talkgroups)
+                       VALUES(?,?,?,?,1,?)
+                       ON CONFLICT(lsys_id, unit) DO UPDATE SET last_heard=excluded.last_heard,
+                         calls=calls+1, talkgroups=excluded.talkgroups""",
+                    (lsys_id, unit, now, now, ",".join(tgs)))
+
+    def learned_talkgroups(self, lsys_id: int, unknown_only: bool = False,
+                           include_hidden: bool = False, limit: int = 500) -> list[dict]:
+        """Talkgroups heard on a learned system. unknown_only leaves out any
+        with a name, here or in the linked saved system. Each row carries the
+        newest call with saved audio (latest_call), for a quick listen."""
+        lsys = self.get_learned_system(lsys_id)
+        if not lsys:
+            return []
+        named: set[int] = set()
+        if lsys["system_id"] is not None:
+            named = {t["tgid"] for t in self.list_talkgroups(lsys["system_id"])
+                     if (t["alpha"] or t["description"]).strip()}
+        where = ["lsys_id=?"]
+        if unknown_only:
+            where.append("name=''")
+        if not include_hidden:
+            where.append("hidden=0")
+        sql = (f"""SELECT lt.*,
+                     (SELECT id FROM calls c WHERE c.tgid=lt.tgid AND c.file IS NOT NULL
+                      ORDER BY c.started DESC LIMIT 1) AS latest_call
+                   FROM learned_talkgroups lt WHERE {' AND '.join(where)}
+                   ORDER BY (enc_calls>0 AND clear_calls=0), calls DESC, tgid LIMIT ?""")
+        with self._lock:
+            rows = [dict(r) for r in self._db.execute(sql, (lsys_id, max(1, min(int(limit), 5000))))]
+        out = []
+        for r in rows:
+            if unknown_only and r["tgid"] in named:
+                continue
+            r["encrypted_only"] = bool(r["enc_calls"] and not r["clear_calls"])
+            r["hours"] = [int(x) for x in r["hours"].split(",")] if r["hours"] else [0] * 24
+            out.append(r)
+        return out
+
+    def update_learned_talkgroup(self, lsys_id: int, tgid: int, name: Optional[str] = None,
+                                 hidden: Optional[bool] = None) -> bool:
+        sets, vals = [], []
+        if name is not None:
+            sets.append("name=?"); vals.append(name)
+        if hidden is not None:
+            sets.append("hidden=?"); vals.append(1 if hidden else 0)
+        if not sets:
+            return False
+        with self._lock, self._db:
+            cur = self._db.execute(f"UPDATE learned_talkgroups SET {', '.join(sets)} WHERE lsys_id=? AND tgid=?",
+                                   (*vals, lsys_id, tgid))
+        return cur.rowcount > 0
+
+    def learned_names_for_saved(self, system_id: int) -> dict[int, str]:
+        """Names you gave learned talkgroups of the systems linked to a saved
+        system. They go into OP25's tags file next to the saved names."""
+        with self._lock:
+            return {r["tgid"]: r["name"] for r in self._db.execute(
+                """SELECT lt.tgid, lt.name FROM learned_talkgroups lt
+                   JOIN learned_systems l ON l.id=lt.lsys_id
+                   WHERE l.system_id=? AND lt.name!=''""", (system_id,))}
+
+    def list_learned_units(self, lsys_id: int, limit: int = 500) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                "SELECT * FROM learned_units WHERE lsys_id=? ORDER BY last_heard DESC LIMIT ?",
+                (lsys_id, max(1, min(int(limit), 5000))))]
+
+    def prune_candidates(self, older_than: float) -> int:
+        with self._lock, self._db:
+            return self._db.execute("DELETE FROM learn_candidates WHERE created<?", (older_than,)).rowcount

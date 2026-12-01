@@ -464,6 +464,17 @@
   <!-- ── GROUPS page ──────────────────────────────────────────────────────── -->
   <main id="page-groups" class="page">
     <div class="groups-page">
+      <div class="calls-views groups-views" role="tablist">
+        <button class="calls-view active" data-gview="all" role="tab">All</button>
+        <button class="calls-view" data-gview="unknown" role="tab">Unknown <span id="unknown-count" class="view-count"></span></button>
+      </div>
+      <div id="unknown-view" hidden>
+        <div class="groups-meta" id="unknown-meta">Talkgroups heard on the air that have no name yet.</div>
+        <ul class="tg-list" id="unknown-list"></ul>
+        <button class="restart-btn" id="unknown-show-hidden" hidden>Show hidden</button>
+        <audio id="unknown-player" preload="none"></audio>
+      </div>
+      <div id="groups-all-view">
       <div class="groups-search-wrap">
         <input id="tg-search" class="groups-search" type="search"
           placeholder="Search talkgroups…"
@@ -473,6 +484,7 @@
       <ul class="tg-list" id="tg-list">
         <li class="call-item-empty">Loading talkgroups…</li>
       </ul>
+      </div>
     </div>
   </main>
 
@@ -618,5 +630,6 @@
   <script src="receivers.js"></script>
   <script src="analog.js"></script>
   <script src="calls.js"></script>
+  <script src="learn.js"></script>
 </body>
 </html>

@@ -50,13 +50,26 @@ TALKGROUPS = [
     (31001, "EMS Dispatch"),
     (31002, "EMS TAC"),
     (41001, "Public Works"),
+    # Not in any tags file: they show up under Groups → Unknown.
+    (51001, None),
+    (51002, None),
+    (61001, None),          # always encrypted
 ]
-TAGS = dict(TALKGROUPS)
+TAGS = {tg: tag for tg, tag in TALKGROUPS if tag}
+ENCRYPTED = {61001}
 
 SYSNAME  = "Demo County P25"
 CC_FREQ  = 851012500
 VOICE_FREQS = [852337500, 853112500, 854587500]
 NAC, WACN, SYSID = 0x293, 0xBEE00, 0x293
+RFSS, SITE = 1, 3
+SECONDARY_CC = 851262500
+# Other sites of the system, as the control channel announces them
+# (OP25's adjacent_data: keyed by control channel frequency in Hz).
+ADJACENT = {
+    852012500: {"rfid": 1, "stid": 4, "uplink": 807012500, "table": 0},
+    853587500: {"rfid": 2, "stid": 1, "uplink": 808587500, "table": 0},
+}
 
 FRAME_SAMPLES = 160                 # 20 ms @ 8 kHz, as OP25 sends
 FRAME_SECONDS = FRAME_SAMPLES / 8000
@@ -76,6 +89,7 @@ state = {
     "hold_tgid": None,
     "blacklist": set(),
     "emergency_next": False,   # flag the next call as a P25 emergency
+    "bg": None,            # a call OP25 sees granted but doesn't follow
 }
 
 
@@ -112,6 +126,13 @@ def tick():
                 "emergency": state["emergency_next"],
             }
             state["emergency_next"] = False
+    bg = state["bg"]
+    if bg and now >= bg["until"]:
+        state["bg"] = None
+    elif bg is None and not state["hung"] and random.random() < 0.02:
+        choices = [tg for tg, _ in TALKGROUPS if tg not in state["blacklist"]]
+        state["bg"] = {"tgid": random.choice(choices), "freq": random.choice(VOICE_FREQS),
+                       "src": random.randint(1000000, 9999999), "until": now + random.uniform(3, 6)}
 
 
 def signal_rate(now):
@@ -139,9 +160,14 @@ def multi_rx_update():
             "json_type": "trunk_update",
             "0": {
                 "type": "p25", "system": SYSNAME, "rxchan": CC_FREQ,
-                "nac": NAC, "wacn": WACN, "sysid": SYSID,
+                "nac": NAC, "wacn": WACN, "sysid": SYSID, "syid": SYSID,
+                "rfid": RFSS, "stid": SITE, "txchan": CC_FREQ - 45000000,
+                "secondary": [SECONDARY_CC],
                 "last_tsbk": state["last_tsbk"],
-                "top_line": f"P25  System {WACN:X}-{SYSID:X}  NAC {NAC:X}  CC {CC_FREQ/1e6:f}  tsbks {state['tsbks']}",
+                "top_line": f"P25  System {WACN:X}-{SYSID:X}  Site {RFSS}.{SITE}  NAC {NAC:X}  "
+                            f"CC {CC_FREQ/1e6:f}  tsbks {state['tsbks']}",
+                "frequency_data": frequency_data(call),
+                "adjacent_data": {str(f): d for f, d in ADJACENT.items()},
             },
             "nac": 0,
         }
@@ -157,11 +183,22 @@ def multi_rx_update():
                   "tgid": voice_tgid,
                   "tag": TAGS.get(voice_tgid, f"Talkgroup {voice_tgid}") if voice_tgid else "Idle",
                   "system": SYSNAME, "srcaddr": call["src"] if call else 0, "srctag": "",
-                  "encrypted": 0, "emergency": 1 if call and call.get("emergency") else 0,
+                  "encrypted": 1 if call and call["tgid"] in ENCRYPTED else 0,
+                  "emergency": 1 if call and call.get("emergency") else 0,
                   "hold_tgid": hold or 0, "msgqid": 1,
                   "error": int(state["error_hz"] * 0.8) if call else None, "ppm": 0.0},
         }
         return [trunk, chans]
+
+
+def frequency_data(call):
+    """Grants on the control channel, like tk_p25: tgids as strings, "" idle."""
+    out = {str(CC_FREQ): {"type": "control", "tgids": [], "srcaddrs": []}}
+    for c in (call, state["bg"]):
+        if c:
+            out[str(c["freq"])] = {"type": "voice", "tgids": [str(c["tgid"]), str(c["tgid"])],
+                                   "srcaddrs": [c["src"], c["src"]], "last_activity": "  Now"}
+    return out
 
 
 def ui_command(cmd, arg1):

@@ -223,6 +223,11 @@ class CallLog:
     def prune(self) -> int:
         cutoff = time.time() - self.keep_days * 86400
         files = self.store.prune_calls(cutoff, self.keep_bytes)
+        # Learn-mode sweep candidates go after a month, with the call log.
+        try:
+            self.store.prune_candidates(time.time() - 30 * 86400)
+        except Exception:
+            pass
         for rel in files:
             p = self.path_of({"file": rel})
             if p:

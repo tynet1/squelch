@@ -1524,3 +1524,18 @@ select.config-input { width: auto; min-width: 96px; }
 .replay-btn { color: var(--text-dim); margin-right: 8px; }
 .replay-btn svg { width: 20px; height: 20px; }
 .replay-btn.active { border-color: var(--accent); color: var(--accent); }
+
+/* ── Groups → Unknown (learned talkgroups) ─────────────────────────────── */
+#groups-all-view, #unknown-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#groups-all-view[hidden], #unknown-view[hidden] { display: none; }
+.view-count { font-variant-numeric: tabular-nums; opacity: 0.8; }
+.unk-row { align-items: flex-start; }
+.unk-row .tg-action-btn { flex-shrink: 0; }
+.unk-row .unk-hide, .unk-name .tg-action-btn { width: auto; padding: 0 10px; font-size: 12px; }
+.unk-play:disabled { opacity: 0.35; }
+.unk-name { display: flex; gap: 6px; margin-top: 6px; }
+.unk-input { padding: 7px 10px; font-size: 14px; }
+.unk-badge { font-size: 10px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
+  color: var(--warn); border: 1px solid var(--warn); border-radius: 6px; padding: 1px 5px; margin-left: 6px; }
+.unk-badge.enc { color: var(--danger); border-color: var(--danger); }
+#unknown-show-hidden { margin: 4px 16px 12px; }
