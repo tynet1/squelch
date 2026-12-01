@@ -34,7 +34,8 @@ PASSES = 6
 KEEP_DAYS = 30
 
 SweepFn = Callable[..., Awaitable[list]]
-# check(run, candidate dict, dongle) -> verdict dict update; None = no checker yet
+# check(run, candidate, dongle) sets candidate["verdict"] and returns more
+# candidates to check (control channels the system it found announces).
 CheckFn = Callable[[LearnRun, dict, dict], Awaitable[None]]
 
 
@@ -119,14 +120,31 @@ class Engine:
             await queue.put(c)
 
     async def _check_loop(self, run: LearnRun, queue: asyncio.Queue, dongle: dict) -> None:
+        extra: list[dict] = []        # control channels announced by systems found so far
+        sweeping = True
         while True:
-            cand = await queue.get()
-            if cand is None:
+            if sweeping:
+                cand = await queue.get()
+                if cand is None:
+                    sweeping = False
+                    continue
+            elif extra:
+                cand = extra.pop(0)
+            else:
                 return
             if cand.get("verdict"):
-                continue        # already settled (e.g. found as another site's channel)
-            await self.check(run, cand, dongle)
+                # Already settled (announced by a system found earlier).
+                try:
+                    self.store.set_candidate_verdict(run.id, cand["freq_mhz"], cand["verdict"],
+                                                     cand.get("lsys_id"))
+                except Exception:
+                    pass
+                continue
+            more = await self.check(run, cand, dongle)
+            extra.extend(more or [])
             try:
+                if cand.get("source") == "announced":
+                    self.store.save_candidates(run.id, [cand])
                 self.store.set_candidate_verdict(run.id, cand["freq_mhz"], cand.get("verdict", ""),
                                                  cand.get("lsys_id"))
             except Exception:

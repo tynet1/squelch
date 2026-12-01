@@ -1,0 +1,267 @@
+"""
+Tracker: check learn-mode candidates with OP25 (learn mode, stages 2 and 3).
+
+For each candidate, strongest first, a private OP25 (multi_rx) is started on
+the learn dongle with that one frequency as its control channel list and NAC
+"any". If control-channel messages decode within LOCK_SECONDS it is a P25
+control channel: OP25 stays on it for HARVEST_SECONDS while a learner keeps
+the system's identity, site, secondary control channels, adjacent sites,
+grants and units. Otherwise it is "not P25", or "strong but undecodable"
+when it stood STRONG_DB or more above the floor (simulcast, or C4FM that the
+CQPSK demodulator can't take: a strong miss is retried once with the C4FM
+demodulator).
+
+Control channels the found system announces (secondaries, other sites) are
+settled without another check when they were also candidates, and the ones
+the sweep never saw are added to the queue, so neighbouring sites get
+checked too.
+
+This OP25 runs on its own ports (HTTP 8090, audio UDP 23457), so the normal
+status poller and audio hub never see it. Its config goes next to the run's
+sweep files.
+
+Timing depends on the hardware spike: how long OP25 takes to lock a known
+control channel decides LOCK_SECONDS (SQUELCH_LEARN_LOCK), and whether a
+restart per candidate is fast enough or one OP25 should hunt a list instead.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import signal
+import time
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional
+
+import httpx
+
+from . import op25_client, op25_config
+from .learn_mode import LearnRun
+from .learner import Learner, adjacent_sites, identity, site_of
+from .paths import ROOT
+from .watchdog import extract_progress
+
+log = logging.getLogger("squelch.learn")
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except ValueError:
+        return default
+
+
+LOCK_SECONDS = _env_float("SQUELCH_LEARN_LOCK", 12)       # time to decode a control channel
+HARVEST_SECONDS = _env_float("SQUELCH_LEARN_HARVEST", 45)  # time on a found control channel
+STRONG_DB = 20.0
+HTTP_PORT = 8090
+AUDIO_PORT = 23457
+OP25_APP = Path(os.getenv("SQUELCH_OP25_APP", str(ROOT / "op25" / "op25" / "gr-op25_repeater" / "apps")))
+# Development: a command template run instead of multi_rx, e.g.
+#   python3 scripts/mock_op25.py --http-port {port} --learn-cc {freq_hz} --audio udp://127.0.0.1:{audio}
+OP25_CMD = os.getenv("SQUELCH_LEARN_OP25_CMD", "")
+
+
+def learn_config(freq_mhz: float, dongle: dict, sample_rate: int = 1000000, c4fm: bool = False) -> dict:
+    """multi_rx config: one dongle, one channel, one candidate, NAC any."""
+    system = {"name": "Learn", "control_channels": [f"{freq_mhz:.6f}".rstrip("0").rstrip(".")],
+              "nac": "0", "wacn": "0", "sysid": "0", "modulation": "c4fm" if c4fm else "cqpsk"}
+    sdr = op25_config.normalize_sdr({"mode": "single", "sample_rate": sample_rate,
+                                     "control": {k: dongle[k] for k in ("serial", "gain", "ppm") if k in dongle}})
+    cfg = op25_config.build_op25_config(system, sdr)
+    cfg["terminal"]["terminal_type"] = f"http:127.0.0.1:{HTTP_PORT}"
+    for ch in cfg["channels"]:
+        ch["destination"] = f"udp://127.0.0.1:{AUDIO_PORT}"
+    return cfg
+
+
+async def launch_op25(cfg: dict, freq_mhz: float, workdir: Path) -> asyncio.subprocess.Process:
+    workdir.mkdir(parents=True, exist_ok=True)
+    path = workdir / "op25-learn.json"
+    path.write_text(json.dumps(cfg, indent=2))
+    if OP25_CMD:
+        cmd = OP25_CMD.format(port=HTTP_PORT, audio=AUDIO_PORT, freq_hz=int(round(freq_mhz * 1e6)),
+                              config=path).split()
+        cwd = str(ROOT)
+    else:
+        cmd = ["/usr/bin/python3", str(OP25_APP / "multi_rx.py"), "-c", str(path), "-v", "1"]
+        cwd = str(OP25_APP)
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "op25_ext"))
+    log_file = open(workdir / "op25-learn.log", "ab")
+    try:
+        return await asyncio.create_subprocess_exec(*cmd, cwd=cwd, env=env, stdout=log_file,
+                                                    stderr=log_file, start_new_session=True)
+    finally:
+        log_file.close()
+
+
+async def stop_op25(proc) -> None:
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), 8)
+    except asyncio.TimeoutError:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        await proc.wait()
+    await asyncio.sleep(1.0)       # let libusb release the dongle
+
+
+async def fetch_update() -> Optional[list]:
+    async with httpx.AsyncClient() as client:
+        return await op25_client.fetch_update(client, f"http://127.0.0.1:{HTTP_PORT}", timeout=2.0)
+
+
+def mhz(f: float) -> str:
+    return f"{f:.5f}".rstrip("0").rstrip(".")
+
+
+def _same(a: float, b: float) -> bool:
+    return abs(a - b) < 0.003      # MHz; within half a raster step
+
+
+class Tracker:
+    def __init__(self, store, workdir: Callable[[LearnRun], Path],
+                 launch: Callable[..., Awaitable[Any]] = launch_op25,
+                 stop: Callable[[Any], Awaitable[None]] = stop_op25,
+                 fetch: Callable[[], Awaitable[Optional[list]]] = fetch_update,
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+                 clock: Callable[[], float] = time.monotonic,
+                 lock_seconds: float = LOCK_SECONDS, harvest_seconds: float = HARVEST_SECONDS,
+                 sample_rate: Optional[int] = None,
+                 on_system: Optional[Callable[[LearnRun, int, bool], Awaitable[None]]] = None):
+        self.store = store
+        self.workdir = workdir
+        self.launch, self.stop, self.fetch = launch, stop, fetch
+        self.sleep, self.clock = sleep, clock
+        self.lock_seconds, self.harvest_seconds = lock_seconds, harvest_seconds
+        self.sample_rate = sample_rate
+        self.on_system = on_system
+        self.learner = Learner(store, enabled=True)
+
+    async def __call__(self, run: LearnRun, cand: dict, dongle: dict) -> list[dict]:
+        """Check one candidate; returns control channels to check next."""
+        freq = cand["freq_mhz"]
+        cand["verdict"] = "checking"
+        run.stage = "checking"
+        run.message = f"Checking {mhz(freq)} MHz with OP25."
+        run.changed()
+        strong = (cand.get("margin_db") or 0) >= STRONG_DB
+        update = await self._try(run, cand, dongle, c4fm=False)
+        if update is None and strong:
+            run.message = f"{mhz(freq)} MHz is strong but didn't decode; trying the C4FM demodulator."
+            run.changed()
+            update = await self._try(run, cand, dongle, c4fm=True)
+        if update is None:
+            cand["verdict"] = "undecodable" if strong else "not_p25"
+        return self.take_pending()
+
+    async def _try(self, run: LearnRun, cand: dict, dongle: dict, c4fm: bool) -> Optional[list]:
+        freq = cand["freq_mhz"]
+        rate = self.sample_rate or self._sample_rate()
+        proc = await self.launch(learn_config(freq, dongle, rate, c4fm), freq, self.workdir(run))
+        try:
+            update = await self._wait_for_lock()
+            if update is None:
+                return None
+            await self._harvest(run, cand, update)
+            return update
+        finally:
+            await self.stop(proc)
+
+    @staticmethod
+    def _sample_rate() -> int:
+        try:
+            return op25_config.load_sdr()["sample_rate"]
+        except Exception:
+            return 1000000
+
+    async def _wait_for_lock(self) -> Optional[list]:
+        """The first update showing control channel messages moving and the
+        system's identity, or None after lock_seconds."""
+        start = self.clock()
+        baseline = None
+        while self.clock() - start < self.lock_seconds:
+            update = await self.fetch()
+            progress = extract_progress(update) if update else None
+            if progress is not None:
+                if baseline is None:
+                    baseline = progress
+                elif progress != baseline and identity(op25_client.p25_system(update)):
+                    return update
+            await self.sleep(0.5)
+        return None
+
+    async def _harvest(self, run: LearnRun, cand: dict, update: list) -> None:
+        sys_ = op25_client.p25_system(update) or {}
+        wacn, sysid, nac = identity(sys_)
+        new = self.store.saved_system_for(wacn, sysid) is None and \
+            not any(s["wacn"] == wacn and s["sysid"] == sysid for s in self.store.list_learned_systems())
+        self.learner.observe(update, source="learn")
+        lsys = self.learner.lsys_id
+        site = site_of(sys_) or {}
+        label = f"system {wacn:X}-{sysid:X}" + (f", site {site['rfss']}-{site['site']}" if site else "")
+        cand.update(verdict="p25_cc", lsys_id=lsys, detail=label)
+        if lsys not in run.systems:
+            run.systems.append(lsys)
+            if self.on_system:
+                try:
+                    await self.on_system(run, lsys, new)
+                except Exception:
+                    log.exception("learn: new-system hook")
+        run.stage = "tracking"
+        run.message = f"{mhz(cand['freq_mhz'])} MHz is a P25 control channel ({label}). Collecting sites and talkgroups."
+        run.changed()
+
+        end = self.clock() + self.harvest_seconds
+        last = update
+        while self.clock() < end and run.deadline - time.time() > 2:
+            await self.sleep(1.0)
+            u = await self.fetch()
+            if u:
+                self.learner.observe(u, source="learn")
+                last = u
+        self.learner.flush()
+        self._settle_announced(run, last)
+
+    def _settle_announced(self, run: LearnRun, update: list) -> None:
+        """Mark candidates the found system announces as its control
+        channels, and queue the announced ones the sweep didn't see."""
+        sys_ = op25_client.p25_system(update) or {}
+        site = site_of(sys_) or {}
+        announced = [(f, f"secondary control channel of site {site.get('rfss')}-{site.get('site')}")
+                     for f in site.get("alt", [])]
+        announced += [(a["cc"], f"site {a['rfss']}-{a['site']} (announced)") for a in adjacent_sites(sys_)
+                      if (a["rfss"], a["site"]) != (site.get("rfss"), site.get("site"))]
+        lsys = self.learner.lsys_id
+        for freq, why in announced:
+            match = next((c for c in run.candidates if _same(c["freq_mhz"], freq)), None)
+            if match is None:
+                run.candidates.append({"freq_mhz": freq, "verdict": "", "source": "announced",
+                                       "detail": why, "power_db": None, "duty": None, "margin_db": None})
+                self.pending.append(run.candidates[-1])
+            elif not match.get("verdict"):
+                if why.startswith("secondary"):
+                    match.update(verdict="p25_cc", lsys_id=lsys, detail=why)
+                else:
+                    match["detail"] = why     # another site: still worth decoding to verify
+        run.changed()
+
+    @property
+    def pending(self) -> list:
+        if not hasattr(self, "_pending"):
+            self._pending: list[dict] = []
+        return self._pending
+
+    def take_pending(self) -> list[dict]:
+        out, self._pending = self.pending, []
+        return out

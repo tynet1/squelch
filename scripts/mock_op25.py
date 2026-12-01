@@ -357,9 +357,22 @@ def main():
     ap.add_argument("--audio", default="udp://127.0.0.1:23456", help="UDP audio destination")
     ap.add_argument("--signal", default="34",
                     help="control-channel TSBKs per second, or 'wander' (default 34)")
+    ap.add_argument("--learn-cc", type=int, default=0,
+                    help="learn mode: act as OP25 tuned to this control channel (Hz). Decodes only on the "
+                         "mock system's channels (851.0125, its secondary 851.2625, site 1-4 on 852.0125)")
     ap.add_argument("--blacklist", default="",
                     help="OP25 blacklist file, re-read on reload (e.g. config/squelch_blacklist.tsv)")
     args = ap.parse_args()
+    global CC_FREQ, SITE, WACN, SYSID, NAC
+    if args.learn_cc:
+        sites = {851012500: 3, SECONDARY_CC: 3, 852012500: 4}
+        if args.learn_cc in sites:
+            CC_FREQ, SITE = args.learn_cc, sites[args.learn_cc]
+        else:
+            # Nothing decodes here: no messages, no identity (like a pager or noise).
+            CC_FREQ = args.learn_cc
+            WACN = SYSID = NAC = 0
+            state["hung"] = True
     state["blacklist_file"] = args.blacklist
     state["blacklist"] = read_blacklist(args.blacklist)
     state["signal"] = set_signal(args.signal)
