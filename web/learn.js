@@ -241,14 +241,32 @@
         <span class="learn-bar"><span style="width:${Math.round((sw.done || 0) * 100)}%"></span></span>
         <span class="learn-passes">${sw.passes || 0} pass${sw.passes === 1 ? '' : 'es'}</span></div>`;
     }).join('');
-    $('learn-cands').innerHTML = run.candidates.length ? run.candidates.map(c => `
+    $('learn-cands').innerHTML = run.candidates.length ? run.candidates.map(candHtml).join('')
+      : '<li class="call-item-empty">No candidates yet</li>';
+  }
+
+  const candHtml = c => `
       <li class="tg-item learn-cand v-${esc(c.verdict || 'none')}">
-        <span class="tg-tgid">${Number(c.freq_mhz).toFixed(4)}</span>
+        <span class="tg-tgid">${Number(c.freq_mhz).toFixed(5).replace(/0$/, "")}</span>
         <span class="call-info">
           <span class="call-tg">${esc(VERDICTS[c.verdict || ''] || c.verdict)}</span>
           <span class="call-bits">${c.power_db != null ? `${Number(c.power_db).toFixed(1)} dB` : ''}${c.duty != null ? ` · on ${Math.round(c.duty * 100)}% of passes` : ''}${c.detail ? ' · ' + esc(c.detail) : ''}</span>
         </span>
-      </li>`).join('') : '<li class="call-item-empty">No candidates yet</li>';
+      </li>`;
+
+  let lastShown = null;
+  async function renderLastRun() {
+    const last = st.last;
+    $('learn-lastrun').hidden = !last || !last.id;
+    if (!last || !last.id) return;
+    $('learn-lastmsg').textContent = last.message || '';
+    if (lastShown === last.id) return;
+    try {
+      const rows = await api('GET', `/api/learn/runs/${encodeURIComponent(last.id)}/candidates`);
+      lastShown = last.id;
+      $('learn-lastcands').innerHTML = rows.length ? rows.map(candHtml).join('')
+        : '<li class="call-item-empty">No always-on carriers found</li>';
+    } catch (_) {}
   }
 
   async function renderSystems() {
@@ -271,7 +289,8 @@
     if (!st) return;
     $('learn-setup').hidden = st.active;
     $('learn-progress').hidden = !st.active;
-    if (st.active) renderRun(); else renderSetup();
+    $('learn-lastrun').hidden = true;
+    if (st.active) renderRun(); else { renderSetup(); renderLastRun(); }
   }
 
   window.onLearnStatus = s => {

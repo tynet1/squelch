@@ -867,3 +867,26 @@ class Store:
                 out.append({"mhz": mhz, "rfss": site["rfss"], "site": site["site"],
                             "kind": kind, "source": site["source"]})
         return out
+
+    def save_candidates(self, run_id: str, cands: list[dict], now: Optional[float] = None) -> None:
+        now = time.time() if now is None else now
+        with self._lock, self._db:
+            for c in cands:
+                self._db.execute(
+                    """INSERT INTO learn_candidates(run_id, freq_mhz, power_db, duty, created)
+                       VALUES(?,?,?,?,?)
+                       ON CONFLICT(run_id, freq_mhz) DO UPDATE SET power_db=excluded.power_db,
+                         duty=excluded.duty""",
+                    (run_id, c["freq_mhz"], c.get("power_db"), c.get("duty"), now))
+
+    def set_candidate_verdict(self, run_id: str, freq_mhz: float, verdict: str,
+                              lsys_id: Optional[int] = None, now: Optional[float] = None) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE learn_candidates SET verdict=?, lsys_id=?, checked_at=? WHERE run_id=? AND freq_mhz=?",
+                (verdict, lsys_id, time.time() if now is None else now, run_id, freq_mhz))
+
+    def list_candidates(self, run_id: str) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                "SELECT * FROM learn_candidates WHERE run_id=? ORDER BY power_db DESC", (run_id,))]

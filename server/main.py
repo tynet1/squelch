@@ -31,7 +31,7 @@ from . import alerts
 from .security import RequestGuard
 from .signal_quality import SignalMeter
 from .learner import Learner
-from . import learn_mode
+from . import learn_mode, learn_engine
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
@@ -202,7 +202,8 @@ async def _learn_changed(snapshot: dict):
 
 
 # Learn mode (learn_mode.py): takes the dongles off OP25 to find systems.
-learn = learn_mode.LearnMode(store, on_change=_learn_changed, analog_busy=lambda: analog.tuner.running)
+learn = learn_mode.LearnMode(store, engine=learn_engine.Engine(store), on_change=_learn_changed,
+                             analog_busy=lambda: analog.tuner.running)
 
 
 watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status, try_fallback=_try_fallback_ccs),
@@ -781,6 +782,12 @@ async def learn_start(body: LearnStart):
         return await learn.start(body.bands, body.minutes)
     except learn_mode.LearnError as e:
         raise HTTPException(409, str(e))
+
+
+@app.get("/api/learn/runs/{run_id}/candidates")
+async def learn_candidates(run_id: str):
+    """What a run found (also after it ended), strongest first."""
+    return await asyncio.to_thread(store.list_candidates, run_id[:64])
 
 
 @app.post("/api/learn/stop")

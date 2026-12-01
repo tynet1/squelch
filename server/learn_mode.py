@@ -228,7 +228,7 @@ class LearnMode:
             run.stage = "done"
             summary = {
                 "id": run.id, "bands": run.bands, "started": run.started, "ended": time.time(),
-                "reason": reason, "candidates": len(run.candidates),
+                "reason": reason, "message": run.message, "candidates": len(run.candidates),
                 "control_channels": sum(1 for c in run.candidates if c.get("verdict") == "p25_cc"),
                 "systems": run.systems,
             }
