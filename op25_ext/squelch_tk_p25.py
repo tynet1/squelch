@@ -1,9 +1,16 @@
 """
 Squelch trunking module for boatbod OP25 multi_rx.py.
 
-Thin wrapper around upstream tk_p25 that adds one behaviour: a receiver
-whose channel config has "squelch_role": "control" is pinned to the P25
-control channel and never follows voice grants.
+Thin wrapper around upstream tk_p25 that adds two behaviours:
+
+1. A receiver whose channel config has "squelch_role": "control" is pinned
+   to the P25 control channel and never follows voice grants.
+2. The "reload" command (which upstream uses to re-read the blacklist and
+   whitelist) also re-reads the talkgroup tags file (names and priorities)
+   and the radio unit tags file, so priority changes made in Squelch apply
+   without restarting OP25. Upstream already preempts a call for a waiting
+   talkgroup with a lower priority number; it just only read the
+   priorities at start.
 
 Why: upstream tk_p25 hands the control channel to whichever receiver is
 idle, and any receiver (including the one on the control channel) may jump
@@ -35,11 +42,14 @@ REQUIRED_METHODS = {
         "tune_cc": ["self", "freq"],
         "check_expired_hold": ["self", "curr_time"],
         "idle_rx": ["self"],
+        "ui_command": ["self", "cmd", "data", "curr_time"],
     },
     "p25_system": {
         "has_cc": ["self", "msgq_id"],
         "release_cc": ["self", "msgq_id"],
         "get_cc": ["self", "msgq_id"],
+        "read_tags_file": ["self", "tags_file"],
+        "read_rids_file": ["self", "tags_file"],
     },
     "rx_ctl": {
         "add_receiver": ["self", "msgq_id", "config", "meta_q", "freq"],
@@ -49,7 +59,7 @@ REQUIRED_METHODS = {
 #   class -> instance attributes this module reads or writes
 REQUIRED_ATTRS = {
     "p25_receiver": ["self.config", "self.system", "self.msgq_id", "self.tuner_idle"],
-    "p25_system": ["self.cc_msgq_id"],
+    "p25_system": ["self.cc_msgq_id", "self.config['tgid_tags_file']", "self.config['rid_tags_file']"],
     "rx_ctl": ["self.receivers", "self.systems"],
 }
 
@@ -159,7 +169,28 @@ def _check_cc_assignments(self):
 
 _orig_check_cc = _upstream.rx_ctl.check_cc_assignments
 
+_orig_ui_command = _upstream.p25_receiver.ui_command
+
+
+def _ui_command(self, cmd, data, curr_time):
+    _orig_ui_command(self, cmd, data, curr_time)
+    if cmd == "reload":
+        reload_tags(self.system)
+
+
+def reload_tags(system):
+    """Re-read the system's talkgroup and unit tags files (names, priorities)."""
+    cfg = getattr(system, "config", None) or {}
+    for key, reader in (("tgid_tags_file", system.read_tags_file),
+                        ("rid_tags_file", system.read_rids_file)):
+        path = cfg.get(key) or ""
+        if path:
+            sys.stderr.write("[squelch] reloading %s: %s\n" % (key, path))
+            reader(path)
+
+
 _upstream.p25_receiver.scan_for_talkgroups = _scan_for_talkgroups
+_upstream.p25_receiver.ui_command = _ui_command
 _upstream.p25_receiver.tune_cc = _tune_cc
 _upstream.rx_ctl.add_receiver = _add_receiver
 _upstream.rx_ctl.check_cc_assignments = _check_cc_assignments

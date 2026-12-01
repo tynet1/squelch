@@ -1330,3 +1330,7 @@ select.config-input { width: auto; min-width: 96px; }
   background: none; border: 0; padding: 0; font: inherit; color: inherit;
   cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px;
 }
+
+/* ── Talkgroup priority ───────────────────────────────────────────────────── */
+.tg-prio-btn { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.tg-prio-btn.prio-high { color: #f87171; border-color: #f87171; background: rgba(248,113,113,0.1); }

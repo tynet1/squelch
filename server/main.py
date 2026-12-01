@@ -279,7 +279,11 @@ def _tags_talkgroups() -> list[dict]:
         except (ValueError, IndexError):
             continue
         tag = cols[1].strip() if len(cols) > 1 else ""
-        out.append({"tgid": tgid, "tag": tag or str(tgid), "active": tgid == _last_tgid})
+        try:
+            prio = int(cols[2]) if len(cols) > 2 else 3
+        except ValueError:
+            prio = 3
+        out.append({"tgid": tgid, "tag": tag or str(tgid), "priority": prio, "active": tgid == _last_tgid})
     return out
 
 
@@ -287,6 +291,34 @@ def _tags_talkgroups() -> list[dict]:
 async def get_talkgroups():
     # multi_rx has no talkgroup listing API; its tags come from our tags file.
     return _tags_talkgroups()
+
+
+class Priority(BaseModel):
+    priority: int
+
+
+@app.put("/api/talkgroups/{tgid}/priority")
+async def set_talkgroup_priority(tgid: int, body: Priority):
+    """Set a talkgroup's priority (1 highest .. 9) in the active saved system
+    and hand it to OP25 at once. OP25 leaves a call for a waiting talkgroup
+    with a lower number (needs two dongles to hear grants mid-call)."""
+    if not 1 <= body.priority <= 9:
+        raise HTTPException(400, "priority must be 1-9")
+    sys_id, site_id = store.get_setting(ACTIVE_SYSTEM), store.get_setting(ACTIVE_SITE)
+    system = store.get_system(int(sys_id)) if sys_id and sys_id.isdigit() else None
+    if not system:
+        raise HTTPException(400, "Priorities need a saved system in use (⚙ → Saved systems)")
+    if not store.update_talkgroup(system["id"], tgid, priority=body.priority):
+        raise HTTPException(404, "That talkgroup isn't in the saved system (import it from RadioReference)")
+    site = next((x for x in system["sites"] if str(x["id"]) == site_id), None) or system["sites"][0]
+    write_op25_config(system, site)
+    async with httpx.AsyncClient() as client:
+        try:
+            await _op25_command(client, "reload")     # re-reads tags + priorities (squelch_tk_p25)
+            applied = True
+        except Exception:
+            applied = False
+    return {"ok": True, "tgid": tgid, "priority": body.priority, "applied_now": applied}
 
 
 async def _command(command: str, arg1: int = 0):

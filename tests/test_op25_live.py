@@ -243,6 +243,6 @@ def test_talkgroups_from_tags_file(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "CONFIG_DIR", tmp_path)
     monkeypatch.setattr(main, "_last_tgid", 2102)
     assert main._tags_talkgroups() == [
-        {"tgid": 2101, "tag": "PD Main", "active": False},
-        {"tgid": 2102, "tag": "PD TAC", "active": True},
+        {"tgid": 2101, "tag": "PD Main", "priority": 1, "active": False},
+        {"tgid": 2102, "tag": "PD TAC", "priority": 2, "active": True},
     ]

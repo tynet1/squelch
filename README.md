@@ -249,6 +249,7 @@ A go box with no internet can't reach ntfy.sh. Failed alerts are counted under �
 | **Mute** | The server replaces that TG's audio with silence in the stream (and in recordings), in step with the audio. OP25 keeps decoding. Stored on the server. |
 | **Lockout** | Sends the OP25 lockout command the instant that TG goes active. OP25 skips to the next call. Enforced by the server, so it works with no tab open. |
 | **Alert** (🔔) | Sends an ntfy push when that TG goes active. See [Alerts](#alerts). |
+| **Priority** (P1–P9) | Tap **P3** on a talkgroup in Groups and enter 1 (highest) to 9. With two dongles, when a lower-numbered talkgroup gets a grant during another call, OP25 leaves that call for it. Needs a saved system in use; applies immediately (no OP25 restart). With one dongle OP25 can't hear grants mid-call, so priority only decides between calls that start together. |
 | **Hold** | Tells OP25 to stay on the current TG. |
 | **Skip** | Tells OP25 to move to the next call. |
 
