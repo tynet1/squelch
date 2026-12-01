@@ -193,6 +193,9 @@ Audio is cut per call from the same stream you listen to, so muted talkgroups ar
 
 Call audio is not written when the disk has less than `SQUELCH_REC_MIN_FREE_MB` free.
 
+### Radio unit names
+Tap **SRC 1234567** on the Monitor tab (or a unit in the Calls tab) to give that radio a name, like "Engine 214". It shows next to the unit ID from then on. Manage the list under **⚙ → Radio unit names**. Names are also written to `config/squelch_units.tsv` and passed to OP25 as its `rid_tags_file` the next time `op25` restarts, and they're included in backups.
+
 ### Groups tab
 Full talkgroup list from OP25, searchable. Per-row mute (🔇) and lockout (⊘) toggles. Active call tracked with a live green dot. Mute and lockout lists are stored on the server, so every device sees the same lists.
 

@@ -76,8 +76,10 @@
 
   function rowHtml(c) {
     const name = c.tag || (c.tgid ? `TG ${c.tgid}` : 'Unknown talkgroup');
-    const bits = [c.tgid ? `TG ${c.tgid}` : '', fmtDur(c.duration), c.src ? `Unit ${c.src}` : '', c.muted ? 'muted' : '']
+    const unit = c.src ? (window.unitTags?.get(c.src) || `Unit ${c.src}`) : '';
+    const bits = [c.tgid ? `TG ${c.tgid}` : '', fmtDur(c.duration), c.muted ? 'muted' : '']
       .filter(Boolean).join(' · ');
+    const unitBtn = c.src ? ` · <button class="call-unit" data-act="unit" title="Name this unit">${esc(unit)}</button>` : '';
     const play = c.file
       ? `<button class="tg-action-btn call-play ${playingId === c.id ? 'active' : ''}" data-act="play" aria-label="Play">${playingId === c.id ? '❚❚' : '▶'}</button>`
       : `<span class="tg-action-btn call-noaudio" title="No audio saved">–</span>`;
@@ -85,7 +87,7 @@
       <span class="call-time">${fmtTime(c.started)}</span>
       <span class="call-info">
         <button class="call-tg" data-act="filter">${esc(name)}</button>
-        <span class="call-bits">${esc(bits)}</span>
+        <span class="call-bits">${esc(bits)}${unitBtn}</span>
       </span>
       <span class="tg-actions">
         ${play}
@@ -121,6 +123,8 @@
   function filtersActive() {
     return el.search.value.trim() || tgFilter || starredOnly;
   }
+
+  window.onUnitsChanged = () => { if (calls.length) render(); };
 
   // A call was just logged (WebSocket, from app.js).
   window.onCallLogged = c => {
@@ -170,6 +174,7 @@
     if (!c) return;
     const act = btn.dataset.act;
     if (act === 'play') return play(c);
+    if (act === 'unit') return window.nameUnit?.(c.src);
     if (act === 'filter') {
       if (!c.tgid) return;
       tgFilter = { tgid: c.tgid, tag: c.tag };

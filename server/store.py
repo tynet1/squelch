@@ -133,9 +133,20 @@ def _v2_calls(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX calls_tgid ON calls(tgid, started)")
 
 
+def _v3_units(db: sqlite3.Connection) -> None:
+    """Names for radio unit IDs ("Engine 214"), shown with the source unit."""
+    db.execute("""
+        CREATE TABLE units (
+            rid      INTEGER PRIMARY KEY,
+            tag      TEXT NOT NULL,
+            updated  REAL NOT NULL
+        )""")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
+    (3, _v3_units),
 ]
 
 
@@ -515,3 +526,21 @@ class Store:
                           COUNT(*) AS calls, SUM(duration) AS seconds
                    FROM calls WHERE started>=? GROUP BY tgid, bucket""",
                 (since, bucket, since))]
+
+    # ── radio unit names ──────────────────────────────────────────────────────
+    def list_units(self) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._db.execute("SELECT rid, tag FROM units ORDER BY rid")]
+
+    def unit_tags(self) -> dict[int, str]:
+        return {u["rid"]: u["tag"] for u in self.list_units()}
+
+    def set_unit(self, rid: int, tag: str) -> None:
+        with self._lock, self._db:
+            if tag:
+                self._db.execute(
+                    "INSERT INTO units(rid, tag, updated) VALUES(?,?,?) "
+                    "ON CONFLICT(rid) DO UPDATE SET tag=excluded.tag, updated=excluded.updated",
+                    (rid, tag, time.time()))
+            else:
+                self._db.execute("DELETE FROM units WHERE rid=?", (rid,))

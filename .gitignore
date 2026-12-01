@@ -22,3 +22,4 @@ config/analog.json
 config/.analog_active
 squelch.env
 config/backups/
+config/squelch_units.tsv

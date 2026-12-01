@@ -350,11 +350,13 @@ function updateStatus(s) {
     freqDisplay.textContent = `${mhz} MHz`;
   }
 
-  // Source unit
+  // Source unit (tap it to give the unit a name)
   if (s.src_addr || s.source) {
     const src = s.src_addr || s.source;
-    const srcTag = s.src_tag ? ` (${s.src_tag})` : '';
-    srcDisplay.textContent = `SRC ${src}${srcTag}`;
+    const srcTag = s.src_tag || unitTags.get(Number(src)) || '';
+    srcDisplay.textContent = `SRC ${src}${srcTag ? ` (${srcTag})` : ''}`;
+    srcDisplay.dataset.rid = src;
+    srcDisplay.classList.add('nameable');
   }
 
   // NAC
@@ -734,6 +736,7 @@ function openSheet() {
   loadSystems();
   loadBackupStatus();
   loadAlerts();
+  loadUnits();
 }
 
 // ── Backup ──
@@ -768,6 +771,67 @@ $('backup-file').addEventListener('change', async (e) => {
   } catch (err) {
     setStatus(backupStatus, 'error', err.message);
   }
+});
+
+// ── Radio unit names ──
+const unitTags = new Map();   // rid -> name
+window.unitTags = unitTags;
+
+async function loadUnits() {
+  try {
+    const units = await api('GET', '/api/units');
+    unitTags.clear();
+    units.forEach(u => unitTags.set(u.rid, u.tag));
+    renderUnits();
+    window.onUnitsChanged?.();
+  } catch (_) {}
+}
+
+// Ask for a name for a radio unit; empty removes it.
+async function nameUnit(rid) {
+  rid = Number(rid);
+  if (!rid) return;
+  const name = prompt(`Name for radio unit ${rid} (e.g. "Engine 214"). Leave empty to remove.`,
+                      unitTags.get(rid) || '');
+  if (name === null) return;
+  try {
+    if (name.trim()) await api('PUT', `/api/units/${rid}`, { tag: name.trim() });
+    else await api('DELETE', `/api/units/${rid}`);
+  } catch (e) { alert(e.message); }
+  loadUnits();
+}
+window.nameUnit = nameUnit;
+
+function renderUnits() {
+  const list = $('units-list');
+  if (!list) return;
+  if (!unitTags.size) {
+    list.innerHTML = '<li class="muted-empty">No unit names yet. Tap SRC on the Monitor tab, or add one here.</li>';
+    return;
+  }
+  list.innerHTML = [...unitTags].sort((a, b) => a[0] - b[0]).map(([rid, tag]) => `
+    <li class="muted-item" data-rid="${rid}">
+      <span class="muted-item-tgid">${rid}</span>
+      <span class="muted-item-name">${escapeHtml(tag)}</span>
+      <button class="unmute-btn" data-act="rename">Rename</button>
+      <button class="unmute-btn" data-act="remove">Remove</button>
+    </li>`).join('');
+}
+
+srcDisplay.addEventListener('click', () => nameUnit(srcDisplay.dataset.rid));
+$('units-list').addEventListener('click', async e => {
+  const btn = e.target.closest('[data-act]');
+  const rid = btn && Number(btn.closest('[data-rid]').dataset.rid);
+  if (!rid) return;
+  if (btn.dataset.act === 'rename') return nameUnit(rid);
+  try { await api('DELETE', `/api/units/${rid}`); } catch (_) {}
+  loadUnits();
+});
+$('unit-add').addEventListener('click', () => {
+  const rid = Number($('unit-rid').value.trim());
+  if (!rid) return;
+  $('unit-rid').value = '';
+  nameUnit(rid);
 });
 
 // ── Alerts (ntfy) ──
@@ -1317,3 +1381,4 @@ function updateTgActiveState(tgid) {
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
 connectWS();
+loadUnits();
