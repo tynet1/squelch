@@ -19,6 +19,11 @@ Run: python3 scripts/mock_op25.py [--http-port 8080] [--audio udp://127.0.0.1:23
 Watchdog testing:
   GET /_mock/hang     freeze the control channel (last_tsbk stops advancing)
   GET /_mock/unhang   resume decoding
+
+Signal meter testing (control-channel decode rate, TSBKs per second):
+  GET /_mock/signal?rate=34      steady rate (34/s is a clean channel)
+  GET /_mock/signal?rate=wander  drift between poor and good over ~2 minutes
+  or start with --signal 12 / --signal wander
 """
 
 import argparse
@@ -30,7 +35,7 @@ import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 TALKGROUPS = [
     (11001, "Fire Dispatch"),
@@ -59,6 +64,10 @@ state = {
     "hung": False,
     "last_tsbk": time.time(),
     "tsbks": 0,
+    "tsbk_acc": 0.0,       # fractional TSBKs not yet counted
+    "tsbk_t": time.time(),
+    "signal": 34.0,        # TSBKs/s, or "wander"
+    "error_hz": 0.0,       # control receiver's FLL error, random walk
     "call": None,          # {"tgid", "freq", "src", "until"}
     "idle_until": time.time() + 1,
     "hold_tgid": None,
@@ -76,9 +85,15 @@ def _pick_tgid():
 def tick():
     """Advance the simulated system to now. Call with `lock` held."""
     now = time.time()
+    dt, state["tsbk_t"] = now - state["tsbk_t"], now
     if not state["hung"]:
-        state["tsbks"] += 1
-        state["last_tsbk"] = now - random.uniform(0, 0.3)
+        state["tsbk_acc"] += max(0.0, signal_rate(now)) * dt
+        n = int(state["tsbk_acc"])
+        if n:
+            state["tsbk_acc"] -= n
+            state["tsbks"] += n
+            state["last_tsbk"] = now - random.uniform(0, 0.05)
+    state["error_hz"] = max(-900.0, min(900.0, state["error_hz"] + random.gauss(0, 40) * dt))
     call = state["call"]
     if call and (now >= call["until"] or state["hung"]):
         end_call(now)
@@ -91,6 +106,17 @@ def tick():
                 "src": random.randint(1000000, 9999999),
                 "until": now + random.uniform(5, 9),
             }
+
+
+def signal_rate(now):
+    """TSBKs per second the simulated control channel decodes right now."""
+    sig = state["signal"]
+    if sig == "wander":
+        # Slow swing from ~4/s (antenna in a bad spot) to ~38/s.
+        base = 21 + 17 * math.sin(2 * math.pi * now / 120)
+    else:
+        base = float(sig)
+    return base * random.uniform(0.9, 1.1) if base > 0 else 0.0
 
 
 def end_call(now=None):
@@ -119,12 +145,14 @@ def multi_rx_update():
             "channels": ["0", "1"],
             "0": {"name": "Control", "freq": CC_FREQ, "tdma": None, "tgid": None,
                   "tag": "Control Channel", "system": SYSNAME, "srcaddr": 0, "srctag": "",
-                  "encrypted": 0, "emergency": 0, "hold_tgid": 0, "msgqid": 0},
+                  "encrypted": 0, "emergency": 0, "hold_tgid": 0, "msgqid": 0,
+                  "error": int(state["error_hz"]), "ppm": 0.0},
             "1": {"name": "Voice", "freq": call["freq"] if call else 0, "tdma": None,
                   "tgid": voice_tgid,
                   "tag": TAGS.get(voice_tgid, f"Talkgroup {voice_tgid}") if voice_tgid else "Idle",
                   "system": SYSNAME, "srcaddr": call["src"] if call else 0, "srctag": "",
-                  "encrypted": 0, "emergency": 0, "hold_tgid": hold or 0, "msgqid": 1},
+                  "encrypted": 0, "emergency": 0, "hold_tgid": hold or 0, "msgqid": 1,
+                  "error": int(state["error_hz"] * 0.8) if call else None, "ppm": 0.0},
         }
         return [trunk, chans]
 
@@ -209,6 +237,11 @@ class MockOP25Handler(BaseHTTPRequestHandler):
             with lock:
                 state["hung"] = path == "/_mock/hang"
                 self._send_json({"hung": state["hung"]})
+        elif path == "/_mock/signal":
+            val = (parse_qs(urlparse(self.path).query).get("rate") or ["34"])[0]
+            with lock:
+                state["signal"] = set_signal(val)
+                self._send_json({"signal": state["signal"]})
         else:
             self.send_response(404)
             self.end_headers()
@@ -237,11 +270,23 @@ class MockOP25Handler(BaseHTTPRequestHandler):
         self._send_json(reply)
 
 
+def set_signal(val):
+    if val == "wander":
+        return "wander"
+    try:
+        return max(0.0, float(val))
+    except ValueError:
+        return 34.0
+
+
 def main():
     ap = argparse.ArgumentParser(description="Mock OP25 multi_rx (http terminal + UDP audio)")
     ap.add_argument("--http-port", type=int, default=8080)
     ap.add_argument("--audio", default="udp://127.0.0.1:23456", help="UDP audio destination")
+    ap.add_argument("--signal", default="34",
+                    help="control-channel TSBKs per second, or 'wander' (default 34)")
     args = ap.parse_args()
+    state["signal"] = set_signal(args.signal)
     dest = urlparse(args.audio)
     threading.Thread(target=audio_sender, args=(dest.hostname, dest.port), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.http_port), MockOP25Handler)

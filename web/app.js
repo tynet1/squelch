@@ -162,8 +162,9 @@ const tgNameEl    = $('tg-name');
 const freqDisplay = $('freq-display');
 const srcDisplay  = $('src-display');
 const nacDisplay  = $('nac-display');
-const rssiBar     = $('rssi-bar');
-const rssiLabel   = $('rssi-label');
+const sigMeter    = $('sig-meter');
+const sigBar      = $('sig-bar');
+const sigLabel    = $('sig-label');
 const playBtn     = $('play-btn');
 const iconPlay    = $('icon-play');
 const iconPause   = $('icon-pause');
@@ -203,6 +204,7 @@ function connectWS() {
         applyLists(status);
       } else if (status.error) {
         setConnectionState('error');
+        renderSignal(null);
       } else {
         setConnectionState('live');
         updateStatus(status);
@@ -379,13 +381,8 @@ function updateStatus(s) {
     nacDisplay.textContent = `NAC 0x${s.du_nac.toString(16).toUpperCase().padStart(3, '0')}`;
   }
 
-  // RSSI / signal strength
-  if (s.ppm !== undefined || s.pct !== undefined) {
-    const pct = s.pct !== undefined ? Math.min(100, Math.max(0, s.pct)) : 50;
-    rssiBar.style.width = `${pct}%`;
-    const ppmStr = s.ppm !== undefined ? ` ${s.ppm > 0 ? '+' : ''}${s.ppm.toFixed(1)} ppm` : '';
-    rssiLabel.textContent = `Signal ${pct}%${ppmStr}`;
-  }
+  // Decode quality (RTL-SDR has no real RSSI; see server/signal_quality.py)
+  renderSignal(s.signal);
 
   // Auto-lockout is enforced by the server (see _maybe_auto_lockout).
 
@@ -1111,6 +1108,88 @@ cfgSaveBtn.addEventListener('click', async () => {
   }
 });
 
+// ── Signal (decode quality) ────────────────────────────────────────────────────
+const SIG_WORDS = { good: 'Good', fair: 'Fair', poor: 'Poor', none: '—' };
+
+function signalText(sig) {
+  if (!sig) return 'Decode — (OP25 not responding)';
+  if (sig.paused) {
+    const last = sig.rate != null ? `, last ${Math.round(sig.rate)} msg/s` : '';
+    return `Decode paused while the dongle follows a call${last}`;
+  }
+  if (sig.silent_for != null && sig.silent_for > 3) {
+    return `No control channel for ${Math.round(sig.silent_for)}s`;
+  }
+  if (sig.rate == null) return 'Decode — measuring…';
+  const parts = [`Decode ${SIG_WORDS[sig.level] || '—'}`, `${Math.round(sig.rate)} msg/s`];
+  if (sig.error_hz != null) {
+    parts.push(`tuning ${sig.error_hz > 0 ? '+' : ''}${Math.round(sig.error_hz)} Hz`);
+  }
+  return parts.join(' · ');
+}
+
+function renderSignal(sig) {
+  const level = sig ? sig.level : 'none';
+  sigMeter.dataset.level = level;
+  sigMeter.classList.toggle('paused', !!(sig && sig.paused));
+  sigBar.style.width = `${sig ? sig.pct || 0 : 0}%`;
+  sigLabel.textContent = signalText(sig);
+}
+
+async function refreshSignal() {
+  let data;
+  try {
+    const r = await fetch('/api/signal');
+    if (!r.ok) return;
+    data = await r.json();
+  } catch (e) {
+    return;
+  }
+  const cur = data.current || {};
+  const card = $('sig-card');
+  card.dataset.level = cur.offline ? 'none' : cur.level;
+  $('sig-state').textContent = cur.offline ? 'OP25 not responding'
+    : cur.paused ? 'paused (on a call)'
+    : (SIG_WORDS[cur.level] || '—').toLowerCase();
+  const th = data.thresholds || {};
+  $('sig-detail').textContent = cur.offline ? ''
+    : `${signalText(cur)}. Green is ${th.good}+ msg/s, yellow ${th.fair}+. ` +
+      'Move the antenna and watch this rise.';
+  drawSignalGraph(data);
+}
+
+function drawSignalGraph(data) {
+  const svg = $('sig-graph');
+  const W = 360, H = 80;
+  const hist = data.history || [];
+  const th = data.thresholds || { good: 25, fair: 10, full_scale: 40 };
+  const step = data.step || 10;
+  const slots = Math.round(3600 / step);
+  const full = Math.max(th.full_scale || 40, ...hist.map(p => p.rate || 0));
+  const y = v => H - (Math.min(v, full) / full) * (H - 4);
+  const bw = W / slots;
+  const now = hist.length ? hist[hist.length - 1].t : 0;
+  const color = { good: 'var(--accent)', fair: 'var(--warn)', poor: 'var(--danger)' };
+  let out = '';
+  for (const [v, cls] of [[th.good, 'good'], [th.fair, 'fair']]) {
+    out += `<line class="sig-th sig-th-${cls}" x1="0" x2="${W}" y1="${y(v)}" y2="${y(v)}" />`;
+  }
+  for (const p of hist) {
+    const slot = slots - 1 - Math.round((now - p.t) / step);
+    if (slot < 0) continue;
+    const x = slot * bw;
+    if (p.rate == null) {
+      out += `<rect x="${x}" y="0" width="${bw}" height="${H}" class="sig-gap" />`;
+      continue;
+    }
+    const top = Math.min(y(p.rate), H - 2);   // a sliver even at zero
+    out += `<rect x="${x}" y="${top}" width="${Math.max(bw - 0.3, 0.5)}" height="${H - top}" ` +
+           `fill="${color[p.level] || 'var(--text-dim)'}" />`;
+  }
+  svg.innerHTML = out;
+  $('sig-axis-start').textContent = hist.length ? '1 h ago' : 'collecting…';
+}
+
 // ── Tab navigation ────────────────────────────────────────────────────────────
 let statusPollTimer = null;
 
@@ -1212,6 +1291,7 @@ async function refreshStatus() {
   }
   setDep('dep-rtlsdr',  data.rtlsdr,   data.rtlsdr   ? 'Detected'   : 'Not detected');
   if (data.watchdog) renderWatchdog(data.watchdog);
+  refreshSignal();
 
   // Sync recording state from server (e.g. after page reload)
   if (data.recording && !isRecording) setRecordingState(true);

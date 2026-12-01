@@ -297,6 +297,19 @@ The USB reset uses the `USBDEVFS_RESET` ioctl (allowed by the udev rule), fallin
 
 To try it locally: run `scripts/mock_op25.py` (it speaks multi_rx's http terminal on :8080 and sends UDP voice to :23456, like the real thing), then hit `http://127.0.0.1:8080/_mock/hang` to freeze decoding.
 
+## Signal meter
+
+RTL-SDR dongles can't report a true signal level, so the meter under the current call on **Monitor** shows how well OP25 is *decoding the control channel* instead, which is what actually tells you the antenna is in a good spot. Green, yellow or red comes from the control-channel message rate (TSBKs per second, from the `tsbks` counter OP25 puts in its status). The label also shows the receiver's tuning error in Hz when OP25 is tracking it, and "No control channel" after 3 s with nothing decoded. **Status → Signal** graphs the last hour, one bar per 10 s, sampled even when no one has the page open.
+
+A clean, busy P25 Phase 1 control channel decodes roughly 30–40 messages a second; quieter systems may sit lower. Tune the thresholds in `squelch.env` once you've seen what your system looks like with a good antenna:
+
+| Env var | Default | |
+|---|---|---|
+| `SQUELCH_SIGNAL_GOOD` | `25` | msg/s at or above which the meter is green |
+| `SQUELCH_SIGNAL_FAIR` | `10` | msg/s at or above which it is yellow (below is red) |
+
+With one dongle, OP25 leaves the control channel during every voice call, so the meter dims and holds its last reading until the call ends. With the mock: `scripts/mock_op25.py --signal wander` (or `curl 'http://127.0.0.1:8080/_mock/signal?rate=8'`).
+
 ## Security
 
 Squelch has no passwords unless you turn on [LAN mode](#go-box-lan-mode). Instead:
