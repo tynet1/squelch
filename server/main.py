@@ -202,9 +202,43 @@ async def _learn_changed(snapshot: dict):
 
 
 # Learn mode (learn_mode.py): takes the dongles off OP25 to find systems.
+async def _learn_found_system(run, lsys_id: int, new: bool) -> None:
+    """Push an alert when learn mode finds a system that isn't saved or seen before."""
+    if not new or not notifier.url:
+        return
+    lsys = store.get_learned_system(lsys_id) or {}
+    sites = store.list_learned_sites(lsys_id)
+    cc = ", ".join(f"{s['cc_mhz']:.5f}".rstrip("0") for s in sites if s["source"] == "decoded" and s["cc_mhz"])
+    alerts.fire(notifier.send(
+        f"Learn mode found a new P25 system: WACN {lsys.get('wacn', 0):X}, system {lsys.get('sysid', 0):X}, "
+        f"NAC {lsys.get('nac', 0):X}" + (f", control channel {cc}" if cc else "") + ". Save it from the Learn tab.",
+        title="Squelch: new system found", tags="satellite_antenna"))
+
+
 _learn_engine = learn_engine.Engine(store)
-_learn_engine.check = tracker.Tracker(store, workdir=lambda run: _learn_engine.sweep_dir / run.id)
-learn = learn_mode.LearnMode(store, engine=_learn_engine, on_change=_learn_changed,
+_tracker = tracker.Tracker(store, workdir=lambda run: _learn_engine.sweep_dir / run.id,
+                           on_system=_learn_found_system)
+_learn_engine.check = _tracker
+# Clips while learn mode listens: the learn OP25 sends audio to its own port,
+# cut into calls (tagged from the tracker's status) like the normal call log.
+_learn_hub = AudioHub(f"udp://127.0.0.1:{tracker.AUDIO_PORT}", stall_timeout=STALL_TIMEOUT)
+_learn_calls = CallLog(store, _learn_hub, RECORDINGS_DIR / "calls", _tracker.call_info)
+
+
+async def _learn_with_clips(run) -> None:
+    clips = asyncio.create_task(_learn_calls.run())
+    try:
+        await _learn_engine(run)
+    finally:
+        clips.cancel()
+        try:
+            await clips
+        except (asyncio.CancelledError, Exception):
+            pass
+        await _learn_hub.shutdown()
+
+
+learn = learn_mode.LearnMode(store, engine=_learn_with_clips, on_change=_learn_changed,
                              analog_busy=lambda: analog.tuner.running)
 
 
@@ -816,6 +850,26 @@ def _learned_system_or_default(lsys: Optional[int]) -> Optional[dict]:
 @app.get("/api/learned/systems")
 async def learned_systems():
     return await asyncio.to_thread(store.list_learned_systems)
+
+
+class LearnedSave(BaseModel):
+    name: Optional[str] = None
+
+
+@app.post("/api/learned/systems/{lsys_id}/save")
+async def learned_system_save(lsys_id: int, body: LearnedSave):
+    """Make a saved system (sites, control channels, named talkgroups) from a
+    learned one. Use it from ⚙ → Saved systems, or activate it right away."""
+    lsys = store.get_learned_system(lsys_id)
+    if not lsys:
+        raise HTTPException(404, "Learned system not found")
+    if lsys["system_id"] is not None and store.get_system(lsys["system_id"]):
+        raise HTTPException(409, "This system is already saved")
+    if not any(s["cc_mhz"] for s in store.list_learned_sites(lsys_id)):
+        raise HTTPException(400, "No control channel learned for this system yet")
+    name = _sanitize_tsv(body.name or "")[:60] or f"Learned {lsys['wacn']:X}-{lsys['sysid']:X}"
+    system_id = store.save_learned_as_system(lsys_id, name)
+    return store.get_system(system_id)
 
 
 @app.get("/api/learned/talkgroups")

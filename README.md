@@ -208,6 +208,21 @@ Tap **SRC 1234567** on the Monitor tab (or a unit in the Calls tab) to give that
 ### Groups tab
 Full talkgroup list from OP25, searchable. Per-row mute (🔇) and lockout (⊘) toggles. Active call tracked with a live green dot. Mute and lockout lists are stored on the server, so every device sees the same lists.
 
+**Unknown** lists talkgroups Squelch has heard on the air that have no name yet, busiest first. Every status poll feeds a passive learner (`server/learner.py`) that keeps each granted talkgroup (calls, first and last heard, busiest hour, encrypted or clear), the radio units on it, the site OP25 decodes, and the other sites its control channel announces. It also learns grants OP25 sees but doesn't follow, so one dongle still learns talkgroups it never plays. Tap ▶ to hear the newest saved call, type a name and **Save**: the name goes into OP25's tags file at once and survives a RadioReference refresh. Encrypted-only talkgroups sort last and can be hidden. `SQUELCH_LEARN=0` turns the learner off.
+
+### Learn tab
+Learn mode finds P25 systems and sites you haven't set up. Pick bands (700 and 800 MHz by default, UHF and VHF optional) and a time limit (default 30 minutes), then **Start learning**. It stops OP25 (live audio pauses; every tab shows a banner with **Stop**) and:
+
+1. **Sweeps** each band with `rtl_power` on the P25 dongle (its ppm and gain from `sdr.json`) and keeps narrow carriers that are on in nearly every pass: control channels never stop, voice and analog talk come and go.
+2. **Checks** each candidate, strongest first, with its own OP25 (ports 8090 and UDP 23457, NAC any). If control messages decode within 12 s it's a P25 control channel; OP25 stays 45 s collecting the system ID, sites, secondary control channels, neighbouring sites, talkgroups and units. Strong carriers that don't decode are retried with the C4FM demodulator, then shown as "strong but undecodable" (often simulcast). Neighbouring sites the control channel announces are checked too.
+3. **Listens** on a system it found (a new one first) until the time limit, so OP25 follows calls and every unknown talkgroup gets clips in Groups → Unknown.
+
+With two dongles the second checks candidates while the first is still sweeping; with one, the stages take turns. When it ends (Stop, time limit, or a crash and restart) OP25 starts again on your saved system. Found systems appear under **Systems heard**; **Save as system** turns one into a saved system (one site per learned site), and an ntfy alert goes out when a new system turns up (if alerts are set). Carriers that aren't P25 get a **Listen** button for analog.
+
+Tuning, for the go box: `SQUELCH_LEARN_LOCK` (seconds to wait for decode, default 12) and `SQUELCH_LEARN_HARVEST` (seconds on a found control channel, default 45). Raw sweeps are kept a month in `config/learn/<run>/`. For development without a dongle: `RTL_POWER_BIN=scripts/mock_rtl_power.py`, `SQUELCH_LEARN_OP25_CMD="python3 scripts/mock_op25.py --http-port {port} --learn-cc {freq_hz} --audio udp://127.0.0.1:{audio}"` and `SQUELCH_LEARN_FAKE_SYSTEMCTL=1`.
+
+The watchdog uses what was learned too: when the control channel is lost but the dongle is still receiving, it first restarts OP25 with the learned secondary control channels and neighbouring sites added to the list, once per outage, before giving up.
+
 ### Analog tab
 Type a frequency in MHz, pick a mode (NBFM for most public-safety and business radio, AM for airband, WFM for broadcast FM), and tap **TUNE**. Audio starts in the same tap and keeps playing when you retune. Squelch slider and manual gain are optional. **SAVE** stores the current settings as a named preset (with an optional group, like "Fire" or "Air"); tap a preset to tune it. Presets live in `config/analog.json` on the server, so every device sees the same list.
 

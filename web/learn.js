@@ -252,6 +252,8 @@
           <span class="call-tg">${esc(VERDICTS[c.verdict || ''] || c.verdict)}</span>
           <span class="call-bits">${c.power_db != null ? `${Number(c.power_db).toFixed(1)} dB` : ''}${c.duty != null ? ` · on ${Math.round(c.duty * 100)}% of passes` : ''}${c.detail ? ' · ' + esc(c.detail) : ''}</span>
         </span>
+        ${!st?.active && ['not_p25', 'undecodable'].includes(c.verdict)
+          ? `<button class="tg-action-btn learn-analog" data-freq="${esc(c.freq_mhz)}" title="Listen in analog (NFM)">Listen</button>` : ''}
       </li>`;
 
   let lastShown = null;
@@ -273,7 +275,7 @@
     let systems = [];
     try { systems = await api('GET', '/api/learned/systems'); } catch (_) { return; }
     $('learn-systems').innerHTML = systems.length ? systems.map(s => `
-      <div class="svc-card learn-sys">
+      <div class="svc-card learn-sys" data-id="${s.id}" data-saved="${s.system_id ?? ''}">
         <div class="call-info">
           <span class="call-tg">${esc(s.saved_name || `System ${hex(s.wacn)}-${hex(s.sysid)}`)}</span>
           <span class="call-bits">WACN ${hex(s.wacn)} · System ${hex(s.sysid)} · NAC ${hex(s.nac)} ·
@@ -281,6 +283,7 @@
             ${s.unit_count} unit${s.unit_count === 1 ? '' : 's'}</span>
           <span class="call-bits">${s.saved_name ? 'Saved system' : 'Not saved yet'} · ${s.source === 'learn' ? 'found by learn mode' : 'heard while scanning'}</span>
         </div>
+        ${s.saved_name ? '' : `<button class="rr-fetch-btn learn-save" data-act="save">Save as system</button>`}
       </div>`).join('') : '<div class="config-hint learn-empty">Nothing heard yet.</div>';
   }
 
@@ -327,6 +330,44 @@
     }
   });
   $('learn-stop').addEventListener('click', e => stop(e.target));
+
+  // Save a learned system as a saved one, then offer to switch to it.
+  $('learn-systems').addEventListener('click', async e => {
+    const btn = e.target.closest('button');
+    const card = e.target.closest('.learn-sys');
+    if (!btn || !card) return;
+    btn.disabled = true;
+    try {
+      if (btn.dataset.act === 'save') {
+        const sys = await api('POST', `/api/learned/systems/${card.dataset.id}/save`, {});
+        btn.textContent = `Use ${sys.name} now`;
+        btn.dataset.act = 'use';
+        btn.dataset.system = sys.id;
+      } else if (btn.dataset.act === 'use') {
+        await api('POST', `/api/systems/${btn.dataset.system}/activate`, {});
+        await api('POST', '/api/services/op25/restart').catch(() => {});
+        btn.textContent = 'In use. OP25 restarted on it.';
+        return;
+      }
+    } catch (err) {
+      btn.textContent = err.message;
+    }
+    btn.disabled = false;
+  });
+
+  // Carriers that aren't P25 may still be worth a listen in analog.
+  document.addEventListener('click', async e => {
+    const btn = e.target.closest('.learn-analog');
+    if (!btn) return;
+    btn.disabled = true;
+    try {
+      await api('POST', '/api/analog/tune', { freq_mhz: Number(btn.dataset.freq), mode: 'nbfm' });
+      document.querySelector('.nav-tab[data-page="analog"]')?.click();
+    } catch (err) {
+      btn.textContent = err.message.slice(0, 40);
+    }
+    btn.disabled = false;
+  });
   $('learn-banner-stop').addEventListener('click', e => stop(e.target));
 
   document.querySelectorAll('.nav-tab').forEach(tab => {
