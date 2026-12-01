@@ -325,17 +325,17 @@
 
   function showView(v) {
     view = v;
-    document.querySelectorAll('.calls-views:not(.calls-range) .calls-view')
+    document.querySelectorAll('#page-calls .calls-views:not(.calls-range) .calls-view')
       .forEach(b => b.classList.toggle('active', b.dataset.view === v));
     act.box.hidden = v !== 'activity';
     act.log.hidden = v !== 'log';
     if (v === 'activity') loadActivity(); else load();
   }
-  document.querySelectorAll('.calls-views:not(.calls-range) .calls-view')
+  document.querySelectorAll('#page-calls .calls-views:not(.calls-range) .calls-view')
     .forEach(b => b.addEventListener('click', () => showView(b.dataset.view)));
-  document.querySelectorAll('.calls-range .calls-view').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('#page-calls .calls-range .calls-view').forEach(b => b.addEventListener('click', () => {
     days = Number(b.dataset.days);
-    document.querySelectorAll('.calls-range .calls-view').forEach(x => x.classList.toggle('active', x === b));
+    document.querySelectorAll('#page-calls .calls-range .calls-view').forEach(x => x.classList.toggle('active', x === b));
     loadActivity();
   }));
 

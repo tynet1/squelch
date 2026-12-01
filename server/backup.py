@@ -2,7 +2,8 @@
 Settings backup: everything you set up, in one JSON file.
 
   squelch.db   saved systems, sites, talkgroups (with your priority/lockout),
-               conventional channels, radio unit names, settings
+               conventional channels, radio unit names, settings, and what
+               Squelch learned over the air (learned_* tables)
   lists.json   mute and lockout lists
   analog.json  analog presets and receiver settings
   sdr.json     dongle setup
@@ -33,7 +34,8 @@ log = logging.getLogger("squelch.backup")
 
 FORMAT = 1
 # Parents before children, so inserts satisfy the foreign keys.
-TABLES = ("systems", "sites", "site_freqs", "talkgroups", "channels", "settings", "units")
+TABLES = ("systems", "sites", "site_freqs", "talkgroups", "channels", "settings", "units",
+          "learned_systems", "learned_sites", "learned_talkgroups", "learned_units", "learn_candidates")
 MAX_BYTES = 20 * 1024 * 1024
 
 BACKUP_DIR = DATA_DIR / "backups"
