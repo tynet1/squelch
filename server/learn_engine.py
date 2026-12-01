@@ -1,0 +1,143 @@
+"""
+What learn mode actually does with the dongles (see learn_mode.py for the
+takeover around it).
+
+  1. Sweep   rtl_power across each chosen band (sweeper.py); narrow carriers
+             that are on in nearly every pass become candidates.
+  2. Check   OP25 on each candidate, strongest first; keep it if control
+             messages decode (tracker, next phase).
+
+With two dongles the first sweeps while the second checks; with one they
+take turns: every band is swept first, then the candidates are checked.
+
+Raw sweeps are kept in $SQUELCH_DATA_DIR/learn/<run>/<band>.csv (a month)
+so a run can be replayed, and so real captures can become test data.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+import time
+from pathlib import Path
+from typing import Awaitable, Callable, Optional
+
+from . import sweeper
+from .learn_mode import BANDS, LearnRun
+from .paths import DATA_DIR
+
+log = logging.getLogger("squelch.learn")
+
+SWEEP_DIR = DATA_DIR / "learn"
+PASSES = 6
+KEEP_DAYS = 30
+
+SweepFn = Callable[..., Awaitable[list]]
+# check(run, candidate dict, dongle) -> verdict dict update; None = no checker yet
+CheckFn = Callable[[LearnRun, dict, dict], Awaitable[None]]
+
+
+class Engine:
+    def __init__(self, store, sweep: SweepFn = sweeper.sweep, check: Optional[CheckFn] = None,
+                 passes: int = PASSES, sweep_dir: Optional[Path] = None):
+        self.store = store
+        self.sweep = sweep
+        self.check = check
+        self.passes = passes
+        self.sweep_dir = sweep_dir or SWEEP_DIR
+
+    async def __call__(self, run: LearnRun) -> None:
+        self._prune()
+        folder = self.sweep_dir / run.id
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            folder = None
+        sweeper_dongle = run.dongles[0]
+        queue: asyncio.Queue = asyncio.Queue()
+        checker = None
+        if self.check and len(run.dongles) > 1:
+            # Two dongles: the second checks candidates while the first sweeps.
+            checker = asyncio.create_task(self._check_loop(run, queue, run.dongles[1]))
+        try:
+            for band in run.bands:
+                await self._sweep_band(run, band, sweeper_dongle, folder, queue)
+            if self.check is None:
+                n = len(run.candidates)
+                run.stage = "done"
+                run.message = (f"Swept {len(run.bands)} band{'s' if len(run.bands) != 1 else ''}: "
+                               f"{n} always-on carrier{'s' if n != 1 else ''}. Checking them with OP25 "
+                               "comes in the next update.")
+                run.changed()
+                return
+            await queue.put(None)
+            if checker:
+                await checker
+            else:
+                await self._check_loop(run, queue, sweeper_dongle)
+            run.stage = "done"
+            found = sum(1 for c in run.candidates if c.get("verdict") == "p25_cc")
+            run.message = f"Checked {len(run.candidates)} candidates: {found} P25 control channel{'s' if found != 1 else ''}."
+            run.changed()
+        finally:
+            if checker and not checker.done():
+                checker.cancel()
+
+    async def _sweep_band(self, run: LearnRun, band: str, dongle: dict, folder: Optional[Path],
+                          queue: asyncio.Queue) -> None:
+        b = BANDS[band]
+        run.stage = "sweeping"
+        run.message = f"Sweeping {b['label']} for always-on carriers."
+        run.sweep[band] = {"done": 0.0, "passes": 0}
+        run.changed()
+        last = [0.0]
+
+        def progress(done: float, passes: int) -> None:
+            frac = min(1.0, (passes + done) / self.passes) if done < 1.0 else 1.0
+            run.sweep[band] = {"done": round(frac, 3), "passes": passes}
+            if time.monotonic() - last[0] > 1.0:
+                last[0] = time.monotonic()
+                run.changed()
+
+        passes = await self.sweep(dongle.get("serial") or "0", b["lo"], b["hi"], self.passes,
+                                  ppm=dongle.get("ppm") or 0, gain=sweeper.gain_db(dongle.get("gain", "")),
+                                  on_progress=progress,
+                                  save_to=str(folder / f"{band}.csv") if folder else None)
+        found = [c.as_dict() for c in sweeper.find_candidates(passes)]
+        known = {c["freq_mhz"] for c in run.candidates}
+        new = [dict(c, band=band, verdict="") for c in found if c["freq_mhz"] not in known]
+        run.candidates.extend(new)
+        run.candidates.sort(key=lambda c: (c.get("verdict") != "p25_cc", -(c.get("margin_db") or 0)))
+        run.sweep[band] = {"done": 1.0, "passes": len(passes)}
+        try:
+            self.store.save_candidates(run.id, new)
+        except Exception:
+            log.exception("learn: saving candidates")
+        run.changed()
+        for c in sorted(new, key=lambda c: -c["margin_db"]):
+            await queue.put(c)
+
+    async def _check_loop(self, run: LearnRun, queue: asyncio.Queue, dongle: dict) -> None:
+        while True:
+            cand = await queue.get()
+            if cand is None:
+                return
+            if cand.get("verdict"):
+                continue        # already settled (e.g. found as another site's channel)
+            await self.check(run, cand, dongle)
+            try:
+                self.store.set_candidate_verdict(run.id, cand["freq_mhz"], cand.get("verdict", ""),
+                                                 cand.get("lsys_id"))
+            except Exception:
+                log.exception("learn: saving a verdict")
+            run.changed()
+
+    def _prune(self) -> None:
+        cutoff = time.time() - KEEP_DAYS * 86400
+        try:
+            for d in self.sweep_dir.iterdir():
+                if d.is_dir() and d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass

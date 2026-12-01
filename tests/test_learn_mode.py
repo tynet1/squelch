@@ -129,6 +129,7 @@ def test_api(tmp_path, monkeypatch, svc):
     import server.main as main
     main = importlib.reload(main)
     try:
+        main.learn.engine = learn_mode.idle_engine      # no rtl_power here
         with TestClient(main.app) as c:
             st = c.get("/api/learn").json()
             assert not st["active"] and st["default_minutes"] == 30
@@ -141,6 +142,9 @@ def test_api(tmp_path, monkeypatch, svc):
             assert r.status_code == 409 and "Learn mode" in r.json()["detail"]
             st = c.post("/api/learn/stop").json()
             assert not st["active"] and st["last"]["reason"] == "stopped"
+            main.store.save_candidates(st["last"]["id"], [{"freq_mhz": 851.0125, "power_db": -4, "duty": 1}])
+            rows = c.get(f"/api/learn/runs/{st['last']['id']}/candidates").json()
+            assert [r["freq_mhz"] for r in rows] == [851.0125]
     finally:
         monkeypatch.delenv("SQUELCH_CONFIG_DIR")
         monkeypatch.delenv("OP25_URL")
