@@ -78,6 +78,22 @@ From the squelch folder on the radio box, as your normal user (not `sudo`):
 
 It pulls the latest code (`git pull --ff-only`, and stops if you have local edits), refreshes the Python packages, rewrites the systemd units, sudoers rule and USB reset helper, rebuilds OP25 **only** if the pinned `OP25_REF` changed, then restarts `op25` and `op25-web` and checks both came back. Your config, `squelch.env`, database and recordings are left alone.
 
+OP25 doesn't build with CMake 4. If your system cmake is 4.x, `update.sh` stops before touching OP25; put a CMake 3 somewhere (e.g. `python3 -m venv ~/cmake3 && ~/cmake3/bin/pip install 'cmake<4'`) and set `CMAKE=/home/you/cmake3/bin/cmake` in `squelch.env` or on the command line. A venv made with `uv` (no pip) is handled: `update.sh` uses `python -m pip`, then `ensurepip`, then `uv pip`.
+
+### Ports
+
+Squelch's OP25s and web server listen on localhost ports. If another program on the box already uses one (binding `127.0.0.1:N` fails when anything holds `0.0.0.0:N`), move it in `squelch.env` and restart both services:
+
+| Variable | Default | What listens there |
+|---|---|---|
+| `SQUELCH_PORT` | `8888` | the web UI |
+| `SQUELCH_OP25_HTTP_PORT` | `8080` | OP25's http terminal (Squelch talks to it) |
+| `SQUELCH_OP25_AUDIO_PORT` | `23456` | OP25's voice audio (UDP) |
+| `SQUELCH_LEARN_OP25_PORT` | `8090` | learn mode's private OP25 http terminal |
+| `SQUELCH_LEARN_AUDIO_PORT` | `23457` | learn mode's private OP25 audio (UDP) |
+
+Learn mode checks its port before a run and refuses to start if it's taken. A candidate whose check couldn't start OP25 is marked "not checked (OP25 error)" with the reason, not "not P25", and a run whose first three checks all fail to start stops with the reason.
+
 If an update adds a database change, the first start copies `config/squelch.db` to `config/squelch.db.bak-v<N>` before changing it. To go back to an older version after that, restore that copy too.
 
 ---
