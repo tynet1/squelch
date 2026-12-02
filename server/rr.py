@@ -152,6 +152,41 @@ def _str(v: Any) -> str:
 
 # ── Parsing RR responses into the stored-system shape ───────────────────────
 
+def parse_sysids(details: dict) -> list[dict]:
+    """Every WACN / system ID pair RR lists for a system (hex strings). A
+    system can list several, e.g. after a re-key or for a multi-WACN network."""
+    out = []
+    for item in _list((details or {}).get("sysid")):
+        if isinstance(item, dict):
+            pair = {"wacn": _str(item.get("wacn")), "sysid": _str(item.get("sysid"))}
+            if pair["sysid"] and pair not in out:
+                out.append(pair)
+    return out
+
+
+def trs_refs(data: Any) -> list[dict]:
+    """Trunked systems listed anywhere in a getCountyInfo / getStateInfo reply.
+
+    RR nests them (trsList / subcategories / agencies depending on version),
+    so walk the whole reply and keep every dict that carries a system id."""
+    out: dict[int, dict] = {}
+
+    def walk(v: Any) -> None:
+        if isinstance(v, dict):
+            sid = _int(v.get("sid"))
+            if sid > 0 and sid not in out:
+                out[sid] = {"sid": sid, "name": _str(v.get("sName")), "type": _str(v.get("sType"))}
+            for child in v.values():
+                if isinstance(child, (dict, list, tuple)):
+                    walk(child)
+        elif isinstance(v, (list, tuple)):
+            for child in v:
+                walk(child)
+
+    walk(data)
+    return list(out.values())
+
+
 def parse_system(sid: int, details: dict, sites: list, talkgroups: list, cats: list) -> dict:
     """Map raw RR responses to the dict that store.upsert_rr_system() takes."""
     sysids = _list(details.get("sysid"))
@@ -212,6 +247,7 @@ def parse_system(sid: int, details: dict, sites: list, talkgroups: list, cats: l
 
     return {
         "rr_sid": sid,
+        "sysids": parse_sysids(details),
         "name": _str(details.get("sName")) or f"RR system {sid}",
         "system_type": _str(details.get("sType")),
         "flavor": _str(details.get("sFlavor")),
@@ -293,6 +329,36 @@ class RRClient:
         except RRError:
             cats = []
         return parse_system(sid, details, _list(sites), _list(tgs), _list(cats))
+
+    # ── Lookups for checking learned systems (server/rr_match.py) ────────────
+    # The WSDL could not be read from the build machine, so these try the
+    # spellings RR has used and report a missing call plainly.
+    def _call_any(self, creds: dict, methods: tuple, *args):
+        self._soap()
+        for m in methods:
+            try:
+                getattr(self._service, m)
+            except AttributeError:
+                continue
+            return self._call(creds, m, *args)
+        raise RRError(f"This RadioReference API version has no {methods[0]} call. "
+                      "Paste the system's RadioReference link instead.", 501)
+
+    def zip_info(self, creds: dict, zipcode: str) -> dict:
+        data = self._call_any(creds, ("getZipcodeInfo", "getZipCodeInfo"), int(zipcode)) or {}
+        return {"ctid": _int(data.get("ctid")), "stid": _int(data.get("stid")),
+                "city": _str(data.get("city")), "lat": _float(data.get("lat")), "lon": _float(data.get("lon"))}
+
+    def county_systems(self, creds: dict, ctid: int) -> list[dict]:
+        return trs_refs(self._call(creds, "getCountyInfo", ctid))
+
+    def state_systems(self, creds: dict, stid: int) -> list[dict]:
+        return trs_refs(self._call(creds, "getStateInfo", stid))
+
+    def system_ids(self, creds: dict, sid: int) -> dict:
+        """Name and WACN/system IDs of one system: one call, no sites or talkgroups."""
+        details = self._call(creds, "getTrsDetails", sid) or {}
+        return {"sid": sid, "name": _str(details.get("sName")), "sysids": parse_sysids(details)}
 
 
 def _translate_fault(e: Exception) -> RRError:
