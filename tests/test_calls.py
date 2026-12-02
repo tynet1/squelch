@@ -365,3 +365,59 @@ def test_export_api(tmp_path, monkeypatch):
             assert c.get("/api/calls/export?ids=1,x").status_code == 400
     finally:
         importlib.reload(paths)
+
+
+def test_system_filter_store(tmp_path):
+    s = Store(tmp_path / "squelch.db")
+    a = s.add_call(started=100, tgid=1, tag="PD", system="Metro")
+    s.add_call(started=110, tgid=1, tag="Ops", system="Airline DMR")
+    b = s.add_call(started=120, tgid=2, tag="FD", system="Metro")
+    s.add_call(started=130, tgid=3, system="")
+    assert [c["id"] for c in s.list_calls(system="Metro")] == [b, a]
+    assert len(s.list_calls()) == 4
+    assert [t["tgid"] for t in s.call_talkgroups("Airline DMR")] == [1]
+    assert [t["tgid"] for t in s.call_talkgroups()] == [3, 2, 1]
+    assert [(x["system"], x["calls"]) for x in s.call_systems()] == [("", 1), ("Metro", 2), ("Airline DMR", 1)]
+    assert {r["tgid"] for r in s.call_stats(0, 3600, "Metro")} == {1, 2}
+    # Related calls stay on the call's own system, even for "all talkgroups".
+    assert [c["id"] for c in s.related_calls(a)] == [a]
+    assert [c["id"] for c in s.related_calls(a, same_tg=False)] == [a, b]
+
+
+def test_system_filter_api(tmp_path, monkeypatch):
+    import importlib
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("SQUELCH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("SQUELCH_RECORDINGS_DIR", str(tmp_path / "rec"))
+    import server.paths as paths
+    importlib.reload(paths)
+    import server.main as main
+    main = importlib.reload(main)
+    try:
+        with TestClient(main.app) as c:
+            now = time.time()
+            a = main.store.add_call(started=now - 30, duration=3, tgid=100, tag="PD", system="Metro")
+            main.store.add_call(started=now - 20, duration=3, tgid=100, tag="Ops", system="Airline DMR")
+
+            # No system set up: "this system" shows nothing, everything still reachable.
+            assert c.get("/api/calls/systems").json()["active"] is None
+            assert c.get("/api/calls?system=@active").json() == []
+            assert len(c.get("/api/calls").json()) == 2
+
+            (tmp_path / "trunk.tsv").write_text(
+                '"Sysname"\t"Control Channel List"\t"Offset"\t"NAC"\t"Modulation"\t"TGID Tags File"\n'
+                '"Metro"\t"851.0125"\t"0"\t"0"\t"cqpsk"\t""\n')
+            res = c.get("/api/calls/systems").json()
+            assert res["active"] == "Metro"
+            assert {x["system"] for x in res["systems"]} == {"Metro", "Airline DMR"}
+            assert [r["id"] for r in c.get("/api/calls?system=@active").json()] == [a]
+            assert [r["tag"] for r in c.get("/api/calls?system=Airline%20DMR").json()] == ["Ops"]
+            assert [t["tag"] for t in c.get("/api/calls/talkgroups?system=@active").json()] == ["PD"]
+            stats = c.get("/api/calls/stats?system=@active").json()
+            assert stats["total_calls"] == 1 and stats["talkgroups"][0]["tag"] == "PD"
+            assert c.get("/api/calls/stats").json()["total_calls"] == 2
+            r = c.get("/api/calls/export?system=@active&format=csv")
+            assert r.status_code == 200 and "Airline" not in r.text
+            assert c.get("/api/calls/export?system=Nowhere&format=csv").status_code == 404
+    finally:
+        importlib.reload(paths)
