@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from .paths import ANALOG_MARKER, LEARN_MARKER, SDR_JSON
+from .paths import ANALOG_MARKER, LEARN_MARKER, RADIOS_MARKER, SDR_JSON
 
 RTL_VENDOR   = "0bda"
 RTL_PRODUCTS = ("2832", "2838", "2840")
@@ -319,6 +319,8 @@ class WatchdogConfig:
     analog_marker:  Path  = ANALOG_MARKER
     # Present while learn mode has stopped OP25 and holds the dongles.
     learn_marker:   Path  = LEARN_MARKER
+    # Present while the radios are released (radios.py): OP25 is meant to be off.
+    radios_marker:  Path  = RADIOS_MARKER
 
 
 @dataclass
@@ -420,7 +422,11 @@ class Watchdog:
         now = self.a.clock()
         prev_state = self.state
 
-        # 0. Analog listening borrowed the dongle (and stopped OP25). Hands off.
+        # 0. Radios released, or analog listening borrowed the dongle (and
+        #    stopped OP25). Hands off.
+        if self.cfg.radios_marker.exists():
+            await self._set(PAUSED, "The radios are released. Turn them back on from the Status tab.")
+            return
         if self.cfg.analog_marker.exists():
             await self._set(PAUSED, "")
             return

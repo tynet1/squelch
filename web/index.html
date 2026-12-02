@@ -287,6 +287,21 @@
 
     <div class="status-page">
 
+      <section class="status-block radios-block">
+        <!-- One switch for the whole box (server/radios.py) -->
+        <div class="section-header">RADIOS</div>
+        <div class="svc-card radios-card">
+          <div class="svc-info">
+            <span class="svc-dot" id="radios-dot"></span>
+            <div class="rx-text">
+              <div><span class="svc-name" id="radios-state">—</span></div>
+              <div class="rx-detail" id="radios-detail">OP25 (P25) and SDRTrunk (DMR)</div>
+            </div>
+          </div>
+          <button class="restart-btn" id="radios-btn" disabled>…</button>
+        </div>
+      </section>
+
       <section class="status-block">
         <!-- Services -->
         <div class="section-header">SERVICES</div>

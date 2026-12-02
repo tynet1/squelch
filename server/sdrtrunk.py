@@ -602,6 +602,11 @@ async def put_sdrtrunk(body: SdrtrunkUpdate):
         if blocking:
             raise HTTPException(400, blocking[0])
     await asyncio.to_thread(save, cfg)
+    from .paths import RADIOS_MARKER
+    if RADIOS_MARKER.exists():
+        # Saved; it starts when the radios are turned back on.
+        return {"ok": True, "output": "", "service": await asyncio.to_thread(service_state),
+                "released": True}
     ok, out = await asyncio.to_thread(systemctl, "restart" if cfg["enabled"] else "stop")
     return {"ok": ok, "output": out, "service": await asyncio.to_thread(service_state)}
 
@@ -644,6 +649,10 @@ def main(argv: list[str]) -> int:
         print(f"sdrtrunk.json: {e}", file=sys.stderr)
         return 1 if cmd == "check" else 2
     if cmd == "check":
+        from .paths import RADIOS_MARKER
+        if RADIOS_MARKER.exists():
+            print("Radios are released (Status → Radios); not starting.", file=sys.stderr)
+            return 1
         if not cfg["enabled"]:
             print("SDRTrunk is turned off (Status → SDRTrunk).", file=sys.stderr)
             return 1

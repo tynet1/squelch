@@ -33,6 +33,8 @@ WorkingDirectory=$OP25_APP
 Environment=PYTHONPATH=$SCRIPT_DIR/op25_ext
 Environment=SQUELCH_CONFIG_DIR=$SCRIPT_DIR/config
 EnvironmentFile=-$SCRIPT_DIR/squelch.env
+# Skip (not fail) while the radios are released (Status → Radios).
+ExecCondition=/bin/sh -c 'cd $SCRIPT_DIR && $SCRIPT_DIR/venv/bin/python -m server.radios check'
 # Rebuild op25.json from trunk.tsv + sdr.json on every start
 ExecStartPre=/bin/sh -c 'cd $SCRIPT_DIR && $SCRIPT_DIR/venv/bin/python -m server.op25_config'
 ExecStart=/usr/bin/python3 $OP25_APP/multi_rx.py -c \${SQUELCH_CONFIG_DIR}/op25.json -v 1

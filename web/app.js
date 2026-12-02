@@ -199,6 +199,10 @@ function connectWS() {
         renderWatchdog(status);
         return;
       }
+      if (status.type === 'radios') {
+        renderRadios(status);
+        return;
+      }
       if (status.type === 'learn') {
         window.onLearnStatus?.(status);
         return;
@@ -241,7 +245,10 @@ function setConnectionState(state) {
   statusDot.className = 'status-dot';
   // A watchdog problem outranks the plain connection state in the header.
   const wd = wdState && wdState.state;
-  if (state !== 'disconnected' && wd === 'replug_needed') {
+  if (state !== 'disconnected' && radiosState?.released) {
+    statusDot.classList.add('warn');
+    statusLabel.textContent = 'RADIOS OFF';
+  } else if (state !== 'disconnected' && wd === 'replug_needed') {
     statusDot.classList.add('error');
     statusLabel.textContent = 'REPLUG SDR';
   } else if (state !== 'disconnected' && (wd === 'stalled' || wd === 'recovering')) {
@@ -258,6 +265,40 @@ function setConnectionState(state) {
   }
 }
 
+// ── Radios switch (release both dongles) ─────────────────────────────────────
+let radiosState = null;
+
+function renderRadios(r) {
+  radiosState = r;
+  setConnectionState(lastConnState);
+  const off = !!r.released;
+  $('radios-dot').className = 'svc-dot ' + (off ? 'warn' : 'active');
+  $('radios-state').textContent = off ? 'Released' : 'On';
+  const since = r.since ? new Date(r.since * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+  $('radios-detail').textContent = r.last_error ? `Problem: ${r.last_error}`
+    : off ? `OP25 and SDRTrunk are stopped and the dongles are free${since ? ` (since ${since})` : ''}. They stay off after a reboot until you turn them on.`
+    : 'OP25 (P25) and SDRTrunk (DMR) have their dongles.';
+  const btn = $('radios-btn');
+  btn.disabled = false;
+  btn.textContent = off ? 'Turn radios on' : 'Release both radios';
+}
+
+$('radios-btn').addEventListener('click', async () => {
+  const off = !!radiosState?.released;
+  if (!off && !confirm('Stop OP25 and SDRTrunk (and learn mode / analog) so the dongles are free?')) return;
+  const btn = $('radios-btn');
+  btn.disabled = true;
+  btn.textContent = off ? 'Starting…' : 'Releasing…';
+  try {
+    renderRadios(await api('POST', '/api/radios', { on: off }));
+  } catch (e) {
+    alert(e.message);
+    btn.disabled = false;
+  }
+});
+
+fetch('/api/radios').then(r => r.ok ? r.json() : null).then(r => r && renderRadios(r)).catch(() => {});
+
 // ── Watchdog ──────────────────────────────────────────────────────────────────
 let wdState = null;
 let lastConnState = 'connecting';
@@ -270,7 +311,7 @@ const WD_LABELS = {
   replug_needed: 'replug needed',
   lost_control: 'no control channel',
   op25_stopped: 'OP25 stopped',
-  paused: 'paused (analog or learn mode)',
+  paused: 'paused (radios off, analog or learn mode)',
   disabled: 'disabled',
 };
 

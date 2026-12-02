@@ -28,7 +28,8 @@ class Fake:
         self.cfg = WatchdogConfig(enabled=True, poll_seconds=5, stall_seconds=45,
                                   settle_seconds=60, sdr_json=tmp_path / "sdr.json",
                                   analog_marker=tmp_path / ".analog_active",
-                                  learn_marker=tmp_path / ".learn_active")
+                                  learn_marker=tmp_path / ".learn_active",
+                                  radios_marker=tmp_path / ".radios_released")
 
     async def fetch_status(self):
         if not self.api_up:
@@ -446,3 +447,15 @@ def test_learn_marker_pauses_watchdog(box):
     box.decoding = True
     run_for(wd, box, 30)
     assert wd.state == "ok"
+
+
+def test_radios_released_pauses_watchdog(box):
+    wd = make(box)
+    run_for(wd, box, 30)
+    box.cfg.radios_marker.write_text("{}")
+    box.svc = "inactive"
+    box.api_up = False
+    run_for(wd, box, 300)
+    assert wd.state == "paused"
+    assert "released" in wd.snapshot()["detail"]
+    assert box.calls == []

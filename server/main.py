@@ -34,6 +34,7 @@ from .signal_quality import SignalMeter
 from .learner import Learner
 from . import learn_mode, learn_engine, tracker
 from . import sdrtrunk
+from . import radios as radios_mod
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
@@ -266,6 +267,21 @@ async def _learn_with_clips(run) -> None:
 
 learn = learn_mode.LearnMode(store, engine=_learn_with_clips, on_change=_learn_changed,
                              analog_busy=lambda: analog.tuner.running, preflight=tracker.port_problem)
+
+
+async def _free_dongles() -> None:
+    """Before releasing the radios: end learn mode and analog listening."""
+    await learn.stop("radios released")
+    await analog.tuner.stop()
+
+
+async def _radios_changed(snapshot: dict) -> None:
+    await _broadcast(json.dumps(snapshot))
+    await watchdog.tick()
+
+
+# One switch for the whole box: release both radios (radios.py).
+radios = radios_mod.Radios(before_release=_free_dongles, on_change=_radios_changed)
 
 
 watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status, try_fallback=_try_fallback_ccs),
@@ -651,6 +667,7 @@ async def websocket_endpoint(websocket: WebSocket):
             await websocket.send_text(_status_payload(await _get_status(client)))
         await websocket.send_text(json.dumps(watchdog.snapshot()))
         await websocket.send_text(json.dumps(learn.status()))
+        await websocket.send_text(json.dumps(radios.status()))
 
         while True:
             # Keep socket open; client sends pings
@@ -1203,6 +1220,8 @@ async def get_services():
 async def restart_service(name: str):
     if name not in _KNOWN_SERVICES:
         raise HTTPException(400, "Unknown service")
+    if name != "op25-web" and radios_mod.released():
+        raise HTTPException(409, radios_mod.RELEASED_MSG)
     loop = asyncio.get_running_loop()
     try:
         result = await loop.run_in_executor(
@@ -1215,6 +1234,24 @@ async def restart_service(name: str):
         return {"ok": result.returncode == 0, "output": result.stderr.strip()}
     except Exception as e:
         raise HTTPException(500, str(e))
+
+
+# ── Radios on/off (release both dongles) ─────────────────────────────────────
+
+class RadiosSwitch(BaseModel):
+    on: bool
+
+
+@app.get("/api/radios")
+async def get_radios():
+    return radios.status()
+
+
+@app.post("/api/radios")
+async def set_radios(body: RadiosSwitch):
+    """on=false stops OP25, SDRTrunk, learn mode and analog listening and keeps
+    them stopped (even across a reboot); on=true starts OP25 and SDRTrunk again."""
+    return await (radios.resume() if body.on else radios.release())
 
 
 # ── Watchdog ──────────────────────────────────────────────────────────────────

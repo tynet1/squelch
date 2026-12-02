@@ -28,7 +28,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
-from .paths import ANALOG_MARKER, LEARN_MARKER
+from .paths import ANALOG_MARKER, LEARN_MARKER, RADIOS_MARKER
 
 log = logging.getLogger("squelch.learn")
 
@@ -182,6 +182,8 @@ class LearnMode:
         async with self.lock:
             if self.active:
                 raise LearnError("Learn mode is already running")
+            if RADIOS_MARKER.exists():
+                raise LearnError("The radios are released. Turn them back on first (Status → Radios).")
             if self.analog_busy():
                 raise LearnError("Stop analog listening first: it is using a dongle")
             problem = self.preflight() if self.preflight else None
@@ -259,7 +261,9 @@ class LearnMode:
     async def _give_back(self) -> None:
         """Start OP25 again (on the saved system), then drop the marker."""
         if self.op25_stopped:
-            if not await _systemctl("start"):
+            if RADIOS_MARKER.exists():
+                pass                      # released meanwhile: OP25 stays off
+            elif not await _systemctl("start"):
                 log.warning("learn mode: couldn't start op25 again")
             self.op25_stopped = False
         LEARN_MARKER.unlink(missing_ok=True)
