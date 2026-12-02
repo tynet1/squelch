@@ -1623,7 +1623,28 @@ select.calls-select {
 .learn-cand.v-undecodable .call-tg { color: var(--warn); }
 .learn-cand.v-error .call-tg { color: var(--danger); }
 .learn-cand.v-not_p25 .call-tg, .learn-cand.v-no_signal .call-tg, .learn-cand.v-voice .call-tg { color: var(--text-dim); }
-.learn-sys { align-items: flex-start; }
+.learn-sys { align-items: stretch; flex-direction: column; gap: 10px; }
+.learn-sys-head { display: flex; align-items: flex-start; gap: 12px; justify-content: space-between; }
+.rr-result { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--border); padding-top: 8px; }
+.rr-result a { color: var(--text); }
+.rr-result .call-bits { white-space: normal; }
+.rr-badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px;
+  margin-right: 6px; border: 1px solid currentColor; }
+.rr-badge.rr-ok { color: var(--accent); }
+.rr-badge.rr-warn { color: var(--warn); }
+.rr-badge.rr-bad { color: var(--danger); }
+.rr-issues { margin: 2px 0 2px 18px; font-size: 13px; color: var(--text-dim); display: flex; flex-direction: column; gap: 2px; }
+.rr-issues .rr-warn { color: var(--warn); }
+.rr-issues .rr-bad { color: var(--danger); }
+.rr-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.rr-actions:empty { display: none; }
+.rr-check { display: flex; flex-direction: column; gap: 8px; }
+.rr-toggle { align-self: flex-start; background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
+.learn-sys .call-tg { white-space: normal; overflow-wrap: anywhere; }
+.rr-form { display: flex; flex-direction: column; gap: 8px; }
+.rr-form label { display: flex; flex-direction: column; gap: 4px; }
+.rr-hint { font-weight: 400; color: var(--text-dim); text-transform: none; letter-spacing: 0; }
 .learn-sys .call-bits { white-space: normal; }
 .learn-empty { padding: 4px 0; }
 .learn-page [hidden] { display: none; }
