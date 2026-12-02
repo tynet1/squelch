@@ -1402,34 +1402,67 @@ async def unit_delete(rid: int):
 CallSort = Literal["newest", "oldest", "longest", "shortest"]
 
 
+ACTIVE_CALL_SYSTEM = "@active"     # ?system= value meaning "the system OP25 runs now"
+
+
+def _active_system_name() -> Optional[str]:
+    """Name of the system OP25 is set up for, as it reports it with each call
+    (trunk.tsv Sysname, written from the active saved system's name)."""
+    try:
+        return op25_config.load_trunk(CONFIG_DIR / "trunk.tsv")["name"]
+    except (op25_config.ConfigError, OSError, KeyError):
+        return None
+
+
+def _call_system(system: Optional[str]) -> Optional[str]:
+    """?system= on the call log: missing = every system, "@active" = the
+    system in use (no system set up: matches nothing), else that name."""
+    if system is None:
+        return None
+    if system == ACTIVE_CALL_SYSTEM:
+        name = _active_system_name()
+        return name if name is not None else "\x00none"
+    return system[:200]
+
+
 @app.get("/api/calls")
 async def calls_list(tgid: Optional[int] = None, q: str = "", before: Optional[float] = None,
                      kept: bool = False, limit: int = 50, sort: CallSort = "newest",
-                     offset: int = 0):
+                     offset: int = 0, system: Optional[str] = None):
+    sys_name = _call_system(system)
     rows = await asyncio.to_thread(lambda: store.list_calls(
-        tgid, q.strip()[:100], before, None, kept, limit, sort=sort, offset=offset))
+        tgid, q.strip()[:100], before, None, kept, limit, sort=sort, offset=offset, system=sys_name))
     return rows
 
 
 @app.get("/api/calls/talkgroups")
-async def calls_talkgroups():
+async def calls_talkgroups(system: Optional[str] = None):
     """Talkgroups in the call log, for the talkgroup picker."""
-    return await asyncio.to_thread(store.call_talkgroups)
+    return await asyncio.to_thread(store.call_talkgroups, _call_system(system))
+
+
+@app.get("/api/calls/systems")
+async def calls_systems():
+    """Systems in the call log, and which one OP25 runs now (for the system picker)."""
+    rows = await asyncio.to_thread(store.call_systems)
+    return {"active": _active_system_name(), "systems": rows}
 
 
 @app.get("/api/calls/export")
 async def calls_export(tgid: Optional[int] = None, q: str = "", kept: bool = False,
-                       sort: CallSort = "newest", ids: str = "", format: Literal["zip", "csv"] = "zip"):
+                       sort: CallSort = "newest", ids: str = "", format: Literal["zip", "csv"] = "zip",
+                       system: Optional[str] = None):
     """Download calls as a zip (calls.csv + audio/) or just the CSV. Uses the
     same filters as the list, or an explicit comma-separated list of ids."""
     try:
         id_list = [int(i) for i in ids.split(",") if i.strip()] if ids else None
     except ValueError:
         raise HTTPException(400, "Bad call ids")
+    sys_name = None if id_list is not None else _call_system(system)
 
     def build():
         calls = store.list_calls(tgid, q.strip()[:100], None, None, kept, EXPORT_MAX,
-                                 sort=sort, ids=id_list, max_limit=EXPORT_MAX)
+                                 sort=sort, ids=id_list, max_limit=EXPORT_MAX, system=sys_name)
         return export_rows(calls, store.unit_tags(), call_log.path_of, audio=format == "zip")
 
     rows = await asyncio.to_thread(build)
@@ -1445,7 +1478,7 @@ async def calls_export(tgid: Optional[int] = None, q: str = "", kept: bool = Fal
 
 
 @app.get("/api/calls/stats")
-async def calls_stats(days: int = 1):
+async def calls_stats(days: int = 1, system: Optional[str] = None):
     """Calls per talkgroup per time slot: hourly for a day, 6-hourly for a week."""
     days = 7 if days >= 7 else 1
     bucket = 3600 if days == 1 else 6 * 3600
@@ -1457,7 +1490,7 @@ async def calls_stats(days: int = 1):
                               lt.tm_hour - (lt.tm_hour % (bucket // 3600)), 0, 0, 0, 0, -1))
     since = slot_start - (slots - 1) * bucket
     rows: dict = {}
-    for r in await asyncio.to_thread(store.call_stats, since, bucket):
+    for r in await asyncio.to_thread(store.call_stats, since, bucket, _call_system(system)):
         key = r["tgid"] or 0
         row = rows.setdefault(key, {"tgid": r["tgid"], "tag": r["tag"] or "", "calls": 0,
                                     "seconds": 0.0, "slots": [0] * slots})
