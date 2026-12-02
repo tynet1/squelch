@@ -369,7 +369,9 @@ class AnalogTuner:
 
     async def _restore_op25(self) -> None:
         if self.op25_paused:
-            await _systemctl("start")
+            from .paths import RADIOS_MARKER
+            if not RADIOS_MARKER.exists():      # released meanwhile: OP25 stays off
+                await _systemctl("start")
             PAUSE_MARKER.unlink(missing_ok=True)   # only once OP25 is back up
             self.op25_paused = False
 
@@ -508,6 +510,9 @@ async def analog_tune(req: TuneRequest):
     from . import learn_mode
     if learn_mode.LEARN_MARKER.exists():
         raise HTTPException(409, "Learn mode is using the dongles. Stop it first.")
+    from .paths import RADIOS_MARKER
+    if RADIOS_MARKER.exists():
+        raise HTTPException(409, "The radios are released. Turn them back on first (Status → Radios).")
     settings = _load()["settings"]
     if not settings["share_with_op25"] and collides_with_op25(settings["device"]):
         raise HTTPException(409, f"Device {settings['device']} is in use by OP25. "

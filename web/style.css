@@ -1653,3 +1653,18 @@ select.calls-select {
 .call-row > .call-info { flex: 1 1 0; }
 .learn-cand .learn-analog { width: auto; padding: 0 10px; font-size: 12px; flex-shrink: 0; }
 .learn-sys .learn-save { flex-shrink: 0; align-self: center; }
+
+/* DMR (SDRTrunk) on Monitor and Groups */
+.ctrl-btn.held { box-shadow: 0 0 0 2px currentColor inset; }
+.dmr-hold { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dmr-rename { cursor: pointer; }
+.dmr-rename small { opacity: 0.55; font-weight: 400; }
+#dmr-remove { margin: 8px 16px 24px; }
+.dmr-live { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.dmr-live[hidden] { display: none; }
+.dmr-live-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 14px; }
+.dmr-live-name { font-weight: 600; }
+.dmr-live-meta { opacity: 0.6; font-size: 12px; }
+.calls-views[hidden] { display: none; }
+.radios-card .rx-detail, #st-cards .rx-detail { white-space: normal; overflow: visible; text-overflow: clip; }
+.dmr-hold[hidden] { display: none; }

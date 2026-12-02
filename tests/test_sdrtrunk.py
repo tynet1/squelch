@@ -208,8 +208,15 @@ class FakeHub:
         self.clips.append((pcm, info))
         return True
 
+    def drop_clips(self, keep):
+        self.clips = [c for c in self.clips if keep(c[1])]
 
-def make_ingest(tmp_path, skip=lambda tg: (False, False), save_audio=True):
+
+def make_ingest(tmp_path, flags=None, save_audio=True, p25_hold=lambda: False):
+    """flags: {tgid: {"mute": True, ...}} applied to the example system."""
+    cfg = example_cfg()
+    for t in cfg["systems"][0]["talkgroups"]:
+        t.update((flags or {}).get(t["tgid"], {}))
     store, hub, logged = FakeStore(), FakeHub(), []
     call_log = SimpleNamespace(dir=tmp_path, save_audio=save_audio, min_free=0, disk_free=lambda p: 10 ** 12)
 
@@ -219,8 +226,8 @@ def make_ingest(tmp_path, skip=lambda tg: (False, False), save_audio=True):
     async def on_call(row):
         logged.append(row)
 
-    ing = sdrtrunk.Ingest(store, call_log, hub, config=lambda: example_cfg(), skip=skip,
-                          on_call=on_call, decode=decode)
+    ing = sdrtrunk.Ingest(store, call_log, hub, config=lambda: cfg,
+                          on_call=on_call, decode=decode, p25_hold=p25_hold)
     return ing, store, hub, logged
 
 
@@ -261,9 +268,55 @@ def test_unlisted_talkgroup_uses_config_name_or_none(tmp_path):
 
 
 def test_muted_talkgroup_keeps_no_audio(tmp_path):
-    ing, store, hub, _ = make_ingest(tmp_path, skip=lambda tg: (True, False))
+    for flag in ("mute", "lockout"):
+        ing, store, hub, logged = make_ingest(tmp_path, flags={110: {flag: True, "alert": True}})
+        asyncio.run(ing.handle(FORM, b"x"))
+        assert store.calls[0]["muted"] == 1 and "file" not in store.calls[0] and hub.clips == []
+        assert logged[0]["alert"] is False
+
+
+def test_dmr_settings_are_per_system_not_p25_lists(tmp_path):
+    # TG 110 flags live in sdrtrunk.json; nothing else mutes it.
+    ing, store, hub, logged = make_ingest(tmp_path, flags={110: {"alert": True, "priority": 1}})
     asyncio.run(ing.handle(FORM, b"x"))
-    assert store.calls[0]["muted"] == 1 and "file" not in store.calls[0] and hub.clips == []
+    assert store.calls[0]["muted"] == 0 and logged[0]["alert"] is True
+    assert hub.clips[0][1]["priority"] == 1
+
+
+def test_squelch_name_beats_sdrtrunk_label(tmp_path):
+    ing, store, *_ = make_ingest(tmp_path, flags={110: {"tag": "Ramp control"}})
+    asyncio.run(ing.handle(FORM, b"x"))
+    assert store.calls[0]["tag"] == "Ramp control"
+
+
+def test_hold_plays_only_the_held_talkgroup(tmp_path):
+    ing, store, hub, _ = make_ingest(tmp_path)
+    asyncio.run(ing.handle({**FORM, "talkgroup": "103"}, b"x"))
+    held = ing.set_hold({"system": "American Airlines", "tgid": 110, "tag": "AA Ops 110"})
+    assert held["tgid"] == 110 and hub.clips == []           # waiting TG 103 call dropped
+    asyncio.run(ing.handle(FORM, b"x"))
+    asyncio.run(ing.handle({**FORM, "talkgroup": "103"}, b"x"))
+    assert [c[1]["tgid"] for c in hub.clips] == [110]
+    assert len(store.calls) == 3                              # every call still logged
+    ing.set_hold(None)
+    asyncio.run(ing.handle({**FORM, "talkgroup": "103"}, b"x"))
+    assert [c[1]["tgid"] for c in hub.clips] == [110, 103]
+
+
+def test_p25_hold_keeps_dmr_calls_quiet(tmp_path):
+    ing, store, hub, _ = make_ingest(tmp_path, p25_hold=lambda: True)
+    asyncio.run(ing.handle(FORM, b"x"))
+    assert hub.clips == [] and len(store.calls) == 1
+
+
+def test_talkgroup_settings_validate():
+    cfg = example_cfg()
+    cfg["systems"][0]["talkgroups"][0]["priority"] = 12
+    with pytest.raises(sdrtrunk.ConfigError):
+        sdrtrunk.normalize(cfg)
+    tg = sdrtrunk.normalize(example_cfg())["systems"][0]["talkgroups"][0]
+    assert tg == {"tgid": 103, "tag": "AA Ops 103", "priority": 3, "mute": False, "lockout": False,
+                  "alert": False}
 
 
 def test_upload_endpoint_skips_tailscale_user_check(tmp_path, monkeypatch):
@@ -359,3 +412,42 @@ def test_upload_in_sdrtrunks_exact_format(tmp_path, monkeypatch):
     body, ctype = sdrtrunk_body({"key": "k" * 32, "system": "1", "test": "1"}, b"")
     r = c.post("/api/sdrtrunk/call-upload", content=body, headers={"Content-Type": ctype})
     assert r.text.lower().startswith("incomplete call data: no talkgroup")
+
+
+# ── DMR systems from RadioReference, talkgroup edits ─────────────────────────
+
+RR_AA = {
+    "rr_sid": 13760, "name": "American Airlines", "system_type": "DMR", "flavor": "Motorola Capacity Plus",
+    "sites": [{"description": "PHX Sky Harbor", "freqs": [
+        {"freq_mhz": 857.7625, "lcn": 4, "use": ""}, {"freq_mhz": 855.9875, "lcn": 1, "use": ""},
+        {"freq_mhz": 857.2375, "lcn": 3, "use": ""}, {"freq_mhz": 856.2375, "lcn": 2, "use": ""}]}],
+    "talkgroups": [{"tgid": 103, "alpha": "AA Ops 103", "encrypted": 0},
+                   {"tgid": 104, "alpha": "AA Secure", "encrypted": 1},
+                   {"tgid": 110, "alpha": "", "description": "Ramp", "encrypted": 0}],
+}
+
+
+def test_system_from_rr_orders_by_lcn_and_drops_encrypted():
+    s = sdrtrunk.system_from_rr(RR_AA)
+    assert s["frequencies_mhz"] == [855.9875, 856.2375, 857.2375, 857.7625]
+    assert [(t["tgid"], t["tag"]) for t in s["talkgroups"]] == [(103, "AA Ops 103"), (110, "Ramp")]
+    assert s["rr_sid"] == 13760 and s["site"] == "PHX Sky Harbor"
+    with pytest.raises(sdrtrunk.ConfigError):
+        sdrtrunk.system_from_rr({**RR_AA, "system_type": "Project 25 Phase II"})
+
+
+def test_reimport_keeps_squelch_settings(tmp_path, monkeypatch):
+    path = tmp_path / "sdrtrunk.json"
+    monkeypatch.setattr(sdrtrunk, "CONFIG_FILE", path)
+    monkeypatch.setattr(sdrtrunk, "load", lambda p=path, example=None: sdrtrunk.normalize(
+        json.loads(path.read_text())) if path.exists() else sdrtrunk.normalize({"api_key": "k" * 32}))
+    monkeypatch.setattr(sdrtrunk, "save", lambda cfg, p=path: (path.write_text(json.dumps(cfg)), cfg)[1])
+    sdrtrunk.add_system(sdrtrunk.system_from_rr(RR_AA))
+    sdrtrunk.set_talkgroup("American Airlines", 103, {"tag": "Ramp north", "lockout": True, "mute": None})
+    sdrtrunk.set_talkgroup("American Airlines", 999, {"alert": True})          # heard, not on RR
+    cfg = sdrtrunk.add_system(sdrtrunk.system_from_rr(RR_AA))
+    tgs = {t["tgid"]: t for t in cfg["systems"][0]["talkgroups"]}
+    assert tgs[103]["tag"] == "Ramp north" and tgs[103]["lockout"] is True
+    assert tgs[999]["alert"] is True and len(cfg["systems"]) == 1
+    cfg = sdrtrunk.remove_system("American Airlines")
+    assert cfg["systems"] == []

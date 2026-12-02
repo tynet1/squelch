@@ -104,6 +104,7 @@ class AudioHub:
         self.clips_played  = 0
         self.clips_dropped = 0
         self._clips: deque = deque()
+        self._skip_clip    = False
         self.mute_gate     = mute_gate
         self.on_call_start = on_call_start
         self.muted_now     = False         # the current call is being replaced by silence
@@ -162,6 +163,31 @@ class AudioHub:
             except asyncio.CancelledError:
                 pass
             self._task = None
+
+    def skip_clip(self) -> bool:
+        """Stop the clip that is playing now. False if none is."""
+        if self.clip_now is None:
+            return False
+        self._skip_clip = True
+        return True
+
+    def drop_clips(self, keep: Callable[[dict], bool]) -> int:
+        """Forget waiting clips whose info fails keep(info) (e.g. after a hold)."""
+        before = len(self._clips)
+        self._clips = deque(c for c in self._clips if keep(c[2]))
+        return before - len(self._clips)
+
+    def _next_clip(self) -> int:
+        """Index of the waiting clip to play next: best priority, then oldest."""
+        best, best_p = 0, None
+        for i, (_, _, info) in enumerate(self._clips):
+            try:
+                p = int(info.get("priority") or 3)
+            except (TypeError, ValueError):
+                p = 3
+            if best_p is None or p < best_p:
+                best, best_p = i, p
+        return best
 
     def play_clip(self, pcm: bytes, info: Optional[dict] = None) -> bool:
         """Queue a finished call for the shared stream. False if nothing is running."""
@@ -376,20 +402,22 @@ class AudioHub:
             if not self._clips:
                 await asyncio.sleep(0.2)
                 continue
-            queued, pcm, info = self._clips[0]
             now = time.monotonic()
-            if now - queued > CLIP_MAX_AGE:
+            if now - self._clips[0][0] > CLIP_MAX_AGE:
                 self._clips.popleft()
                 self.clips_dropped += 1
                 continue
             if writer.mid_call or self._p25_quiet_for(now) < CLIP_IDLE:
                 await asyncio.sleep(0.2)
                 continue
-            self._clips.popleft()
+            i = self._next_clip()
+            _, pcm, info = self._clips[i]
+            del self._clips[i]
             await self._play_one(writer, pcm, info)
 
     async def _play_one(self, writer: "_PcmWriter", pcm: bytes, info: dict) -> None:
         self.clip_now = info
+        self._skip_clip = False
         self._clip_event(info)
         start = time.monotonic()
         heard = self.last_upstream_byte
@@ -397,6 +425,8 @@ class AudioHub:
             for n, i in enumerate(range(0, len(pcm), FRAME_BYTES)):
                 if writer.mid_call or self.last_upstream_byte != heard:
                     break                       # P25 is on the air: it wins
+                if self._skip_clip:
+                    break                       # skipped from Monitor
                 await writer.write_pcm(pcm[i:i + FRAME_BYTES])
                 # Real time, so listeners hear it at the right speed.
                 delay = start + (n + 1) * 0.02 - time.monotonic()

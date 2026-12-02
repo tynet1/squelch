@@ -4,7 +4,8 @@ SQUELCH_CONFIG_DIR moves all of them together (the web UI, the watchdog and
 op25.service's config builder must agree on the same sdr.json and trunk.tsv).
 
   SQUELCH_CONFIG_DIR      trunk.tsv, sdr.json, op25.json, analog.json,
-                          lists.json, .analog_active     (default: ./config)
+                          lists.json, .analog_active,
+                          .radios_released               (default: ./config)
   SQUELCH_DATA_DIR        squelch.db, rr_account.json    (default: CONFIG_DIR)
   SQUELCH_RECORDINGS_DIR  recordings                     (default: ./recordings)
   SQUELCH_LISTS_FILE      mute/lockout lists             (default: CONFIG_DIR/lists.json)
@@ -37,3 +38,6 @@ UNITS_TSV      = CONFIG_DIR / "squelch_units.tsv"
 ANALOG_MARKER  = CONFIG_DIR / ".analog_active"
 # Present only while learn mode has stopped OP25 and holds the dongles.
 LEARN_MARKER   = CONFIG_DIR / ".learn_active"
+# Present while the radios are released (Status → Radios): OP25 and SDRTrunk
+# stay stopped, even across a reboot, so the dongles are free for other use.
+RADIOS_MARKER  = CONFIG_DIR / ".radios_released"

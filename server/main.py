@@ -34,6 +34,8 @@ from .signal_quality import SignalMeter
 from .learner import Learner
 from . import learn_mode, learn_engine, tracker
 from . import sdrtrunk
+from . import radios as radios_mod
+from . import sdrtrunk_live
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
@@ -119,18 +121,49 @@ call_log = CallLog(store, audio_hub, RECORDINGS_DIR / "calls", _call_info, _call
 
 
 async def _dmr_call_logged(row: dict) -> None:
-    """A DMR call uploaded by SDRTrunk (sdrtrunk.py): live Calls tab + alerts."""
+    """A DMR call uploaded by SDRTrunk (sdrtrunk.py): live Calls tab + alerts.
+    Its mute/lockout/alert settings are the DMR system's own (sdrtrunk.json)."""
+    alert = row.pop("alert", False)
     await _call_logged(row)
     tgid = row.get("tgid")
-    if tgid and not row.get("muted") and tg_lists.has("alert", tgid) and notifier.url:
+    if tgid and alert and notifier.url:
         alerts.fire(notifier.talkgroup(tgid, row.get("tag") or "", row.get("system") or ""))
+
+
+def _dmr_hold_changed(hold: Optional[dict]) -> None:
+    try:
+        asyncio.get_running_loop().create_task(
+            _broadcast(json.dumps({"type": "dmr_hold", "hold": hold})))
+    except RuntimeError:
+        pass
 
 
 # DMR systems followed by SDRTrunk on its own dongle (sdrtrunk.py)
 sdrtrunk.ingest = sdrtrunk.Ingest(
     store, call_log, audio_hub,
-    skip=lambda tg: (tg_lists.has("mute", tg), tg_lists.has("lockout", tg)),
-    on_call=_dmr_call_logged)
+    on_call=_dmr_call_logged,
+    p25_hold=lambda: bool(isinstance(_last_status, dict) and _last_status.get("hold_tgid")),
+    on_hold=_dmr_hold_changed)
+
+def _dmr_tag(system: str, tgid: int) -> tuple[str, bool]:
+    """(name, hidden) for a DMR talkgroup on the live list (sdrtrunk_live)."""
+    try:
+        _, sys_ = sdrtrunk.find_system(sdrtrunk.cached(), system)
+    except KeyError:
+        return "", False
+    tg = sdrtrunk.talkgroup(sys_, tgid) or {}
+    return tg.get("tag") or "", bool(tg.get("lockout") or tg.get("mute"))
+
+
+async def _dmr_live_changed(calls: list) -> None:
+    await _broadcast(json.dumps({"type": "dmr_live", "calls": calls}))
+
+
+# DMR calls while still on the air, from SDRTrunk's call event logs.
+sdrtrunk.live = sdrtrunk_live.LiveCalls(
+    sdrtrunk.EVENT_LOG_DIR, systems=lambda: [x["name"] for x in sdrtrunk.cached()["systems"]],
+    on_change=_dmr_live_changed, tag=_dmr_tag)
+
 
 async def _fetch_op25_status():
     """Raw multi_rx update reply for the watchdog (it reads last_tsbk)."""
@@ -268,6 +301,21 @@ learn = learn_mode.LearnMode(store, engine=_learn_with_clips, on_change=_learn_c
                              analog_busy=lambda: analog.tuner.running, preflight=tracker.port_problem)
 
 
+async def _free_dongles() -> None:
+    """Before releasing the radios: end learn mode and analog listening."""
+    await learn.stop("radios released")
+    await analog.tuner.stop()
+
+
+async def _radios_changed(snapshot: dict) -> None:
+    await _broadcast(json.dumps(snapshot))
+    await watchdog.tick()
+
+
+# One switch for the whole box: release both radios (radios.py).
+radios = radios_mod.Radios(before_release=_free_dongles, on_change=_radios_changed)
+
+
 watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status, try_fallback=_try_fallback_ccs),
                     on_change=_watchdog_changed)
 
@@ -283,6 +331,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(watchdog.run()),
         asyncio.create_task(backup.daily_loop(store)),
         asyncio.create_task(call_log.run()),
+        asyncio.create_task(sdrtrunk.live.run()),
     ]
     yield
     for task in tasks:
@@ -491,9 +540,27 @@ async def _command(command: str, arg1: int = 0):
             raise HTTPException(503, detail="OP25 not available")
 
 
+def _dmr_target() -> Optional[dict]:
+    """The DMR call Monitor shows (playing between P25 calls), when no P25
+    call is on the air. The Monitor buttons act on it instead of OP25."""
+    clip = audio_hub.clip_now
+    if clip and clip.get("tgid") and not _last_tgid:
+        return clip
+    return None
+
+
 @app.post("/api/hold")
 async def hold_current():
-    """Hold the current talkgroup (multi_rx toggles: a second hold releases it)."""
+    """Hold the current talkgroup (multi_rx toggles: a second hold releases it).
+    On a DMR call: play only that talkgroup's DMR calls (tap again to release)."""
+    ing = sdrtrunk.ingest
+    clip = _dmr_target()
+    if clip:
+        h = ing.hold
+        same = h and h["system"] == clip.get("system") and h["tgid"] == clip.get("tgid")
+        return {"ok": True, "dmr_hold": ing.set_hold(None if same else clip)}
+    if ing.hold and not _last_tgid:
+        return {"ok": True, "dmr_hold": ing.set_hold(None)}
     return await _command("hold", 0)
 
 
@@ -502,22 +569,56 @@ async def hold_talkgroup(tgid: int):
     return await _command("hold", tgid)
 
 
+@app.post("/api/dmr/hold")
+async def hold_dmr_talkgroup(body: dict):
+    """Hold a DMR talkgroup from the Groups tab ({system, tgid, tag}); {} releases."""
+    if not body.get("tgid"):
+        return {"ok": True, "dmr_hold": sdrtrunk.ingest.set_hold(None)}
+    try:
+        info = {"system": str(body.get("system") or ""), "tgid": int(body["tgid"]),
+                "tag": str(body.get("tag") or "")}
+    except (TypeError, ValueError):
+        raise HTTPException(400, "tgid must be a number")
+    return {"ok": True, "dmr_hold": sdrtrunk.ingest.set_hold(info)}
+
+
 @app.post("/api/skip")
 async def skip_call():
+    if _dmr_target():
+        audio_hub.skip_clip()
+        return {"ok": True, "dmr": True}
     return await _command("skip")
 
 
 @app.post("/api/lockout")
 async def lockout_call():
+    clip = _dmr_target()
+    if clip:
+        try:
+            await asyncio.to_thread(sdrtrunk.set_talkgroup, clip.get("system") or "", int(clip["tgid"]),
+                                    {"lockout": True, "tag": None})
+        except (KeyError, sdrtrunk.ConfigError) as e:
+            raise HTTPException(400, f"Couldn't lock out DMR talkgroup: {e}")
+        audio_hub.skip_clip()
+        audio_hub.drop_clips(lambda i: not (i.get("system") == clip.get("system")
+                                            and i.get("tgid") == clip.get("tgid")))
+        return {"ok": True, "dmr": True}
     return await _command("lockout", 0)
 
 
 @app.post("/api/scan")
 async def resume_scan():
-    """Release a hold. multi_rx has no "scan" command: hold 0 while holding clears it."""
+    """Release a hold. multi_rx has no "scan" command: hold 0 while holding
+    clears it. Also releases a DMR hold."""
+    dmr_released = False
+    if sdrtrunk.ingest.hold:
+        sdrtrunk.ingest.set_hold(None)
+        dmr_released = True
     async with httpx.AsyncClient() as client:
         status = await _get_status(client)
         if status is None:
+            if dmr_released:
+                return {"ok": True}
             raise HTTPException(503, detail="OP25 not available")
         if status.get("hold_tgid"):
             try:
@@ -651,6 +752,9 @@ async def websocket_endpoint(websocket: WebSocket):
             await websocket.send_text(_status_payload(await _get_status(client)))
         await websocket.send_text(json.dumps(watchdog.snapshot()))
         await websocket.send_text(json.dumps(learn.status()))
+        await websocket.send_text(json.dumps(radios.status()))
+        await websocket.send_text(json.dumps({"type": "dmr_hold", "hold": sdrtrunk.ingest.hold}))
+        await websocket.send_text(json.dumps({"type": "dmr_live", "calls": sdrtrunk.live.current()}))
 
         while True:
             # Keep socket open; client sends pings
@@ -737,6 +841,23 @@ async def rr_import(body: RRImport):
         raise HTTPException(404, f"RadioReference returned no sites for system {sid}")
     system_id = store.upsert_rr_system(data)
     return store.get_system(system_id)
+
+
+@app.post("/api/sdrtrunk/import")
+async def rr_import_dmr(body: RRImport):
+    """Add (or refresh) a DMR Capacity Plus system for SDRTrunk from RadioReference."""
+    try:
+        sid = parse_system_id(body.system)
+    except RRError as e:
+        raise HTTPException(e.status, str(e))
+    data = await _rr(rr_client.fetch_system, _rr_creds(), sid)
+    try:
+        new = sdrtrunk.system_from_rr(data)
+        await asyncio.to_thread(sdrtrunk.add_system, new)
+    except sdrtrunk.ConfigError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "system": new["name"], "talkgroups": len(new["talkgroups"]),
+            "frequencies_mhz": new["frequencies_mhz"], "note": await sdrtrunk.restart_if_running()}
 
 
 # ── Saved systems ────────────────────────────────────────────────────────────
@@ -1203,6 +1324,8 @@ async def get_services():
 async def restart_service(name: str):
     if name not in _KNOWN_SERVICES:
         raise HTTPException(400, "Unknown service")
+    if name != "op25-web" and radios_mod.released():
+        raise HTTPException(409, radios_mod.RELEASED_MSG)
     loop = asyncio.get_running_loop()
     try:
         result = await loop.run_in_executor(
@@ -1215,6 +1338,24 @@ async def restart_service(name: str):
         return {"ok": result.returncode == 0, "output": result.stderr.strip()}
     except Exception as e:
         raise HTTPException(500, str(e))
+
+
+# ── Radios on/off (release both dongles) ─────────────────────────────────────
+
+class RadiosSwitch(BaseModel):
+    on: bool
+
+
+@app.get("/api/radios")
+async def get_radios():
+    return radios.status()
+
+
+@app.post("/api/radios")
+async def set_radios(body: RadiosSwitch):
+    """on=false stops OP25, SDRTrunk, learn mode and analog listening and keeps
+    them stopped (even across a reboot); on=true starts OP25 and SDRTrunk again."""
+    return await (radios.resume() if body.on else radios.release())
 
 
 # ── Watchdog ──────────────────────────────────────────────────────────────────
