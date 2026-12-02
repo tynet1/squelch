@@ -199,6 +199,14 @@ function connectWS() {
         renderWatchdog(status);
         return;
       }
+      if (status.type === 'dmr_live') {
+        window.onDmrLive?.(status.calls);
+        return;
+      }
+      if (status.type === 'dmr_hold') {
+        window.onDmrHold?.(status.hold);
+        return;
+      }
       if (status.type === 'radios') {
         renderRadios(status);
         return;
@@ -1508,7 +1516,7 @@ function renderRecordings(list) {
 }
 
 // Restart buttons
-document.querySelectorAll('.restart-btn').forEach(btn => {
+document.querySelectorAll('.restart-btn[data-svc]').forEach(btn => {
   btn.addEventListener('click', async () => {
     const svc = btn.dataset.svc;
     btn.disabled = true;

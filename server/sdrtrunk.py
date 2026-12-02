@@ -64,6 +64,7 @@ BASE_DIR     = Path(os.getenv("SQUELCH_SDRTRUNK_DIR", "").strip() or ROOT / "sdr
 APP_DIR      = BASE_DIR / "app"            # symlink to the unpacked release (install-sdrtrunk.sh)
 HOME_DIR     = BASE_DIR / "home"           # Java user.home: SDRTrunk keeps everything in HOME_DIR/SDRTrunk
 LAUNCHER     = APP_DIR / "bin" / "sdr-trunk"
+EVENT_LOG_DIR = HOME_DIR / "SDRTrunk" / "event_logs"
 JMBE_DIR     = BASE_DIR / "jmbe"           # AMBE codec jar, built on the box by install-sdrtrunk.sh
 UPLOAD_PATH  = "/api/sdrtrunk/call-upload"
 
@@ -90,6 +91,36 @@ def _clean_serial(s: str) -> str:
     if any(c in s for c in ",= \t\n\"'<>&"):
         raise ConfigError("serial may not contain commas, '=', quotes, brackets or spaces")
     return s
+
+
+TG_FLAGS = ("mute", "lockout", "alert")
+DEFAULT_PRIORITY = 3
+
+
+def _normalize_tg(t: dict, tgid: int, system: str = "") -> dict:
+    """One DMR talkgroup: its name plus Squelch's own per-talkgroup settings
+    (these are this system's alone; the P25 lists in lists.json don't apply)."""
+    try:
+        prio = int(t.get("priority") or DEFAULT_PRIORITY)
+    except (TypeError, ValueError):
+        raise ConfigError(f"{system}: talkgroup {tgid} priority must be 1-9")
+    if not 1 <= prio <= 9:
+        raise ConfigError(f"{system}: talkgroup {tgid} priority must be 1-9")
+    out = {"tgid": tgid, "tag": str(t.get("tag") or "").strip()[:60], "priority": prio}
+    for f in TG_FLAGS:
+        out[f] = bool(t.get(f, False))
+    return out
+
+
+def find_system(cfg: dict, name: str) -> tuple[int, dict]:
+    for i, s in enumerate(cfg["systems"]):
+        if s["name"] == name:
+            return i, s
+    raise KeyError(name)
+
+
+def talkgroup(sys_: dict, tgid: int) -> Optional[dict]:
+    return next((t for t in sys_["talkgroups"] if t["tgid"] == tgid), None)
 
 
 def _normalize_system(raw: dict, n: int) -> dict:
@@ -123,7 +154,7 @@ def _normalize_system(raw: dict, n: int) -> dict:
         if not 1 <= tgid <= DMR_MAX_TG or tgid in seen:
             raise ConfigError(f"{name}: talkgroup {tgid} is out of range or listed twice")
         seen.add(tgid)
-        tgs.append({"tgid": tgid, "tag": str(t.get("tag") or "").strip()[:60]})
+        tgs.append(_normalize_tg(t, tgid, name))
     out = {"name": name[:60], "site": str(raw.get("site") or "").strip()[:60], "type": kind,
            "frequencies_mhz": freqs, "talkgroups": tgs}
     if raw.get("rr_sid"):
@@ -167,6 +198,25 @@ def load(path: Path = CONFIG_FILE, example: Path = EXAMPLE_FILE) -> dict:
         cfg["api_key"] = cfg["api_key"] or secrets.token_urlsafe(24)
         save(cfg, path)
     return cfg
+
+
+_cache: dict = {}
+
+
+def cached(path: Path = CONFIG_FILE) -> dict:
+    """load(), re-read only when the file changed (for twice-a-second callers).
+    An unreadable config reads as no systems."""
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        mtime = None
+    if _cache.get("mtime") != mtime or "cfg" not in _cache:
+        try:
+            cfg = load(path)
+        except ConfigError:
+            cfg = normalize({})
+        _cache.update(mtime=mtime, cfg=cfg)
+    return _cache["cfg"]
 
 
 def save(cfg: dict, path: Path = CONFIG_FILE) -> dict:
@@ -217,9 +267,14 @@ def build_playlist(cfg: dict, port: Optional[int] = None) -> str:
 
     for i, sys_ in enumerate(cfg["systems"]):
         ch = ET.SubElement(root, "channel", system=sys_["name"], site=sys_["site"] or sys_["name"],
-                           name=TYPE_LABEL[sys_["type"]], enabled="true", order=str(i + 1))
+                           # Named after the system: its event log files carry this
+                           # name, which is how sdrtrunk_live tells systems apart.
+                           name=sys_["name"], enabled="true", order=str(i + 1))
         ET.SubElement(ch, "alias_list_name").text = ALIAS_LIST
-        ET.SubElement(ch, "event_log_configuration")
+        # Call event logs: a row per call update, read live by sdrtrunk_live.
+        logs = ET.SubElement(ch, "event_log_configuration")
+        for kind in ("CALL_EVENT", "TRAFFIC_CALL_EVENT"):
+            ET.SubElement(logs, "logger").text = kind
         src = ET.SubElement(ch, "source_configuration", type="sourceConfigTunerMultipleFrequency",
                             source_type="TUNER_MULTIPLE_FREQUENCIES", frequency_rotation_delay="400")
         for mhz in sys_["frequencies_mhz"]:
@@ -396,21 +451,34 @@ def problems(cfg: dict, dongles: list, op25_serials: list[str],
 # ── Call uploads ──────────────────────────────────────────────────────────────
 
 class Ingest:
-    """Turns SDRTrunk uploads into Squelch calls (and Monitor audio)."""
+    """Turns SDRTrunk uploads into Squelch calls (and Monitor audio).
+
+    Per-talkgroup settings come from config/sdrtrunk.json (see _normalize_tg):
+      mute / lockout  the call is logged without audio and not played
+      alert           on_call gets row["alert"] = True (push notification)
+      priority        1-9; a waiting call with a lower number plays first
+    Monitor controls act on DMR calls here, since SDRTrunk has no live control:
+      hold            only the held talkgroup's calls play (others are still logged)
+      skip            cut off the call playing now (AudioHub.skip_clip)
+    """
 
     def __init__(self, store, call_log, hub=None, *,
                  config: Callable[[], dict] = load,
-                 skip: Callable[[int], tuple[bool, bool]] = lambda tg: (False, False),
                  on_call: Optional[Callable[[dict], Awaitable[None]]] = None,
-                 decode: Optional[Callable[[bytes], Awaitable[Optional[bytes]]]] = None):
-        """skip(tgid) -> (muted, locked_out) from the talkgroup lists."""
+                 decode: Optional[Callable[[bytes], Awaitable[Optional[bytes]]]] = None,
+                 p25_hold: Callable[[], bool] = lambda: False,
+                 on_hold: Optional[Callable[[Optional[dict]], None]] = None):
+        """p25_hold() is True while OP25 holds a P25 talkgroup: DMR calls
+        then wait in the Calls tab instead of playing."""
         self.store = store
         self.call_log = call_log
         self.hub = hub
         self.config = config
-        self.skip = skip
         self.on_call = on_call
         self.decode = decode or decode_mp3
+        self.p25_hold = p25_hold
+        self.on_hold = on_hold
+        self.hold: Optional[dict] = None    # {"system", "tgid", "tag"} while a DMR talkgroup is held
         self.uploads = 0
         self.tests = 0
         self.rejected = 0
@@ -421,7 +489,28 @@ class Ingest:
     def status(self) -> dict:
         return {"uploads": self.uploads, "tests": self.tests, "rejected": self.rejected,
                 "last_upload": self.last_upload, "last_test": self.last_test,
-                "last_error": self.last_error}
+                "last_error": self.last_error, "hold": self.hold}
+
+    # ── Monitor controls ──────────────────────────────────────────────────────
+
+    def set_hold(self, info: Optional[dict]) -> Optional[dict]:
+        """Hold a DMR talkgroup ({system, tgid, tag}) or release (None)."""
+        self.hold = ({"system": info.get("system") or "", "tgid": int(info["tgid"]),
+                      "tag": info.get("tag") or ""} if info else None)
+        if self.hold and self.hub is not None:
+            self.hub.drop_clips(self._may_play)
+        if self.on_hold:
+            try:
+                self.on_hold(self.hold)
+            except Exception:
+                log.exception("sdrtrunk: on_hold")
+        return self.hold
+
+    def _may_play(self, info: dict) -> bool:
+        h = self.hold
+        return not h or (info.get("system") == h["system"] and info.get("tgid") == h["tgid"])
+
+    # ── uploads ───────────────────────────────────────────────────────────────
 
     async def handle(self, form: dict, audio: Optional[bytes]) -> tuple[int, str]:
         """(HTTP status, reply text) for one Rdio Scanner style upload."""
@@ -449,11 +538,13 @@ class Ingest:
         started = _num(form.get("dateTime"), float) or time.time()
         src = _num(form.get("source"), int) or None
         freq = _num(form.get("frequency"), int) or None
-        tag = (str(form.get("talkgroupLabel") or "").strip()
-               or next((t["tag"] for t in sys_["talkgroups"] if t["tgid"] == tgid), ""))
+        tg = talkgroup(sys_, tgid) or {}
+        # Our name first: a rename in Squelch applies at once, while SDRTrunk's
+        # alias only changes when it restarts.
+        tag = tg.get("tag") or str(form.get("talkgroupLabel") or "").strip()
         if tag.endswith(" (other)"):
             tag = ""                     # the catch-all alias, not a real name
-        muted, locked = self.skip(tgid)
+        muted, locked = bool(tg.get("mute")), bool(tg.get("lockout"))
 
         pcm = await self.decode(audio)
         duration = round(len(pcm) / 16000, 1) if pcm else 0.0
@@ -471,12 +562,14 @@ class Ingest:
         self.uploads += 1
         self.last_upload = time.time()
 
-        if pcm and not row["muted"] and self.hub is not None:
-            self.hub.play_clip(pcm, {"tgid": tgid, "tag": tag, "system": sys_["name"], "src": src,
-                                     "freq": freq, "call_id": row["id"]})
+        info = {"tgid": tgid, "tag": tag, "system": sys_["name"], "src": src, "freq": freq,
+                "call_id": row["id"], "priority": tg.get("priority") or DEFAULT_PRIORITY}
+        if (pcm and not row["muted"] and self.hub is not None and self._may_play(info)
+                and not (self.hold is None and self.p25_hold())):
+            self.hub.play_clip(pcm, info)
         if self.on_call:
             try:
-                await self.on_call(row)
+                await self.on_call({**row, "alert": bool(tg.get("alert")) and not row["muted"]})
             except Exception:
                 log.exception("sdrtrunk: on_call")
         return 200, OK_REPLY
@@ -538,6 +631,7 @@ def systemctl(action: str) -> tuple[bool, str]:
 
 router = APIRouter()
 ingest: Optional[Ingest] = None            # set by main.py
+live = None                                # sdrtrunk_live.LiveCalls, set by main.py
 
 
 def _dongles() -> list:
@@ -577,6 +671,7 @@ async def get_sdrtrunk():
                      "owner": "op25" if d.serial in op25 else ("sdrtrunk" if d.serial == cfg["serial"] else "")}
                     for d in dongles],
         "ingest": ingest.status() if ingest else None,
+        "live": live.status() if live else None,
     }
 
 
@@ -609,6 +704,166 @@ async def put_sdrtrunk(body: SdrtrunkUpdate):
                 "released": True}
     ok, out = await asyncio.to_thread(systemctl, "restart" if cfg["enabled"] else "stop")
     return {"ok": ok, "output": out, "service": await asyncio.to_thread(service_state)}
+
+
+# ── DMR systems and talkgroups (Groups tab, RadioReference import) ───────────
+
+import threading
+_cfg_lock = threading.Lock()      # read-modify-write of sdrtrunk.json
+
+
+def update_config(fn: Callable[[dict], None]) -> dict:
+    """Load sdrtrunk.json, let fn change it, validate and save it."""
+    with _cfg_lock:
+        cfg = load()
+        fn(cfg)
+        return save(cfg)
+
+
+def set_talkgroup(system: str, tgid: int, changes: dict) -> dict:
+    """Change (or add, for a talkgroup only heard so far) one DMR talkgroup."""
+    out = {}
+
+    def apply(cfg):
+        _, sys_ = find_system(cfg, system)
+        tg = talkgroup(sys_, tgid)
+        if tg is None:
+            tg = {"tgid": tgid, "tag": ""}
+            sys_["talkgroups"].append(tg)
+        tg.update({k: v for k, v in changes.items() if v is not None})
+        out["tg"] = tg
+    cfg = update_config(apply)
+    return talkgroup(find_system(cfg, system)[1], tgid)
+
+
+def system_from_rr(data: dict) -> dict:
+    """A DMR system for sdrtrunk.json from RadioReference (rr.parse_system):
+    the first site's repeaters in LCN order, and its clear talkgroups."""
+    kind = f"{data.get('system_type', '')} {data.get('flavor', '')}".lower()
+    if "project 25" in kind or "p25" in kind:
+        raise ConfigError(f"{data.get('name')} is a P25 system: import it under ⚙ → Import trunked system")
+    site = next((x for x in data.get("sites") or [] if x.get("freqs")), None)
+    if not site:
+        raise ConfigError(f"{data.get('name')}: RadioReference lists no frequencies for it")
+    freqs = sorted(site["freqs"], key=lambda f: (f.get("lcn") is None, f.get("lcn") or 0, f["freq_mhz"]))
+    tgs, seen = [], set()
+    for t in data.get("talkgroups") or []:
+        if t.get("encrypted") or t["tgid"] in seen or not 1 <= t["tgid"] <= DMR_MAX_TG:
+            continue
+        seen.add(t["tgid"])
+        tgs.append({"tgid": t["tgid"], "tag": (t.get("alpha") or t.get("description") or "")[:60]})
+    return _normalize_system({
+        "name": data.get("name") or f"RR system {data.get('rr_sid')}",
+        "site": site.get("description") or "",
+        "type": "capacity_plus",
+        "rr_sid": data.get("rr_sid"),
+        "frequencies_mhz": [f["freq_mhz"] for f in freqs],
+        "talkgroups": tgs,
+    }, 0)
+
+
+def add_system(new: dict) -> dict:
+    """Add or replace (same name or same RR id) a DMR system. Squelch's own
+    talkgroup settings (names, mute, lockout, alert, priority) are kept."""
+    def apply(cfg):
+        old = next((x for x in cfg["systems"] if x["name"] == new["name"]
+                    or (new.get("rr_sid") and x.get("rr_sid") == new.get("rr_sid"))), None)
+        if old:
+            mine = {t["tgid"]: t for t in old["talkgroups"]}
+            for t in new["talkgroups"]:
+                if t["tgid"] in mine:
+                    t.update({k: v for k, v in mine.pop(t["tgid"]).items() if k != "tag" or v})
+            new["talkgroups"] += list(mine.values())      # heard / added by hand
+            cfg["systems"][cfg["systems"].index(old)] = new
+        else:
+            cfg["systems"].append(new)
+    return update_config(apply)
+
+
+def remove_system(name: str) -> dict:
+    def apply(cfg):
+        i, _ = find_system(cfg, name)
+        del cfg["systems"][i]
+    return update_config(apply)
+
+
+async def restart_if_running() -> Optional[str]:
+    """SDRTrunk reads its playlist only at start: restart it after a system
+    change. Returns a note for the UI."""
+    from .paths import RADIOS_MARKER
+    cfg = await asyncio.to_thread(load)
+    if RADIOS_MARKER.exists() or not cfg["enabled"]:
+        return "Saved. SDRTrunk uses it when it next starts."
+    ok, out = await asyncio.to_thread(systemctl, "restart")
+    return "Saved. SDRTrunk is restarting (about 20 seconds)." if ok else f"Saved, but restart failed: {out}"
+
+
+def _heard(system: str) -> list[dict]:
+    store = ingest.store if ingest else None
+    try:
+        return store.call_talkgroups(system) if store is not None else []
+    except Exception:
+        return []
+
+
+@router.get("/api/sdrtrunk/talkgroups")
+async def get_dmr_talkgroups(system: str):
+    """A DMR system's talkgroups with Squelch's settings, plus the ones heard
+    on it that aren't in the list yet (listed: false)."""
+    try:
+        cfg = await asyncio.to_thread(load)
+        _, sys_ = find_system(cfg, system)
+    except ConfigError as e:
+        raise HTTPException(400, str(e))
+    except KeyError:
+        raise HTTPException(404, "No such DMR system")
+    heard = {h["tgid"]: h for h in await asyncio.to_thread(_heard, system)}
+    out = []
+    for t in sys_["talkgroups"]:
+        h = heard.pop(t["tgid"], {})
+        out.append({**t, "listed": True, "calls": h.get("calls", 0), "last": h.get("last")})
+    for tgid, h in heard.items():
+        out.append({**_normalize_tg({}, tgid, system), "tag": h.get("tag") or "", "listed": False,
+                    "calls": h.get("calls", 0), "last": h.get("last")})
+    hold = ingest.hold if ingest else None
+    return {"system": sys_["name"], "site": sys_["site"], "rr_sid": sys_.get("rr_sid"),
+            "frequencies_mhz": sys_["frequencies_mhz"], "talkgroups": out,
+            "hold": hold if hold and hold["system"] == sys_["name"] else None}
+
+
+class DmrTalkgroupChange(BaseModel):
+    tag: Optional[str] = None
+    priority: Optional[int] = None
+    mute: Optional[bool] = None
+    lockout: Optional[bool] = None
+    alert: Optional[bool] = None
+
+
+@router.patch("/api/sdrtrunk/talkgroups/{tgid}")
+async def patch_dmr_talkgroup(tgid: int, system: str, body: DmrTalkgroupChange):
+    changes = body.model_dump()
+    try:
+        tg = await asyncio.to_thread(set_talkgroup, system, tgid, changes)
+    except ConfigError as e:
+        raise HTTPException(400, str(e))
+    except KeyError:
+        raise HTTPException(404, "No such DMR system")
+    if ingest and (tg["lockout"] or tg["mute"]):
+        clip = ingest.hub.clip_now if ingest.hub is not None else None
+        if clip and clip.get("system") == system and clip.get("tgid") == tgid:
+            ingest.hub.skip_clip()            # it's on now: stop it
+        if ingest.hub is not None:
+            ingest.hub.drop_clips(lambda i: not (i.get("system") == system and i.get("tgid") == tgid))
+    return tg
+
+
+@router.delete("/api/sdrtrunk/systems/{name}")
+async def delete_dmr_system(name: str):
+    try:
+        await asyncio.to_thread(remove_system, name)
+    except KeyError:
+        raise HTTPException(404, "No such DMR system")
+    return {"ok": True, "note": await restart_if_running()}
 
 
 @router.post(UPLOAD_PATH)

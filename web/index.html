@@ -237,6 +237,8 @@
         </div>
       </div>
       <div class="rssi-label" id="sig-label">Decode —</div>
+      <!-- DMR calls on the air right now (SDRTrunk); their audio follows when they end -->
+      <div class="dmr-live" id="dmr-live" hidden></div>
     </section>
 
     <!-- Audio Player -->
@@ -447,6 +449,16 @@
           </div>
           <button class="save-btn" id="st-save-btn">Save &amp; restart SDRTrunk</button>
           <div class="save-status" id="st-save-status"></div>
+          <label class="config-label">ADD A DMR SYSTEM FROM RADIOREFERENCE</label>
+          <div class="rr-input-row">
+            <input id="st-rr" class="config-input" type="text" inputmode="url"
+              placeholder="System ID or radioreference.com/db/sid/XXXX link"
+              autocorrect="off" autocapitalize="off" spellcheck="false" />
+            <button class="rr-fetch-btn" id="st-rr-btn">Add</button>
+          </div>
+          <div class="config-hint">DMR Capacity Plus, single site. Uses your RadioReference sign-in (⚙).
+            Adding it again refreshes it and keeps your talkgroup settings.</div>
+          <div class="save-status" id="st-rr-status"></div>
         </details>
       </section>
 
@@ -524,6 +536,8 @@
   <!-- ── GROUPS page ──────────────────────────────────────────────────────── -->
   <main id="page-groups" class="page">
     <div class="groups-page">
+      <!-- P25 (OP25) or one of the DMR systems SDRTrunk follows (sdrtrunk.js) -->
+      <div class="calls-views" id="groups-systems" role="tablist" hidden></div>
       <div class="calls-views groups-views" role="tablist">
         <button class="calls-view active" data-gview="all" role="tab">All</button>
         <button class="calls-view" data-gview="unknown" role="tab">Unknown <span id="unknown-count" class="view-count"></span></button>
@@ -544,6 +558,18 @@
       <ul class="tg-list" id="tg-list">
         <li class="call-item-empty">Loading talkgroups…</li>
       </ul>
+      </div>
+      <div id="dmr-view" hidden>
+        <div class="groups-search-wrap">
+          <input id="dmr-search" class="groups-search" type="search" placeholder="Search DMR talkgroups…"
+            autocorrect="off" autocapitalize="off" spellcheck="false" />
+        </div>
+        <div class="groups-meta" id="dmr-meta"></div>
+        <div class="groups-meta dmr-hold" id="dmr-hold" hidden></div>
+        <ul class="tg-list" id="dmr-list"></ul>
+        <div class="groups-meta">Tap a talkgroup to hold it, tap its name to rename it. Settings here are this
+          DMR system's own; P25 talkgroups with the same number aren't affected.</div>
+        <button class="restart-btn" id="dmr-remove">Remove this DMR system</button>
       </div>
     </div>
   </main>

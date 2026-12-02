@@ -208,8 +208,15 @@ class FakeHub:
         self.clips.append((pcm, info))
         return True
 
+    def drop_clips(self, keep):
+        self.clips = [c for c in self.clips if keep(c[1])]
 
-def make_ingest(tmp_path, skip=lambda tg: (False, False), save_audio=True):
+
+def make_ingest(tmp_path, flags=None, save_audio=True, p25_hold=lambda: False):
+    """flags: {tgid: {"mute": True, ...}} applied to the example system."""
+    cfg = example_cfg()
+    for t in cfg["systems"][0]["talkgroups"]:
+        t.update((flags or {}).get(t["tgid"], {}))
     store, hub, logged = FakeStore(), FakeHub(), []
     call_log = SimpleNamespace(dir=tmp_path, save_audio=save_audio, min_free=0, disk_free=lambda p: 10 ** 12)
 
@@ -219,8 +226,8 @@ def make_ingest(tmp_path, skip=lambda tg: (False, False), save_audio=True):
     async def on_call(row):
         logged.append(row)
 
-    ing = sdrtrunk.Ingest(store, call_log, hub, config=lambda: example_cfg(), skip=skip,
-                          on_call=on_call, decode=decode)
+    ing = sdrtrunk.Ingest(store, call_log, hub, config=lambda: cfg,
+                          on_call=on_call, decode=decode, p25_hold=p25_hold)
     return ing, store, hub, logged
 
 
@@ -261,9 +268,55 @@ def test_unlisted_talkgroup_uses_config_name_or_none(tmp_path):
 
 
 def test_muted_talkgroup_keeps_no_audio(tmp_path):
-    ing, store, hub, _ = make_ingest(tmp_path, skip=lambda tg: (True, False))
+    for flag in ("mute", "lockout"):
+        ing, store, hub, logged = make_ingest(tmp_path, flags={110: {flag: True, "alert": True}})
+        asyncio.run(ing.handle(FORM, b"x"))
+        assert store.calls[0]["muted"] == 1 and "file" not in store.calls[0] and hub.clips == []
+        assert logged[0]["alert"] is False
+
+
+def test_dmr_settings_are_per_system_not_p25_lists(tmp_path):
+    # TG 110 flags live in sdrtrunk.json; nothing else mutes it.
+    ing, store, hub, logged = make_ingest(tmp_path, flags={110: {"alert": True, "priority": 1}})
     asyncio.run(ing.handle(FORM, b"x"))
-    assert store.calls[0]["muted"] == 1 and "file" not in store.calls[0] and hub.clips == []
+    assert store.calls[0]["muted"] == 0 and logged[0]["alert"] is True
+    assert hub.clips[0][1]["priority"] == 1
+
+
+def test_squelch_name_beats_sdrtrunk_label(tmp_path):
+    ing, store, *_ = make_ingest(tmp_path, flags={110: {"tag": "Ramp control"}})
+    asyncio.run(ing.handle(FORM, b"x"))
+    assert store.calls[0]["tag"] == "Ramp control"
+
+
+def test_hold_plays_only_the_held_talkgroup(tmp_path):
+    ing, store, hub, _ = make_ingest(tmp_path)
+    asyncio.run(ing.handle({**FORM, "talkgroup": "103"}, b"x"))
+    held = ing.set_hold({"system": "American Airlines", "tgid": 110, "tag": "AA Ops 110"})
+    assert held["tgid"] == 110 and hub.clips == []           # waiting TG 103 call dropped
+    asyncio.run(ing.handle(FORM, b"x"))
+    asyncio.run(ing.handle({**FORM, "talkgroup": "103"}, b"x"))
+    assert [c[1]["tgid"] for c in hub.clips] == [110]
+    assert len(store.calls) == 3                              # every call still logged
+    ing.set_hold(None)
+    asyncio.run(ing.handle({**FORM, "talkgroup": "103"}, b"x"))
+    assert [c[1]["tgid"] for c in hub.clips] == [110, 103]
+
+
+def test_p25_hold_keeps_dmr_calls_quiet(tmp_path):
+    ing, store, hub, _ = make_ingest(tmp_path, p25_hold=lambda: True)
+    asyncio.run(ing.handle(FORM, b"x"))
+    assert hub.clips == [] and len(store.calls) == 1
+
+
+def test_talkgroup_settings_validate():
+    cfg = example_cfg()
+    cfg["systems"][0]["talkgroups"][0]["priority"] = 12
+    with pytest.raises(sdrtrunk.ConfigError):
+        sdrtrunk.normalize(cfg)
+    tg = sdrtrunk.normalize(example_cfg())["systems"][0]["talkgroups"][0]
+    assert tg == {"tgid": 103, "tag": "AA Ops 103", "priority": 3, "mute": False, "lockout": False,
+                  "alert": False}
 
 
 def test_upload_endpoint_skips_tailscale_user_check(tmp_path, monkeypatch):
