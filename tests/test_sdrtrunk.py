@@ -412,3 +412,42 @@ def test_upload_in_sdrtrunks_exact_format(tmp_path, monkeypatch):
     body, ctype = sdrtrunk_body({"key": "k" * 32, "system": "1", "test": "1"}, b"")
     r = c.post("/api/sdrtrunk/call-upload", content=body, headers={"Content-Type": ctype})
     assert r.text.lower().startswith("incomplete call data: no talkgroup")
+
+
+# ── DMR systems from RadioReference, talkgroup edits ─────────────────────────
+
+RR_AA = {
+    "rr_sid": 13760, "name": "American Airlines", "system_type": "DMR", "flavor": "Motorola Capacity Plus",
+    "sites": [{"description": "PHX Sky Harbor", "freqs": [
+        {"freq_mhz": 857.7625, "lcn": 4, "use": ""}, {"freq_mhz": 855.9875, "lcn": 1, "use": ""},
+        {"freq_mhz": 857.2375, "lcn": 3, "use": ""}, {"freq_mhz": 856.2375, "lcn": 2, "use": ""}]}],
+    "talkgroups": [{"tgid": 103, "alpha": "AA Ops 103", "encrypted": 0},
+                   {"tgid": 104, "alpha": "AA Secure", "encrypted": 1},
+                   {"tgid": 110, "alpha": "", "description": "Ramp", "encrypted": 0}],
+}
+
+
+def test_system_from_rr_orders_by_lcn_and_drops_encrypted():
+    s = sdrtrunk.system_from_rr(RR_AA)
+    assert s["frequencies_mhz"] == [855.9875, 856.2375, 857.2375, 857.7625]
+    assert [(t["tgid"], t["tag"]) for t in s["talkgroups"]] == [(103, "AA Ops 103"), (110, "Ramp")]
+    assert s["rr_sid"] == 13760 and s["site"] == "PHX Sky Harbor"
+    with pytest.raises(sdrtrunk.ConfigError):
+        sdrtrunk.system_from_rr({**RR_AA, "system_type": "Project 25 Phase II"})
+
+
+def test_reimport_keeps_squelch_settings(tmp_path, monkeypatch):
+    path = tmp_path / "sdrtrunk.json"
+    monkeypatch.setattr(sdrtrunk, "CONFIG_FILE", path)
+    monkeypatch.setattr(sdrtrunk, "load", lambda p=path, example=None: sdrtrunk.normalize(
+        json.loads(path.read_text())) if path.exists() else sdrtrunk.normalize({"api_key": "k" * 32}))
+    monkeypatch.setattr(sdrtrunk, "save", lambda cfg, p=path: (path.write_text(json.dumps(cfg)), cfg)[1])
+    sdrtrunk.add_system(sdrtrunk.system_from_rr(RR_AA))
+    sdrtrunk.set_talkgroup("American Airlines", 103, {"tag": "Ramp north", "lockout": True, "mute": None})
+    sdrtrunk.set_talkgroup("American Airlines", 999, {"alert": True})          # heard, not on RR
+    cfg = sdrtrunk.add_system(sdrtrunk.system_from_rr(RR_AA))
+    tgs = {t["tgid"]: t for t in cfg["systems"][0]["talkgroups"]}
+    assert tgs[103]["tag"] == "Ramp north" and tgs[103]["lockout"] is True
+    assert tgs[999]["alert"] is True and len(cfg["systems"]) == 1
+    cfg = sdrtrunk.remove_system("American Airlines")
+    assert cfg["systems"] == []
