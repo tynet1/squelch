@@ -24,6 +24,7 @@ re-parsing trunk.tsv.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -225,6 +226,16 @@ def _v6_candidate_detail(db: sqlite3.Connection) -> None:
     db.execute("ALTER TABLE learn_candidates ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
 
 
+def _v7_learned_rr(db: sqlite3.Connection) -> None:
+    """The last RadioReference check of a learned system (server/rr_match.py):
+    the RR system it matched and the full report as JSON."""
+    db.execute("ALTER TABLE learned_systems ADD COLUMN rr_sid INTEGER")
+    db.execute("ALTER TABLE learned_systems ADD COLUMN rr_name TEXT NOT NULL DEFAULT ''")
+    db.execute("ALTER TABLE learned_systems ADD COLUMN rr_status TEXT NOT NULL DEFAULT ''")
+    db.execute("ALTER TABLE learned_systems ADD COLUMN rr_checked REAL")
+    db.execute("ALTER TABLE learned_systems ADD COLUMN rr_report TEXT NOT NULL DEFAULT ''")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
@@ -232,6 +243,7 @@ MIGRATIONS = [
     (4, _v4_call_emergency),
     (5, _v5_learned),
     (6, _v6_candidate_detail),
+    (7, _v7_learned_rr),
 ]
 
 
@@ -734,13 +746,38 @@ class Store:
     def list_learned_systems(self) -> list[dict]:
         with self._lock:
             rows = [dict(r) for r in self._db.execute(
-                """SELECT l.*, s.name AS saved_name,
+                """SELECT l.*, s.name AS saved_name, s.rr_sid AS saved_rr_sid,
                           (SELECT COUNT(*) FROM learned_sites WHERE lsys_id=l.id) AS site_count,
                           (SELECT COUNT(*) FROM learned_talkgroups WHERE lsys_id=l.id) AS talkgroup_count,
                           (SELECT COUNT(*) FROM learned_units WHERE lsys_id=l.id) AS unit_count
                    FROM learned_systems l LEFT JOIN systems s ON s.id=l.system_id
                    ORDER BY l.last_seen DESC""")]
         return rows
+
+    def set_learned_rr(self, lsys_id: int, report: Optional[dict]) -> None:
+        """Keep the last RadioReference check of a learned system."""
+        with self._lock, self._db:
+            if report is None:
+                self._db.execute("UPDATE learned_systems SET rr_sid=NULL, rr_name='', rr_status='', "
+                                 "rr_checked=NULL, rr_report='' WHERE id=?", (lsys_id,))
+            else:
+                self._db.execute(
+                    "UPDATE learned_systems SET rr_sid=?, rr_name=?, rr_status=?, rr_checked=?, rr_report=? "
+                    "WHERE id=?",
+                    (report.get("rr_sid"), report.get("rr_name", ""), report.get("status", ""),
+                     report.get("checked", time.time()), json.dumps(report), lsys_id))
+
+    def rr_sids_for(self, wacn: int, sysid: int) -> list[int]:
+        """RadioReference ids of saved systems with this WACN and system ID."""
+        return [r["rr_sid"] for r in self._db.execute(
+                    "SELECT rr_sid, wacn, sysid FROM systems WHERE rr_sid IS NOT NULL")
+                if self._hex_int(r["sysid"]) == sysid and self._hex_int(r["wacn"]) in (None, wacn)]
+
+    def learned_voice_freqs(self, lsys_id: int) -> list[float]:
+        """Voice frequencies learn mode tied to this system."""
+        return [r[0] for r in self._db.execute(
+            "SELECT DISTINCT freq_mhz FROM learn_candidates WHERE lsys_id=? AND verdict='voice' ORDER BY freq_mhz",
+            (lsys_id,))]
 
     def learned_site(self, lsys_id: int, rfss: int, site: int, cc_mhz: Optional[float],
                      alt_cc: list[float], source: str, now: Optional[float] = None,
