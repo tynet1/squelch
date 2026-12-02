@@ -431,6 +431,10 @@
       <div class="calls-views" role="tablist">
         <button class="calls-view active" data-view="log" role="tab">Log</button>
         <button class="calls-view" data-view="activity" role="tab">Activity</button>
+        <select id="calls-system" class="calls-select" aria-label="System" title="Which system's calls to show">
+          <option value="@active">This system</option>
+          <option value="">All systems</option>
+        </select>
       </div>
       <div class="calls-activity" id="calls-activity" hidden>
         <div class="calls-views calls-range">
@@ -438,6 +442,7 @@
           <button class="calls-view" data-days="7">Last 7 days</button>
         </div>
         <div class="groups-meta" id="activity-meta"></div>
+        <div class="groups-meta" id="activity-system"></div>
         <ul class="tg-list" id="activity-list"></ul>
       </div>
       <div class="calls-log" id="calls-log">

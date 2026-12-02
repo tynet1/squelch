@@ -10,7 +10,7 @@
   const el = {
     page: $('page-calls'), list: $('calls-list'), meta: $('calls-meta'),
     search: $('calls-search'), starred: $('calls-starred'), more: $('calls-more'),
-    tg: $('calls-tg'), sort: $('calls-sort'), player: $('calls-player'),
+    tg: $('calls-tg'), sort: $('calls-sort'), player: $('calls-player'), system: $('calls-system'),
     exportBox: $('calls-export'), exportZip: $('calls-export-zip'), exportCsv: $('calls-export-csv'),
     saveAudio: $('calls-save-audio'), usage: $('calls-usage'),
   };
@@ -19,6 +19,9 @@
   let tgFilter = null;          // { tgid, tag }
   let starredOnly = false;
   let sort = 'newest';
+  // '@active': only the system OP25 runs now; '': every system; else a system name.
+  let systemFilter = '@active';
+  let activeSystem = null;      // its name, from /api/calls/systems
   let loading = false;
   let exhausted = false;
   let playingId = null;
@@ -29,6 +32,7 @@
   try { sort = localStorage.getItem('squelch.callsSort') || 'newest'; } catch (_) {}
   if (![...el.sort.options].some(o => o.value === sort)) sort = 'newest';
   el.sort.value = sort;
+  try { systemFilter = localStorage.getItem('squelch.callsSystem') ?? '@active'; } catch (_) {}
 
   async function api(method, url, body) {
     const r = await fetch(url, {
@@ -47,7 +51,37 @@
     if (q) p.set('q', q);
     if (tgFilter) p.set('tgid', tgFilter.tgid);
     if (starredOnly) p.set('kept', 'true');
+    if (systemFilter) p.set('system', systemFilter);
     return p;
+  }
+
+  const systemLabel = name => name || 'No system name';
+
+  // System picker: the system in use, every system, or one heard before.
+  async function loadSystems() {
+    let res;
+    try { res = await api('GET', '/api/calls/systems'); } catch (_) { return; }
+    activeSystem = res.active;
+    const others = res.systems.filter(x => x.system !== res.active);
+    const opts = [
+      `<option value="@active">${esc(res.active ? `${res.active} (in use)` : 'System in use (none set up)')}</option>`,
+      '<option value="">All systems</option>',
+      ...others.map(x => `<option value="${esc(x.system)}">${esc(systemLabel(x.system))} · ${x.calls}</option>`),
+    ];
+    // A system picked earlier that has no calls left still shows as chosen.
+    if (systemFilter && systemFilter !== '@active' && !others.some(x => x.system === systemFilter)) {
+      opts.push(`<option value="${esc(systemFilter)}">${esc(systemLabel(systemFilter))}</option>`);
+    }
+    el.system.innerHTML = opts.join('');
+    el.system.value = systemFilter;
+    el.system.title = res.active ? `In use: ${res.active}` : 'No system set up';
+  }
+
+  // Does a live call belong to the chosen system?
+  function systemMatches(c) {
+    if (!systemFilter) return true;
+    const want = systemFilter === '@active' ? activeSystem : systemFilter;
+    return want !== null && (c.system || '') === want;
   }
 
   function query(more) {
@@ -93,7 +127,8 @@
   // Talkgroup picker: every talkgroup in the log, most recently heard first.
   async function loadTalkgroups() {
     let tgs = [];
-    try { tgs = await api('GET', '/api/calls/talkgroups'); } catch (_) { return; }
+    const p = systemFilter ? `?${new URLSearchParams({ system: systemFilter })}` : '';
+    try { tgs = await api('GET', `/api/calls/talkgroups${p}`); } catch (_) { return; }
     const opts = ['<option value="">All talkgroups</option>'];
     for (const t of tgs) {
       const name = t.tag ? `${t.tag} (${t.tgid})` : `TG ${t.tgid}`;
@@ -222,6 +257,7 @@
     el.starred.classList.toggle('active', starredOnly);
     el.starred.setAttribute('aria-pressed', String(starredOnly));
     el.tg.classList.toggle('active', !!tgFilter);
+    el.system.classList.toggle('active', systemFilter !== '@active');
     el.sort.classList.toggle('active', sort !== 'newest');
     el.more.hidden = exhausted || !calls.length;
     el.more.textContent = sort === 'newest' ? 'Load older calls' : 'Load more calls';
@@ -230,7 +266,10 @@
 
     if (!calls.length) {
       const filtered = filtersActive();
-      el.list.innerHTML = `<li class="call-item-empty">${filtered ? 'No calls match' : 'No calls logged yet. Calls appear here as they are heard.'}</li>`;
+      const sysOnly = systemFilter === '@active'
+        ? ` on ${activeSystem ? esc(activeSystem) : 'this system'}. Pick “All systems” to see calls from others.`
+        : systemFilter ? ` on ${esc(systemLabel(systemFilter))}.` : '. Calls appear here as they are heard.';
+      el.list.innerHTML = `<li class="call-item-empty">${filtered ? 'No calls match' : `No calls logged yet${sysOnly}`}</li>`;
       el.meta.textContent = '';
       return;
     }
@@ -245,7 +284,9 @@
     el.list.innerHTML = html;
     const n = `${calls.length}${exhausted ? '' : '+'} ${calls.length === 1 && exhausted ? 'CALL' : 'CALLS'}`;
     const how = { oldest: 'OLDEST FIRST', longest: 'LONGEST FIRST', shortest: 'SHORTEST FIRST' }[sort];
-    el.meta.textContent = [n, tgFilter ? (tgFilter.tag || `TG ${tgFilter.tgid}`).toUpperCase() : '', how]
+    const sysName = systemFilter === '@active' ? activeSystem : systemFilter;
+    el.meta.textContent = [n, systemFilter ? systemLabel(sysName).toUpperCase() : 'ALL SYSTEMS',
+                           tgFilter ? (tgFilter.tag || `TG ${tgFilter.tgid}`).toUpperCase() : '', how]
       .filter(Boolean).join(' · ');
   }
 
@@ -258,6 +299,7 @@
   // A call was just logged (WebSocket, from app.js).
   window.onCallLogged = c => {
     if (!el.page.classList.contains('active') || filtersActive() || sort !== 'newest') return;
+    if (!systemMatches(c)) return;
     if (calls.some(x => x.id === c.id)) return;
     calls.unshift(c);
     render();
@@ -401,6 +443,14 @@
     const opt = el.tg.selectedOptions[0];
     setTalkgroup(el.tg.value, opt?.dataset.tag || '');
   });
+  el.system.addEventListener('change', () => {
+    systemFilter = el.system.value;
+    try { localStorage.setItem('squelch.callsSystem', systemFilter); } catch (_) {}
+    // A talkgroup number means something else on another system.
+    tgFilter = null;
+    loadTalkgroups();
+    if (view === 'activity') loadActivity(); else load();
+  });
   el.sort.addEventListener('change', () => {
     sort = el.sort.value;
     try { localStorage.setItem('squelch.callsSort', sort); } catch (_) {}
@@ -442,7 +492,12 @@
 
   async function loadActivity() {
     try {
-      const st = await api('GET', `/api/calls/stats?days=${days}`);
+      const p = new URLSearchParams({ days });
+      if (systemFilter) p.set('system', systemFilter);
+      const st = await api('GET', `/api/calls/stats?${p}`);
+      const sysName = systemFilter === '@active' ? activeSystem : systemFilter;
+      $('activity-system').textContent = systemFilter
+        ? `${systemLabel(sysName)} only` : 'All systems';
       const peak = Math.max(1, ...st.talkgroups.flatMap(t => t.slots));
       act.meta.textContent = `${st.total_calls} CALLS · ${st.talkgroups.length} TALKGROUPS · BARS = ${days === 1 ? 'HOURS' : '6-HOUR BLOCKS'}, OLDEST LEFT`;
       if (!st.talkgroups.length) {
@@ -496,6 +551,13 @@
     act.log.hidden = v !== 'log';
     if (v === 'activity') loadActivity(); else { load(); loadTalkgroups(); }
   }
+
+  // Fetch the system list first so the picker and live-call filter know the
+  // active system's name, then load the view.
+  async function openCalls() {
+    await loadSystems();
+    showView(view);
+  }
   document.querySelectorAll('#page-calls .calls-views:not(.calls-range) .calls-view')
     .forEach(b => b.addEventListener('click', () => showView(b.dataset.view)));
   document.querySelectorAll('#page-calls .calls-range .calls-view').forEach(b => b.addEventListener('click', () => {
@@ -507,7 +569,7 @@
   // ── Tab lifecycle ──
   document.querySelectorAll('.nav-tab').forEach(tab => {
     tab.addEventListener('click', () => {
-      if (tab.dataset.page === 'calls') { showView(view); loadSettings(); }
+      if (tab.dataset.page === 'calls') { openCalls(); loadSettings(); }
     });
   });
 })();

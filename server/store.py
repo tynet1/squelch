@@ -553,8 +553,12 @@ class Store:
     def list_calls(self, tgid: Optional[int] = None, q: str = "", before: Optional[float] = None,
                    since: Optional[float] = None, kept: bool = False, limit: int = 50, *,
                    sort: str = "newest", offset: int = 0, ids: Optional[list[int]] = None,
-                   max_limit: int = 500) -> list[dict]:
+                   max_limit: int = 500, system: Optional[str] = None) -> list[dict]:
+        """Calls, newest first by default. system: only calls heard on the
+        system with this name (as OP25/SDRTrunk reported it); None = all."""
         where, args = [], []
+        if system is not None:
+            where.append("system=?"); args.append(system)
         if tgid is not None:
             where.append("tgid=?"); args.append(tgid)
         if q:
@@ -581,30 +585,41 @@ class Store:
                       window: float = 600) -> Optional[list[dict]]:
         """The call with up to n calls just before and n just after it, oldest
         first. Neighbours must start within `window` seconds of the call and,
-        with same_tg, be on its talkgroup. None if the call does not exist."""
+        with same_tg, be on its talkgroup. Always on the call's own system: the
+        same talkgroup number on another system is a different talkgroup.
+        None if the call does not exist."""
         call = self.get_call(call_id)
         if not call:
             return None
         n = max(0, min(int(n), 10))
         tg = " AND tgid IS ?" if same_tg else ""
+        extra = [call["tgid"]] if same_tg else []
         t = call["started"]
         with self._lock:
             before = self._db.execute(
-                f"SELECT * FROM calls WHERE id<>? AND started<=? AND started>=?{tg} "
+                f"SELECT * FROM calls WHERE id<>? AND system=? AND started<=? AND started>=?{tg} "
                 "ORDER BY started DESC, id DESC LIMIT ?",
-                (call_id, t, t - window, *([call["tgid"]] if same_tg else []), n)).fetchall()
+                (call_id, call["system"], t, t - window, *extra, n)).fetchall()
             after = self._db.execute(
-                f"SELECT * FROM calls WHERE id<>? AND started>? AND started<=?{tg} "
+                f"SELECT * FROM calls WHERE id<>? AND system=? AND started>? AND started<=?{tg} "
                 "ORDER BY started ASC, id ASC LIMIT ?",
-                (call_id, t, t + window, *([call["tgid"]] if same_tg else []), n)).fetchall()
+                (call_id, call["system"], t, t + window, *extra, n)).fetchall()
         return [dict(r) for r in reversed(before)] + [call] + [dict(r) for r in after]
 
-    def call_talkgroups(self) -> list[dict]:
-        """Talkgroups in the call log, most recently heard first."""
+    def call_talkgroups(self, system: Optional[str] = None) -> list[dict]:
+        """Talkgroups in the call log (on one system, or all), most recently heard first."""
+        sys_sql, args = (" AND system=?", [system]) if system is not None else ("", [])
         with self._lock:
             return [dict(r) for r in self._db.execute(
-                """SELECT tgid, MAX(tag) AS tag, COUNT(*) AS calls, MAX(started) AS last
-                   FROM calls WHERE tgid IS NOT NULL GROUP BY tgid ORDER BY last DESC""")]
+                f"""SELECT tgid, MAX(tag) AS tag, COUNT(*) AS calls, MAX(started) AS last
+                   FROM calls WHERE tgid IS NOT NULL{sys_sql} GROUP BY tgid ORDER BY last DESC""", args)]
+
+    def call_systems(self) -> list[dict]:
+        """Systems in the call log ('' = calls with no system name), most recently heard first."""
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                """SELECT system, COUNT(*) AS calls, MAX(started) AS last
+                   FROM calls GROUP BY system ORDER BY last DESC""")]
 
     def set_call_keep(self, call_id: int, keep: bool) -> bool:
         with self._lock, self._db:
@@ -644,15 +659,16 @@ class Store:
                     self._db.execute("UPDATE calls SET file=NULL, size=0 WHERE id=?", (r["id"],))
         return files
 
-    def call_stats(self, since: float, bucket: int = 3600) -> list[dict]:
+    def call_stats(self, since: float, bucket: int = 3600, system: Optional[str] = None) -> list[dict]:
         """Calls and airtime per talkgroup per time bucket (local hour by default)."""
+        sys_sql, args = (" AND system=?", [system]) if system is not None else ("", [])
         with self._lock:
             return [dict(r) for r in self._db.execute(
-                """SELECT tgid, MAX(tag) AS tag,
+                f"""SELECT tgid, MAX(tag) AS tag,
                           CAST((started - ?) / ? AS INTEGER) AS bucket,
                           COUNT(*) AS calls, SUM(duration) AS seconds
-                   FROM calls WHERE started>=? GROUP BY tgid, bucket""",
-                (since, bucket, since))]
+                   FROM calls WHERE started>=?{sys_sql} GROUP BY tgid, bucket""",
+                (since, bucket, since, *args))]
 
     # ── radio unit names ──────────────────────────────────────────────────────
     def list_units(self) -> list[dict]:
