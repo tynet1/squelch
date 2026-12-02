@@ -18,6 +18,7 @@ from pydantic import BaseModel
 
 from .recorder import Recorder
 from .receivers import router as receivers_router, regenerate_op25_config
+from . import rr_match
 from .rr import CredentialStore, RRClient, RRError, parse_system_id
 from .store import ACTIVE_SITE, ACTIVE_SYSTEM, Store
 from .audio import DEFAULT_SOURCE as DEFAULT_AUDIO_SOURCE, AudioHub
@@ -875,7 +876,13 @@ def _learned_system_or_default(lsys: Optional[int]) -> Optional[dict]:
 
 @app.get("/api/learned/systems")
 async def learned_systems():
-    return await asyncio.to_thread(store.list_learned_systems)
+    rows = await asyncio.to_thread(store.list_learned_systems)
+    for r in rows:
+        try:
+            r["rr_report"] = json.loads(r.get("rr_report") or "null")
+        except ValueError:
+            r["rr_report"] = None
+    return rows
 
 
 class LearnedSave(BaseModel):
@@ -895,6 +902,52 @@ async def learned_system_save(lsys_id: int, body: LearnedSave):
         raise HTTPException(400, "No control channel learned for this system yet")
     name = _sanitize_tsv(body.name or "")[:60] or f"Learned {lsys['wacn']:X}-{lsys['sysid']:X}"
     system_id = store.save_learned_as_system(lsys_id, name)
+    return store.get_system(system_id)
+
+
+class LearnedRRCheck(BaseModel):
+    system: Optional[str] = None     # RR system id or link; else saved systems, then zip search
+    zip: Optional[str] = None
+
+
+RR_ZIP = "rr_zip"
+
+
+@app.get("/api/learned/rr")
+async def learned_rr_settings():
+    return {"zip": store.get_setting(RR_ZIP) or "", "signed_in": rr_creds.load() is not None}
+
+
+@app.post("/api/learned/systems/{lsys_id}/rr/check")
+async def learned_rr_check(lsys_id: int, body: LearnedRRCheck):
+    """Find this learned system on RadioReference and say where they differ."""
+    if not store.get_learned_system(lsys_id):
+        raise HTTPException(404, "Learned system not found")
+    sid = None
+    if (body.system or "").strip():
+        try:
+            sid = parse_system_id(body.system)
+        except RRError as e:
+            raise HTTPException(e.status, str(e))
+    zipcode = (body.zip or "").strip()
+    if zipcode:
+        if not re.fullmatch(r"\d{5}", zipcode):
+            raise HTTPException(400, "Enter a 5-digit US zip code")
+        store.set_setting(RR_ZIP, zipcode)
+    else:
+        zipcode = store.get_setting(RR_ZIP) or ""
+    return await _rr(rr_match.check, store, rr_client, _rr_creds(), lsys_id, sid, zipcode)
+
+
+class LearnedRRImport(BaseModel):
+    rr_sid: int
+
+
+@app.post("/api/learned/systems/{lsys_id}/rr/import")
+async def learned_rr_import(lsys_id: int, body: LearnedRRImport):
+    """Save the matching RadioReference system (sites, talkgroup names) and
+    link the learned system to it."""
+    system_id = await _rr(rr_match.import_system, store, rr_client, _rr_creds(), lsys_id, body.rr_sid)
     return store.get_system(system_id)
 
 

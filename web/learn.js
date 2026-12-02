@@ -273,19 +273,73 @@
     } catch (_) {}
   }
 
+  // ── RadioReference check (server/rr_match.py) ──
+  const RR_STATUS = {
+    match: ['Matches RadioReference', 'ok'],
+    issues: ['Matches, with differences', 'warn'],
+    unconfirmed: ['Frequencies match; RR lists no system ID', 'warn'],
+    different: ['Different system', 'bad'],
+  };
+  let rrInfo = { zip: '', signed_in: false };
+  const rrOpen = new Set();          // cards with the check form open
+
+  function rrHtml(s) {
+    const r = s.rr_report;
+    let out = '';
+    if (r) {
+      const [label, cls] = RR_STATUS[r.status] || [r.status, 'warn'];
+      const tg = r.talkgroups || {};
+      const when = r.checked ? new Date(r.checked * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+      const issues = (r.issues || []).slice(0, 8).map(i => `<li class="rr-${esc(i.level)}">${esc(i.text)}</li>`).join('');
+      const names = (tg.names || []).slice(0, 8).map(n => `${n.tgid} ${esc(n.name)}`).join(', ');
+      const imported = s.saved_rr_sid && s.saved_rr_sid === r.rr_sid;
+      out += `<div class="rr-result">
+        <span class="call-tg"><span class="rr-badge rr-${cls}">${esc(label)}</span>
+          <a href="https://www.radioreference.com/db/sid/${Number(r.rr_sid)}" target="_blank" rel="noopener">${esc(r.rr_name)}</a></span>
+        <span class="call-bits">${r.rr_location ? esc(r.rr_location) + ' · ' : ''}${(r.sites || []).filter(x => x.status !== 'not_in_rr').length} of ${(r.sites || []).length} heard site${(r.sites || []).length === 1 ? '' : 's'} on RR (RR lists ${r.rr_site_count}) ·
+          ${tg.on_rr || 0} of ${tg.heard || 0} heard talkgroups named on RR (RR lists ${tg.rr_total || 0})</span>
+        ${issues ? `<ul class="rr-issues">${issues}</ul>` : ''}
+        ${names && !imported ? `<span class="call-bits">Import would name ${esc(names)}${(tg.names || []).length > 8 ? '…' : ''}</span>` : ''}
+        <span class="call-bits">Checked ${esc(when)}${r.searched ? ' against ' + esc(r.searched) : ''}</span>
+        <div class="rr-actions">
+          ${r.status !== 'different' && !imported ? `<button class="rr-fetch-btn" data-act="rr-import" data-sid="${Number(r.rr_sid)}">Import from RadioReference</button>` : ''}
+          ${imported ? '<span class="call-bits">Imported as a saved system.</span>' : ''}
+        </div>
+      </div>`;
+    }
+    const open = rrOpen.has(String(s.id));
+    out += `<div class="rr-check">
+      <button class="rr-toggle" data-act="rr-toggle">${r ? 'Check again' : 'Check against RadioReference'}</button>
+      <div class="rr-form" ${open ? '' : 'hidden'}>
+        ${rrInfo.signed_in ? '' : '<div class="config-hint">Sign in to RadioReference in ⚙ Settings first (Premium + app key).</div>'}
+        <label class="config-label">ZIP CODE <span class="rr-hint">searches your county and state</span>
+          <input class="config-input rr-zip" inputmode="numeric" maxlength="5" placeholder="85001" value="${esc(rrInfo.zip)}"></label>
+        <label class="config-label">OR RADIOREFERENCE LINK / SYSTEM ID
+          <input class="config-input rr-sid" placeholder="radioreference.com/db/sid/…" autocapitalize="off" spellcheck="false"></label>
+        <button class="rr-fetch-btn" data-act="rr-check">Check</button>
+        <div class="config-hint rr-msg"></div>
+      </div>
+    </div>`;
+    return out;
+  }
+
   async function renderSystems() {
     let systems = [];
     try { systems = await api('GET', '/api/learned/systems'); } catch (_) { return; }
+    try { rrInfo = await api('GET', '/api/learned/rr'); } catch (_) {}
     $('learn-systems').innerHTML = systems.length ? systems.map(s => `
       <div class="svc-card learn-sys" data-id="${s.id}" data-saved="${s.system_id ?? ''}">
-        <div class="call-info">
-          <span class="call-tg">${esc(s.saved_name || `System ${hex(s.wacn)}-${hex(s.sysid)}`)}</span>
-          <span class="call-bits">WACN ${hex(s.wacn)} · System ${hex(s.sysid)} · NAC ${hex(s.nac)} ·
-            ${s.site_count} site${s.site_count === 1 ? '' : 's'} · ${s.talkgroup_count} talkgroup${s.talkgroup_count === 1 ? '' : 's'} ·
-            ${s.unit_count} unit${s.unit_count === 1 ? '' : 's'}</span>
-          <span class="call-bits">${s.saved_name ? 'Saved system' : 'Not saved yet'} · ${s.source === 'learn' ? 'found by learn mode' : 'heard while scanning'}</span>
+        <div class="learn-sys-head">
+          <div class="call-info">
+            <span class="call-tg">${esc(s.saved_name || s.rr_name || `System ${hex(s.wacn)}-${hex(s.sysid)}`)}</span>
+            <span class="call-bits">WACN ${hex(s.wacn)} · System ${hex(s.sysid)} · NAC ${hex(s.nac)} ·
+              ${s.site_count} site${s.site_count === 1 ? '' : 's'} · ${s.talkgroup_count} talkgroup${s.talkgroup_count === 1 ? '' : 's'} ·
+              ${s.unit_count} unit${s.unit_count === 1 ? '' : 's'}</span>
+            <span class="call-bits">${s.saved_name ? 'Saved system' : 'Not saved yet'} · ${s.source === 'learn' ? 'found by learn mode' : 'heard while scanning'}</span>
+          </div>
+          ${s.saved_name ? '' : `<button class="rr-fetch-btn learn-save" data-act="save">Save as system</button>`}
         </div>
-        ${s.saved_name ? '' : `<button class="rr-fetch-btn learn-save" data-act="save">Save as system</button>`}
+        ${rrHtml(s)}
       </div>`).join('') : '<div class="config-hint learn-empty">Nothing heard yet.</div>';
   }
 
@@ -338,9 +392,42 @@
     const btn = e.target.closest('button');
     const card = e.target.closest('.learn-sys');
     if (!btn || !card) return;
+    const id = card.dataset.id;
+    if (btn.dataset.act === 'rr-toggle') {
+      const form = card.querySelector('.rr-form');
+      form.hidden = !form.hidden;
+      if (form.hidden) rrOpen.delete(id); else rrOpen.add(id);
+      return;
+    }
+    if (btn.dataset.act === 'rr-check') {
+      const msg = card.querySelector('.rr-msg');
+      btn.disabled = true;
+      msg.textContent = 'Asking RadioReference… a zip search can take a minute.';
+      try {
+        const res = await api('POST', `/api/learned/systems/${id}/rr/check`, {
+          zip: card.querySelector('.rr-zip').value.trim(),
+          system: card.querySelector('.rr-sid').value.trim(),
+        });
+        if (!res.best) { msg.textContent = res.message; btn.disabled = false; return; }
+        rrOpen.delete(id);
+        await renderSystems();
+      } catch (err) {
+        msg.textContent = err.message;
+        btn.disabled = false;
+      }
+      return;
+    }
     btn.disabled = true;
     try {
-      if (btn.dataset.act === 'save') {
+      if (btn.dataset.act === 'rr-import') {
+        const sys = await api('POST', `/api/learned/systems/${id}/rr/import`, { rr_sid: Number(btn.dataset.sid) });
+        await renderSystems();
+        const again = document.querySelector(`.learn-sys[data-id="${id}"] .rr-actions`);
+        if (again) {
+          again.innerHTML = `<button class="rr-fetch-btn" data-act="use" data-system="${sys.id}">Use ${esc(sys.name)} now</button>`;
+        }
+        return;
+      } else if (btn.dataset.act === 'save') {
         const sys = await api('POST', `/api/learned/systems/${card.dataset.id}/save`, {});
         btn.textContent = `Use ${sys.name} now`;
         btn.dataset.act = 'use';
