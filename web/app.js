@@ -1525,9 +1525,11 @@ function renderTgList() {
 
   const total   = allTalkgroups.length;
   const showing = filtered.length;
-  groupsMeta.textContent = tgSearchQuery
+  // These are always the talkgroups of the system OP25 runs now (its tags file).
+  const sys = systemName.textContent && systemName.textContent !== '—' ? ` · ${systemName.textContent}` : '';
+  groupsMeta.textContent = (tgSearchQuery
     ? `${showing} of ${total} talkgroup${total !== 1 ? 's' : ''}`
-    : `${total} talkgroup${total !== 1 ? 's' : ''}`;
+    : `${total} talkgroup${total !== 1 ? 's' : ''}`) + sys;
 
   if (!filtered.length) {
     tgListEl.innerHTML = `<li class="call-item-empty">${total ? 'No matches' : 'No talkgroups — OP25 not connected'}</li>`;

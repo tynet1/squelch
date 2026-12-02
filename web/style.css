@@ -1400,6 +1400,8 @@ select.calls-select {
   text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
 }
 #calls-tg { flex: 1 1 0; }
+/* System picker shares the Log / Activity row, so it filters both views. */
+#calls-system { flex: 1.4 1 0; height: auto; min-height: 34px; font-size: 13px; font-weight: 600; }
 .calls-sort { flex: 0 1 auto; }
 .calls-select.active { border-color: var(--accent); color: var(--accent); background-color: var(--accent-dim); }
 .calls-export { position: relative; flex-shrink: 0; }
