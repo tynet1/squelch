@@ -501,6 +501,7 @@
         <input id="calls-search" class="groups-search" type="search"
           placeholder="Search name, TGID or unit…"
           autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <button class="calls-filter calls-said" id="calls-said" aria-pressed="false" title="Search what was said (transcripts)" hidden>💬</button>
         <button class="calls-filter" id="calls-starred" aria-pressed="false" title="Starred only">★</button>
       </div>
       <div class="calls-toolbar calls-toolbar2">
@@ -531,6 +532,8 @@
       <div class="calls-footer">
         <label class="calls-toggle"><input type="checkbox" id="calls-save-audio" /> Save call audio</label>
         <div class="config-hint" id="calls-usage"></div>
+        <label class="calls-toggle" style="margin-top:8px"><input type="checkbox" id="calls-transcribe" /> Transcribe calls (on this box)</label>
+        <div class="config-hint" id="calls-transcribe-note"></div>
       </div>
       <audio id="calls-player" preload="none"></audio>
     </div>
