@@ -1,0 +1,3 @@
+faster-whisper==1.2.1
+# faster-whisper 1.2.1 passes an option PyAV 19 removed
+av>=11,<19

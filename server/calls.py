@@ -272,7 +272,7 @@ class CallLog:
 EXPORT_MAX = 5000                   # calls per export
 CSV_COLUMNS = ["id", "date", "time", "started_unix", "duration_s", "tgid", "talkgroup",
                "unit_id", "unit_name", "frequency_mhz", "system", "emergency", "muted",
-               "starred", "audio_file"]
+               "starred", "audio_file", "transcript"]
 
 
 def _safe_name(s: str, limit: int = 40) -> str:
@@ -309,6 +309,7 @@ def export_rows(calls: list[dict], unit_tags: dict[int, str],
             "frequency_mhz": f"{freq / 1e6:.5f}" if freq else "",
             "system": c.get("system") or "", "emergency": c.get("emergency") or 0,
             "muted": c.get("muted") or 0, "starred": c.get("keep") or 0, "audio_file": name,
+            "transcript": c.get("transcript") or "",
         }, src))
     return out
 
