@@ -129,7 +129,8 @@ def test_import_persist_refresh_and_activate(app):
     assert again["id"] == sid and again["sites"][0]["id"] == north["id"]
     tgs = app.get(f"/api/systems/{sid}/talkgroups").json()
     assert tgs == [{"tgid": 100, "alpha": "FD Dispatch", "description": "Fire dispatch", "mode": "D",
-                    "category": "Fire", "encrypted": 0, "priority": 1, "lockout": 1}]
+                    "category": "Fire", "encrypted": 0, "priority": 1, "lockout": 1,
+                    "edited": "", "local": 0, "global_lock": False}]
 
     # Survives a restart (new Store on the same file).
     from server.store import Store

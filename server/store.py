@@ -236,6 +236,21 @@ def _v7_learned_rr(db: sqlite3.Connection) -> None:
     db.execute("ALTER TABLE learned_systems ADD COLUMN rr_report TEXT NOT NULL DEFAULT ''")
 
 
+def _v8_editor(db: sqlite3.Connection) -> None:
+    """The system editor: notes on a system, and which parts you changed by
+    hand, so "Refresh from RR" updates the rest and keeps your edits.
+
+      systems.edited     comma-separated fields you changed (name, wacn, ...)
+      sites.edited       1: you changed this site; refresh leaves it alone
+      talkgroups.edited  comma-separated fields you changed (alpha, ...)
+      talkgroups.local   1: you added it; refresh never removes it"""
+    db.execute("ALTER TABLE systems ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
+    db.execute("ALTER TABLE systems ADD COLUMN edited TEXT NOT NULL DEFAULT ''")
+    db.execute("ALTER TABLE sites ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
+    db.execute("ALTER TABLE talkgroups ADD COLUMN edited TEXT NOT NULL DEFAULT ''")
+    db.execute("ALTER TABLE talkgroups ADD COLUMN local INTEGER NOT NULL DEFAULT 0")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
@@ -244,6 +259,7 @@ MIGRATIONS = [
     (5, _v5_learned),
     (6, _v6_candidate_detail),
     (7, _v7_learned_rr),
+    (8, _v8_editor),
 ]
 
 
@@ -288,6 +304,12 @@ def migrate(db: sqlite3.Connection, path: Optional[Path] = None, migrations=None
 
 
 ACTIVE_SYSTEM = "active_system_id"
+# Talkgroup fields that come from RadioReference (the rest are local only).
+TG_RR_FIELDS = ("alpha", "description", "mode", "category", "encrypted")
+# System fields the editor can change; the RR ones are remembered as edited.
+SYSTEM_FIELDS = ("name", "system_type", "flavor", "location", "wacn", "sysid", "modulation", "notes")
+SYSTEM_RR_FIELDS = ("name", "system_type", "flavor", "location", "wacn", "sysid")
+SITE_FIELDS = ("site_number", "rfss", "nac", "description", "lat", "lon", "range_mi", "tdma_cc")
 ACTIVE_SITE = "active_site_id"
 
 
@@ -368,7 +390,7 @@ class Store:
     def list_talkgroups(self, system_id: int) -> list[dict]:
         return [
             dict(r) for r in self._db.execute(
-                "SELECT tgid, alpha, description, mode, category, encrypted, priority, lockout "
+                "SELECT tgid, alpha, description, mode, category, encrypted, priority, lockout, edited, local "
                 "FROM talkgroups WHERE system_id=? ORDER BY tgid",
                 (system_id,),
             )
@@ -410,19 +432,30 @@ class Store:
             )
         return cur.rowcount > 0
 
-    def upsert_rr_system(self, data: dict) -> int:
-        """Insert or refresh a RadioReference system. Local talkgroup flags are kept."""
+    def upsert_rr_system(self, data: dict, discard_edits: bool = False) -> int:
+        """Insert or refresh a RadioReference system. Local talkgroup flags
+        (priority, lockout) are kept, and so is anything you changed in the
+        system editor: edited system fields, edited or added sites, edited
+        talkgroup fields and talkgroups you added. discard_edits drops all of
+        those first, so the system matches RadioReference again."""
         now = time.time()
         with self._lock, self._db:
-            row = self._db.execute("SELECT id FROM systems WHERE rr_sid=?", (data["rr_sid"],)).fetchone()
+            row = self._db.execute("SELECT id, edited FROM systems WHERE rr_sid=?", (data["rr_sid"],)).fetchone()
+            if row and discard_edits:
+                self._db.execute("UPDATE systems SET edited='' WHERE id=?", (row["id"],))
+                self._db.execute("DELETE FROM sites WHERE system_id=? AND (edited=1 OR rr_site_id IS NULL)",
+                                 (row["id"],))
+                self._db.execute("DELETE FROM talkgroups WHERE system_id=? AND local=1", (row["id"],))
+                self._db.execute("UPDATE talkgroups SET edited='' WHERE system_id=?", (row["id"],))
+                row = {"id": row["id"], "edited": ""}
             if row:
                 system_id = row["id"]
-                self._db.execute(
-                    """UPDATE systems SET name=?, system_type=?, flavor=?, location=?, wacn=?, sysid=?,
-                       updated_at=? WHERE id=?""",
-                    (data["name"], data["system_type"], data["flavor"], data["location"],
-                     data["wacn"], data["sysid"], now, system_id),
-                )
+                keep = set(filter(None, (row["edited"] or "").split(",")))
+                fields = {k: data[k] for k in ("name", "system_type", "flavor", "location", "wacn", "sysid")
+                          if k not in keep}
+                cols = "".join(f"{k}=?, " for k in fields)
+                self._db.execute(f"UPDATE systems SET {cols}updated_at=? WHERE id=?",
+                                 (*fields.values(), now, system_id))
             else:
                 cur = self._db.execute(
                     """INSERT INTO systems(name, source, rr_sid, system_type, flavor, location, wacn, sysid,
@@ -433,13 +466,18 @@ class Store:
                 system_id = cur.lastrowid
 
             # Sites: keep row ids stable by rr_site_id so an active site stays active.
+            # Sites you edited or added stay exactly as you left them.
             existing = {
-                r["rr_site_id"]: r["id"]
-                for r in self._db.execute("SELECT id, rr_site_id FROM sites WHERE system_id=?", (system_id,))
+                r["rr_site_id"]: (r["id"], r["edited"])
+                for r in self._db.execute("SELECT id, rr_site_id, edited FROM sites WHERE system_id=? "
+                                          "AND rr_site_id IS NOT NULL", (system_id,))
             }
             seen = set()
             for s in data["sites"]:
-                site_id = existing.get(s["rr_site_id"])
+                site_id, edited = existing.get(s["rr_site_id"], (None, 0))
+                if site_id and edited:
+                    seen.add(site_id)
+                    continue
                 vals = (s["site_number"], s["rfss"], s["nac"], s["description"], s["county_id"],
                         s["lat"], s["lon"], s["range_mi"], s["tdma_cc"])
                 if site_id:
@@ -460,25 +498,31 @@ class Store:
                     "INSERT INTO site_freqs(site_id, freq_mhz, lcn, use) VALUES(?,?,?,?)",
                     [(site_id, f["freq_mhz"], f["lcn"], f["use"]) for f in s["freqs"]],
                 )
-            for site_id in set(existing.values()) - seen:
-                self._db.execute("DELETE FROM sites WHERE id=?", (site_id,))
+            for site_id, edited in existing.values():
+                if site_id not in seen and not edited:
+                    self._db.execute("DELETE FROM sites WHERE id=?", (site_id,))
 
-            # Talkgroups: refresh RR fields, keep local priority/lockout.
+            # Talkgroups: refresh RR fields you haven't edited, keep local
+            # priority/lockout, keep talkgroups you added or edited.
+            edits = {r["tgid"]: set(filter(None, r["edited"].split(",")))
+                     for r in self._db.execute("SELECT tgid, edited FROM talkgroups WHERE system_id=?",
+                                               (system_id,))}
             tgids = []
             for t in data["talkgroups"]:
                 tgids.append(t["tgid"])
+                kept = edits.get(t["tgid"], set())
+                upd = [k for k in TG_RR_FIELDS if k not in kept]
+                sets = ", ".join(f"{k}=excluded.{k}" for k in upd) or "tgid=tgid"
                 self._db.execute(
-                    """INSERT INTO talkgroups(system_id, tgid, alpha, description, mode, category, encrypted)
+                    f"""INSERT INTO talkgroups(system_id, tgid, alpha, description, mode, category, encrypted)
                        VALUES(?,?,?,?,?,?,?)
-                       ON CONFLICT(system_id, tgid) DO UPDATE SET alpha=excluded.alpha,
-                         description=excluded.description, mode=excluded.mode,
-                         category=excluded.category, encrypted=excluded.encrypted""",
+                       ON CONFLICT(system_id, tgid) DO UPDATE SET {sets}, local=0""",
                     (system_id, t["tgid"], t["alpha"], t["description"], t["mode"], t["category"], t["encrypted"]),
                 )
             if tgids:
                 marks = ",".join("?" * len(tgids))
                 self._db.execute(
-                    f"DELETE FROM talkgroups WHERE system_id=? AND tgid NOT IN ({marks})",
+                    f"DELETE FROM talkgroups WHERE system_id=? AND local=0 AND edited='' AND tgid NOT IN ({marks})",
                     (system_id, *tgids),
                 )
         return system_id
@@ -514,6 +558,174 @@ class Store:
                 [(site_id, f, "d" if i == 0 else "a") for i, f in enumerate(control_channels)],
             )
         return system_id
+
+    # ── system editor ─────────────────────────────────────────────────────────
+    # Validation (hex, ranges, sanitising) happens in main.py; these write
+    # what they are given and remember what you changed on an RR system.
+    def create_system(self, fields: dict) -> int:
+        now = time.time()
+        vals = {k: fields[k] for k in SYSTEM_FIELDS if fields.get(k) is not None}
+        vals.setdefault("name", "New system")
+        cols = ", ".join(vals)
+        with self._lock, self._db:
+            return self._db.execute(
+                f"INSERT INTO systems({cols}, source, created_at, updated_at) "
+                f"VALUES({','.join('?' * len(vals))}, 'manual', ?, ?)",
+                (*vals.values(), now, now)).lastrowid
+
+    def edit_system(self, system_id: int, fields: dict) -> bool:
+        """Change system fields. On an RR system, the RR fields you change are
+        marked edited, so a refresh from RR keeps them."""
+        sets = {k: v for k, v in fields.items() if k in SYSTEM_FIELDS and v is not None}
+        with self._lock, self._db:
+            row = self._db.execute("SELECT * FROM systems WHERE id=?", (system_id,)).fetchone()
+            if not row:
+                return False
+            if not sets:
+                return True
+            edited = set(filter(None, row["edited"].split(",")))
+            if row["rr_sid"] is not None:
+                edited |= {k for k, v in sets.items() if k in SYSTEM_RR_FIELDS and row[k] != v}
+            self._db.execute(
+                f"UPDATE systems SET {''.join(f'{k}=?, ' for k in sets)}edited=?, updated_at=? WHERE id=?",
+                (*sets.values(), ",".join(sorted(edited)), time.time(), system_id))
+        return True
+
+    def _write_freqs(self, site_id: int, freqs: list[dict]) -> None:
+        self._db.execute("DELETE FROM site_freqs WHERE site_id=?", (site_id,))
+        self._db.executemany(
+            "INSERT INTO site_freqs(site_id, freq_mhz, lcn, use) VALUES(?,?,?,?)",
+            [(site_id, f["freq_mhz"], f.get("lcn"), f.get("use") or "") for f in freqs])
+
+    def add_site(self, system_id: int, fields: dict, freqs: list[dict]) -> int:
+        vals = {k: fields[k] for k in SITE_FIELDS if k in fields and fields[k] is not None}
+        cols = "".join(f", {k}" for k in vals)
+        with self._lock, self._db:
+            site_id = self._db.execute(
+                f"INSERT INTO sites(system_id, edited{cols}) VALUES(?, 1{', ?' * len(vals)})",
+                (system_id, *vals.values())).lastrowid
+            self._write_freqs(site_id, freqs)
+            self._db.execute("UPDATE systems SET updated_at=? WHERE id=?", (time.time(), system_id))
+        return site_id
+
+    def edit_site(self, system_id: int, site_id: int, fields: dict, freqs: Optional[list[dict]]) -> bool:
+        """Change a site (and, if given, replace its frequency list). Marks it
+        edited: a refresh from RR then leaves it as you left it."""
+        sets = {k: fields[k] for k in SITE_FIELDS if k in fields}
+        with self._lock, self._db:
+            if not self._db.execute("SELECT 1 FROM sites WHERE id=? AND system_id=?",
+                                    (site_id, system_id)).fetchone():
+                return False
+            self._db.execute(f"UPDATE sites SET {''.join(f'{k}=?, ' for k in sets)}edited=1 WHERE id=?",
+                             (*sets.values(), site_id))
+            if freqs is not None:
+                self._write_freqs(site_id, freqs)
+            self._db.execute("UPDATE systems SET updated_at=? WHERE id=?", (time.time(), system_id))
+        return True
+
+    def delete_site(self, system_id: int, site_id: int) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute("DELETE FROM sites WHERE id=? AND system_id=?", (site_id, system_id))
+        if cur.rowcount and self.get_setting(ACTIVE_SITE) == str(site_id):
+            self.set_setting(ACTIVE_SITE, None)
+        return cur.rowcount > 0
+
+    def get_talkgroup(self, system_id: int, tgid: int) -> Optional[dict]:
+        row = self._db.execute("SELECT * FROM talkgroups WHERE system_id=? AND tgid=?",
+                               (system_id, tgid)).fetchone()
+        return dict(row) if row else None
+
+    def add_talkgroup(self, system_id: int, tgid: int, fields: dict) -> bool:
+        """Add a talkgroup by hand. False if the system already has it."""
+        vals = {k: fields[k] for k in TG_RR_FIELDS + ("priority", "lockout") if fields.get(k) is not None}
+        cols = "".join(f", {k}" for k in vals)
+        with self._lock, self._db:
+            cur = self._db.execute(
+                f"INSERT OR IGNORE INTO talkgroups(system_id, tgid, local{cols}) VALUES(?, ?, 1{', ?' * len(vals)})",
+                (system_id, tgid, *vals.values()))
+        return cur.rowcount > 0
+
+    def edit_talkgroup(self, system_id: int, tgid: int, fields: dict) -> bool:
+        """Change a talkgroup. RR fields you change are marked edited."""
+        sets = {k: v for k, v in fields.items() if k in TG_RR_FIELDS + ("priority", "lockout") and v is not None}
+        with self._lock, self._db:
+            row = self.get_talkgroup(system_id, tgid)
+            if not row:
+                return False
+            if not sets:
+                return True
+            edited = set(filter(None, row["edited"].split(",")))
+            if not row["local"]:
+                edited |= {k for k, v in sets.items() if k in TG_RR_FIELDS and row[k] != v}
+            self._db.execute(
+                f"UPDATE talkgroups SET {''.join(f'{k}=?, ' for k in sets)}edited=? WHERE system_id=? AND tgid=?",
+                (*sets.values(), ",".join(sorted(edited)), system_id, tgid))
+        return True
+
+    def bulk_talkgroups(self, system_id: int, tgids: list[int], priority: Optional[int] = None,
+                        lockout: Optional[bool] = None) -> int:
+        sets, vals = [], []
+        if priority is not None:
+            sets.append("priority=?"); vals.append(int(priority))
+        if lockout is not None:
+            sets.append("lockout=?"); vals.append(1 if lockout else 0)
+        if not sets or not tgids:
+            return 0
+        n = 0
+        with self._lock, self._db:
+            for i in range(0, len(tgids), 500):
+                chunk = [int(t) for t in tgids[i:i + 500]]
+                n += self._db.execute(
+                    f"UPDATE talkgroups SET {', '.join(sets)} WHERE system_id=? "
+                    f"AND tgid IN ({','.join('?' * len(chunk))})", (*vals, system_id, *chunk)).rowcount
+        return n
+
+    def delete_talkgroup(self, system_id: int, tgid: int) -> bool:
+        with self._lock, self._db:
+            return self._db.execute("DELETE FROM talkgroups WHERE system_id=? AND tgid=?",
+                                    (system_id, tgid)).rowcount > 0
+
+    def locked_talkgroups(self, system_id: int) -> dict[int, str]:
+        """Locked-out talkgroups of a saved system: {tgid: name}."""
+        return {r["tgid"]: r["alpha"] or r["description"] or str(r["tgid"]) for r in self._db.execute(
+            "SELECT tgid, alpha, description FROM talkgroups WHERE system_id=? AND lockout=1", (system_id,))}
+
+    def heard_not_saved(self, system_id: int) -> list[dict]:
+        """Talkgroups heard over the air on this system (learned systems linked
+        to it) that the saved system doesn't list. Busiest first."""
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                """SELECT lt.tgid, MAX(lt.name) AS name, SUM(lt.calls) AS calls, MAX(lt.last_heard) AS last_heard,
+                          SUM(lt.enc_calls) AS enc_calls, SUM(lt.clear_calls) AS clear_calls
+                   FROM learned_talkgroups lt JOIN learned_systems l ON l.id=lt.lsys_id
+                   WHERE l.system_id=? AND lt.tgid NOT IN (SELECT tgid FROM talkgroups WHERE system_id=?)
+                   GROUP BY lt.tgid ORDER BY calls DESC, lt.tgid""", (system_id, system_id))]
+
+    def add_heard_talkgroups(self, system_id: int, tgids: Optional[list[int]] = None) -> int:
+        """Add heard talkgroups (all, or these) with the names you gave them."""
+        heard = self.heard_not_saved(system_id)
+        want = None if tgids is None else {int(t) for t in tgids}
+        n = 0
+        for h in heard:
+            if want is not None and h["tgid"] not in want:
+                continue
+            enc = 2 if h["enc_calls"] and not h["clear_calls"] else 1 if h["enc_calls"] else 0
+            n += self.add_talkgroup(system_id, h["tgid"], {"alpha": h["name"] or "", "encrypted": enc})
+        return n
+
+    def add_learned_site(self, system_id: int, learned_site_id: int) -> Optional[int]:
+        """Copy a site heard over the air into the saved system."""
+        row = self._db.execute(
+            """SELECT ls.*, l.nac FROM learned_sites ls JOIN learned_systems l ON l.id=ls.lsys_id
+               WHERE ls.id=? AND l.system_id=?""", (learned_site_id, system_id)).fetchone()
+        if not row or not row["cc_mhz"]:
+            return None
+        freqs = [{"freq_mhz": row["cc_mhz"], "use": "d"}] + [
+            {"freq_mhz": float(f), "use": "a"} for f in row["alt_cc"].split(",") if f.strip()]
+        return self.add_site(system_id, {
+            "rfss": str(row["rfss"]), "site_number": str(row["site"]),
+            "nac": f"{row['nac']:X}" if row["nac"] else "",
+            "description": "Heard over the air"}, freqs)
 
     # ── helpers for OP25 / SDR consumers ──────────────────────────────────────
     def get_site(self, site_id: int) -> Optional[dict]:
