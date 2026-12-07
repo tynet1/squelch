@@ -13,6 +13,7 @@
     tg: $('calls-tg'), sort: $('calls-sort'), player: $('calls-player'), system: $('calls-system'),
     exportBox: $('calls-export'), exportZip: $('calls-export-zip'), exportCsv: $('calls-export-csv'),
     saveAudio: $('calls-save-audio'), usage: $('calls-usage'),
+    said: $('calls-said'), transcribe: $('calls-transcribe'), transcribeNote: $('calls-transcribe-note'),
   };
 
   let calls = [];               // in the chosen sort order
@@ -28,6 +29,8 @@
   let playQueue = [];           // calls to carry on with when one ends, in order
   let searchTimer = null;
   let related = null;           // { id, scope, calls, error } for the open "related" panel
+  let saidMode = false;         // the search box searches transcripts
+  const openTexts = new Set();  // calls whose transcript is shown in full
 
   try { sort = localStorage.getItem('squelch.callsSort') || 'newest'; } catch (_) {}
   if (![...el.sort.options].some(o => o.value === sort)) sort = 'newest';
@@ -48,7 +51,7 @@
   function filterParams() {
     const p = new URLSearchParams();
     const q = el.search.value.trim();
-    if (q) p.set('q', q);
+    if (q) p.set(saidMode ? 'said' : 'q', q);
     if (tgFilter) p.set('tgid', tgFilter.tgid);
     if (starredOnly) p.set('kept', 'true');
     if (systemFilter) p.set('system', systemFilter);
@@ -151,7 +154,37 @@
     load();
   }
 
+  async function loadTranscribe() {
+    let s;
+    try { s = await api('GET', '/api/transcripts'); } catch (_) { return; }
+    el.transcribe.checked = s.enabled;
+    el.transcribe.disabled = !s.allowed || !s.installed;
+    el.said.hidden = !(s.enabled || s.done);
+    if (el.said.hidden && saidMode) { saidMode = false; applySaidMode(); }
+    let note;
+    if (!s.allowed) note = 'Off on this box. To use it, add SQUELCH_TRANSCRIBE=1 to squelch.env and run ./update.sh.';
+    else if (!s.installed) note = 'Whisper (faster-whisper) isn’t installed yet: run ./update.sh.';
+    else {
+      const bits = [`Whisper ${s.model}, on this box; nothing leaves it.`,
+                    `${s.done.toLocaleString()} transcribed`];
+      if (s.waiting) bits.push(`${s.waiting.toLocaleString()} waiting`);
+      if (s.errors) bits.push(`${s.errors} failed`);
+      if (s.speed) bits.push(`last call took ${s.last_took}s (${s.speed}× real time)`);
+      if (s.waiting_for_memory) bits.push('paused: the box is short of memory');
+      if (s.last_error) bits.push(`last problem: ${s.last_error}`);
+      note = bits.join(' · ') + '.';
+    }
+    el.transcribeNote.textContent = note;
+  }
+
+  function applySaidMode() {
+    el.said.classList.toggle('active', saidMode);
+    el.said.setAttribute('aria-pressed', String(saidMode));
+    el.search.placeholder = saidMode ? 'Search what was said… ("a phrase", engine*)' : 'Search name, TGID or unit…';
+  }
+
   async function loadSettings() {
+    loadTranscribe();
     try {
       const s = await api('GET', '/api/calls/settings');
       el.saveAudio.checked = s.save_audio;
@@ -199,8 +232,30 @@
         <button class="tg-action-btn call-star ${c.keep ? 'active' : ''}" data-act="star" aria-label="Keep">${c.keep ? '★' : '☆'}</button>
         <button class="tg-action-btn" data-act="delete" aria-label="Delete">✕</button>
       </span>
+      ${textHtml(c)}
       ${open ? relatedHtml() : ''}
     </li>`;
+  }
+
+  // ── Transcripts ──
+  // Words searched for, to mark in the text (only when searching what was said).
+  function searchWords() {
+    if (!saidMode) return [];
+    return (el.search.value.match(/[\p{L}\p{N}']+/gu) || []).filter(w => w.length > 1);
+  }
+
+  function markWords(text) {
+    const words = searchWords();
+    if (!words.length) return esc(text);
+    const re = new RegExp(`\\b(${words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'gi');
+    // Split the raw text so marks never land inside an escaped entity.
+    return text.split(re).map((part, i) => i % 2 ? `<mark>${esc(part)}</mark>` : esc(part)).join('');
+  }
+
+  function textHtml(c) {
+    if (!c.transcript) return '';
+    const full = openTexts.has(c.id);
+    return `<button class="call-text ${full ? 'is-full' : ''}" data-act="text" aria-expanded="${full}" title="Transcript (made on this box)">${markWords(c.transcript)}</button>`;
   }
 
   // ── Related calls: the two before and two after, within 10 minutes ──
@@ -225,7 +280,8 @@
       return `<li class="rel-row ${c.id === r.id ? 'is-this' : ''}" data-rid="${c.id}">
         <span class="rel-time">${fmtTime(c.started)}</span>
         <span class="rel-info"><span class="rel-name">${esc(name)}</span>
-          <span class="rel-bits">${esc([fmtDur(c.duration), c.id === r.id ? 'this call' : gap].filter(Boolean).join(' · '))}</span></span>
+          <span class="rel-bits">${esc([fmtDur(c.duration), c.id === r.id ? 'this call' : gap].filter(Boolean).join(' · '))}</span>
+          ${c.transcript ? `<span class="rel-text">${esc(c.transcript)}</span>` : ''}</span>
         ${playBtn(c).replace('data-act="play"', 'data-act="rel-play"')}
       </li>`;
     }).join('');
@@ -295,6 +351,16 @@
   }
 
   window.onUnitsChanged = () => { if (calls.length) render(); };
+
+  // A call's transcript just finished (WebSocket, from app.js).
+  window.onTranscript = t => {
+    let hit = false;
+    for (const list of [calls, related?.calls || []]) {
+      const c = list.find(x => x.id === t.id);
+      if (c) { c.transcript = t.text || null; c.transcript_status = t.status; hit = true; }
+    }
+    if (hit && el.page.classList.contains('active')) render();
+  };
 
   // A call was just logged (WebSocket, from app.js).
   window.onCallLogged = c => {
@@ -407,6 +473,10 @@
     const stopQuick = () => { if (quickReplay) { quickReplay.resumeLive = false; finishQuickReplay(); } };
     if (act === 'play') { stopQuick(); return play(c, listQueue(c)); }
     if (act === 'related') return openRelated(c.id);
+    if (act === 'text') {
+      if (openTexts.has(c.id)) openTexts.delete(c.id); else openTexts.add(c.id);
+      return render();
+    }
     if (act === 'rel-scope') return openRelated(c.id, btn.dataset.scope);
     if (act === 'rel-play' || act === 'rel-playall') {
       const list = related?.calls || [];
@@ -468,6 +538,22 @@
   el.search.addEventListener('input', () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => load(), 250);
+  });
+  el.said.addEventListener('click', () => {
+    saidMode = !saidMode;
+    applySaidMode();
+    if (el.search.value.trim()) load(); else render();
+    el.search.focus();
+  });
+  el.transcribe.addEventListener('change', async () => {
+    try {
+      await api('PUT', '/api/transcripts', { enabled: el.transcribe.checked });
+    } catch (e) {
+      el.transcribe.checked = !el.transcribe.checked;
+      el.transcribeNote.textContent = e.message;
+      return;
+    }
+    loadTranscribe();
   });
   el.saveAudio.addEventListener('change', async () => {
     try {

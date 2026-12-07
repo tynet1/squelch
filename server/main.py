@@ -28,6 +28,7 @@ from .watchdog import Actions, Watchdog, find_rtl_dongles
 from . import analog
 from . import backup
 from .calls import CallLog, EXPORT_MAX, export_csv, export_rows, export_zip
+from .transcribe import Transcriber
 from . import alerts
 from .security import RequestGuard
 from .signal_quality import SignalMeter
@@ -101,11 +102,17 @@ def _call_info(since: float) -> Optional[dict]:
 
 
 async def _call_logged(row: dict) -> None:
+    transcriber.on_call(row)
     await _broadcast(json.dumps({"type": "call", **row}))
 
 
 # Call log: every call, with its audio, cut from the shared stream (calls.py)
 call_log = CallLog(store, audio_hub, RECORDINGS_DIR / "calls", _call_info, _call_logged)
+# Transcripts of saved calls, made on this box by Whisper (transcribe.py)
+async def _transcribed(call_id: int, status: str, text: str) -> None:
+    await _broadcast(json.dumps({"type": "transcript", "id": call_id, "status": status, "text": text}))
+
+transcriber = Transcriber(store, call_log.path_of, on_done=_transcribed)
 
 async def _fetch_op25_status():
     """Raw multi_rx update reply for the watchdog (it reads last_tsbk)."""
@@ -293,6 +300,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(watchdog.run()),
         asyncio.create_task(backup.daily_loop(store)),
         asyncio.create_task(call_log.run()),
+        asyncio.create_task(transcriber.run()),
     ]
     yield
     for task in tasks:
@@ -1754,13 +1762,25 @@ def _call_system(system: Optional[str]) -> Optional[str]:
     return system[:200]
 
 
+def _with_transcripts(rows: list[dict]) -> list[dict]:
+    """Each call's transcript (text, and status: done/empty/error), or none yet."""
+    found = store.transcripts_for([r["id"] for r in rows])
+    for r in rows:
+        t = found.get(r["id"])
+        r["transcript"] = t["text"] if t else None
+        r["transcript_status"] = t["status"] if t else None
+    return rows
+
+
 @app.get("/api/calls")
 async def calls_list(tgid: Optional[int] = None, q: str = "", before: Optional[float] = None,
                      kept: bool = False, limit: int = 50, sort: CallSort = "newest",
-                     offset: int = 0, system: Optional[str] = None):
+                     offset: int = 0, system: Optional[str] = None, said: str = ""):
+    """said: only calls whose transcript has these words ("a phrase", pre*)."""
     sys_name = _call_system(system)
-    rows = await asyncio.to_thread(lambda: store.list_calls(
-        tgid, q.strip()[:100], before, None, kept, limit, sort=sort, offset=offset, system=sys_name))
+    rows = await asyncio.to_thread(lambda: _with_transcripts(store.list_calls(
+        tgid, q.strip()[:100], before, None, kept, limit, sort=sort, offset=offset, system=sys_name,
+        said=said.strip()[:200])))
     return rows
 
 
@@ -1780,7 +1800,7 @@ async def calls_systems():
 @app.get("/api/calls/export")
 async def calls_export(tgid: Optional[int] = None, q: str = "", kept: bool = False,
                        sort: CallSort = "newest", ids: str = "", format: Literal["zip", "csv"] = "zip",
-                       system: Optional[str] = None):
+                       system: Optional[str] = None, said: str = ""):
     """Download calls as a zip (calls.csv + audio/) or just the CSV. Uses the
     same filters as the list, or an explicit comma-separated list of ids."""
     try:
@@ -1790,8 +1810,9 @@ async def calls_export(tgid: Optional[int] = None, q: str = "", kept: bool = Fal
     sys_name = None if id_list is not None else _call_system(system)
 
     def build():
-        calls = store.list_calls(tgid, q.strip()[:100], None, None, kept, EXPORT_MAX,
-                                 sort=sort, ids=id_list, max_limit=EXPORT_MAX, system=sys_name)
+        calls = _with_transcripts(store.list_calls(
+            tgid, q.strip()[:100], None, None, kept, EXPORT_MAX, sort=sort, ids=id_list,
+            max_limit=EXPORT_MAX, system=sys_name, said="" if id_list is not None else said.strip()[:200]))
         return export_rows(calls, store.unit_tags(), call_log.path_of, audio=format == "zip")
 
     rows = await asyncio.to_thread(build)
@@ -1850,6 +1871,41 @@ async def calls_settings_update(body: CallSettings):
     return call_log.status()
 
 
+@app.get("/api/transcripts")
+async def transcripts_status():
+    """Whisper on this box: installed? on? how far behind?"""
+    return await asyncio.to_thread(transcriber.status)
+
+
+class TranscriptSettings(BaseModel):
+    enabled: Optional[bool] = None
+    redo: Optional[Literal["errors", "all"]] = None
+
+
+@app.put("/api/transcripts")
+async def transcripts_update(body: TranscriptSettings):
+    """Switch transcripts on/off, or forget some so they are made again."""
+    if body.enabled is not None:
+        if body.enabled and not transcriber.allowed:
+            raise HTTPException(409, "Transcripts aren't set up on this box: add SQUELCH_TRANSCRIBE=1 "
+                                     "to squelch.env and run ./update.sh")
+        await asyncio.to_thread(transcriber.set_enabled, body.enabled)
+    if body.redo:
+        await asyncio.to_thread(store.forget_transcripts, "error" if body.redo == "errors" else None)
+        transcriber.poke()
+    return await asyncio.to_thread(transcriber.status)
+
+
+@app.get("/api/calls/{call_id}/transcript")
+async def call_transcript(call_id: int):
+    """A call's transcript with timed segments ([start, end, text])."""
+    _call_or_404(call_id)
+    t = await asyncio.to_thread(store.get_transcript, call_id)
+    if t is None:
+        raise HTTPException(404, "No transcript for this call yet")
+    return t
+
+
 RELATED_WINDOW = 600     # seconds either side of a call for "related" calls
 
 
@@ -1867,6 +1923,7 @@ async def call_related(call_id: int, scope: Literal["tg", "all"] = "tg", n: int 
     rows = await asyncio.to_thread(store.related_calls, call_id, n, scope == "tg", RELATED_WINDOW)
     if rows is None:
         raise HTTPException(404, "Call not found")
+    rows = await asyncio.to_thread(_with_transcripts, rows)
     return {"scope": scope, "window": RELATED_WINDOW, "calls": rows}
 
 

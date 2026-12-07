@@ -206,6 +206,10 @@ function connectWS() {
         window.onCallLogged?.(status);
         return;
       }
+      if (status.type === 'transcript') {
+        window.onTranscript?.(status);
+        return;
+      }
       if (status.type === 'lists') {
         applyLists(status);
       } else if (status.error) {
