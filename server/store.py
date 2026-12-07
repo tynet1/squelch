@@ -25,6 +25,7 @@ re-parsing trunk.tsv.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -251,6 +252,40 @@ def _v8_editor(db: sqlite3.Connection) -> None:
     db.execute("ALTER TABLE talkgroups ADD COLUMN local INTEGER NOT NULL DEFAULT 0")
 
 
+def _v9_transcripts(db: sqlite3.Connection) -> None:
+    """Call transcripts (server/transcribe.py), made on the box by Whisper.
+
+      call_transcripts  one row per call that was tried: status 'done' (text),
+                        'empty' (no speech found) or 'error' (detail says why).
+                        Goes with its call (ON DELETE CASCADE).
+      calls_fts         full-text index over the transcript text, kept in step
+                        by triggers. Missing where SQLite has no FTS5; search
+                        then falls back to LIKE."""
+    db.execute("""
+        CREATE TABLE call_transcripts (
+            call_id   INTEGER PRIMARY KEY REFERENCES calls(id) ON DELETE CASCADE,
+            status    TEXT NOT NULL,                 -- done | empty | error
+            text      TEXT NOT NULL DEFAULT '',
+            segments  TEXT NOT NULL DEFAULT '[]',    -- JSON [[start, end, text], ...]
+            detail    TEXT NOT NULL DEFAULT '',      -- error message
+            model     TEXT NOT NULL DEFAULT '',
+            took      REAL NOT NULL DEFAULT 0,       -- seconds spent transcribing
+            created   REAL NOT NULL
+        )""")
+    try:
+        db.execute("CREATE VIRTUAL TABLE calls_fts USING fts5("
+                   "text, content='call_transcripts', content_rowid='call_id')")
+    except sqlite3.OperationalError:
+        return      # no FTS5 in this SQLite
+    db.execute("""CREATE TRIGGER call_transcripts_ai AFTER INSERT ON call_transcripts BEGIN
+        INSERT INTO calls_fts(rowid, text) VALUES (new.call_id, new.text); END""")
+    db.execute("""CREATE TRIGGER call_transcripts_ad AFTER DELETE ON call_transcripts BEGIN
+        INSERT INTO calls_fts(calls_fts, rowid, text) VALUES ('delete', old.call_id, old.text); END""")
+    db.execute("""CREATE TRIGGER call_transcripts_au AFTER UPDATE ON call_transcripts BEGIN
+        INSERT INTO calls_fts(calls_fts, rowid, text) VALUES ('delete', old.call_id, old.text);
+        INSERT INTO calls_fts(rowid, text) VALUES (new.call_id, new.text); END""")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
@@ -260,6 +295,7 @@ MIGRATIONS = [
     (6, _v6_candidate_detail),
     (7, _v7_learned_rr),
     (8, _v8_editor),
+    (9, _v9_transcripts),
 ]
 
 
@@ -777,10 +813,17 @@ class Store:
     def list_calls(self, tgid: Optional[int] = None, q: str = "", before: Optional[float] = None,
                    since: Optional[float] = None, kept: bool = False, limit: int = 50, *,
                    sort: str = "newest", offset: int = 0, ids: Optional[list[int]] = None,
-                   max_limit: int = 500, system: Optional[str] = None) -> list[dict]:
+                   max_limit: int = 500, system: Optional[str] = None,
+                   said: str = "") -> list[dict]:
         """Calls, newest first by default. system: only calls heard on the
-        system with this name (as OP25/SDRTrunk reported it); None = all."""
+        system with this name (as OP25/SDRTrunk reported it); None = all.
+        said: only calls whose transcript matches (words, "a phrase", pre*)."""
         where, args = [], []
+        if said:
+            sql, val = self._said_filter(said)
+            if sql is None:
+                return []
+            where.append(sql); args.append(val)
         if system is not None:
             where.append("system=?"); args.append(system)
         if tgid is not None:
@@ -893,6 +936,106 @@ class Store:
                           COUNT(*) AS calls, SUM(duration) AS seconds
                    FROM calls WHERE started>=?{sys_sql} GROUP BY tgid, bucket""",
                 (since, bucket, since, *args))]
+
+    # ── transcripts ───────────────────────────────────────────────────────────
+    def has_fts(self) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='calls_fts'").fetchone() is not None
+
+    @staticmethod
+    def fts_query(text: str) -> str:
+        """Turn what someone typed into a safe FTS5 query: every word must
+        appear; "quoted words" are a phrase; a trailing * matches a prefix.
+        Operators and punctuation are taken literally, never as syntax."""
+        out = []
+        for m in re.finditer(r'"([^"]*)"|(\S+)', text):
+            phrase, word = m.group(1), m.group(2)
+            if phrase is not None:
+                words = re.findall(r"[\w']+", phrase)
+                if words:
+                    out.append('"' + " ".join(words) + '"')
+                continue
+            star = word.endswith("*")
+            for w in re.findall(r"[\w']+", word):
+                out.append('"' + w + '"')
+            if star and out and re.findall(r"[\w']+", word):
+                out[-1] += "*"
+        return " ".join(out)
+
+    def _said_filter(self, said: str):
+        if self.has_fts():
+            q = self.fts_query(said)
+            if not q:
+                return None, None
+            return "id IN (SELECT rowid FROM calls_fts WHERE calls_fts MATCH ?)", q
+        like = "%" + said.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        return ("id IN (SELECT call_id FROM call_transcripts WHERE text LIKE ? ESCAPE '\\')", like)
+
+    def save_transcript(self, call_id: int, status: str, text: str = "", segments=(),
+                        detail: str = "", model: str = "", took: float = 0.0) -> bool:
+        """Store (or replace) a call's transcript. False if the call is gone."""
+        with self._lock, self._db:
+            if not self._db.execute("SELECT 1 FROM calls WHERE id=?", (call_id,)).fetchone():
+                return False
+            self._db.execute(
+                """INSERT INTO call_transcripts(call_id,status,text,segments,detail,model,took,created)
+                   VALUES(?,?,?,?,?,?,?,?)
+                   ON CONFLICT(call_id) DO UPDATE SET status=excluded.status, text=excluded.text,
+                     segments=excluded.segments, detail=excluded.detail, model=excluded.model,
+                     took=excluded.took, created=excluded.created""",
+                (call_id, status, text, json.dumps(list(segments)), detail[:500], model,
+                 round(took, 2), time.time()))
+        return True
+
+    def get_transcript(self, call_id: int) -> Optional[dict]:
+        row = self._db.execute("SELECT * FROM call_transcripts WHERE call_id=?", (call_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["segments"] = json.loads(d["segments"])
+        except ValueError:
+            d["segments"] = []
+        return d
+
+    def transcripts_for(self, ids: list[int]) -> dict[int, dict]:
+        """status + text of these calls' transcripts, for the call list."""
+        ids = [int(i) for i in ids][:1000]
+        if not ids:
+            return {}
+        with self._lock:
+            return {r["call_id"]: {"status": r["status"], "text": r["text"]} for r in self._db.execute(
+                f"SELECT call_id, status, text FROM call_transcripts "
+                f"WHERE call_id IN ({','.join('?' * len(ids))})", ids)}
+
+    def calls_to_transcribe(self, limit: int = 20, since: Optional[float] = None) -> list[dict]:
+        """Calls with audio and no transcript yet, newest first."""
+        sql = ("SELECT c.* FROM calls c LEFT JOIN call_transcripts t ON t.call_id=c.id "
+               "WHERE t.call_id IS NULL AND c.file IS NOT NULL")
+        args: list = []
+        if since is not None:
+            sql += " AND c.started>=?"; args.append(since)
+        sql += " ORDER BY c.started DESC LIMIT ?"; args.append(max(1, int(limit)))
+        with self._lock:
+            return [dict(r) for r in self._db.execute(sql, args)]
+
+    def transcript_counts(self) -> dict:
+        with self._lock:
+            counts = {r["status"]: r["n"] for r in self._db.execute(
+                "SELECT status, COUNT(*) AS n FROM call_transcripts GROUP BY status")}
+            counts["waiting"] = self._db.execute(
+                "SELECT COUNT(*) FROM calls c LEFT JOIN call_transcripts t ON t.call_id=c.id "
+                "WHERE t.call_id IS NULL AND c.file IS NOT NULL").fetchone()[0]
+        return counts
+
+    def forget_transcripts(self, status: Optional[str] = None) -> int:
+        """Drop transcripts (all, or one status) so they are made again."""
+        with self._lock, self._db:
+            if status:
+                cur = self._db.execute("DELETE FROM call_transcripts WHERE status=?", (status,))
+            else:
+                cur = self._db.execute("DELETE FROM call_transcripts")
+        return cur.rowcount
 
     # ── radio unit names ──────────────────────────────────────────────────────
     def list_units(self) -> list[dict]:

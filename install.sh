@@ -119,6 +119,16 @@ if [ ! -f "$SCRIPT_DIR/squelch.env" ]; then
 # Recording limits
 #SQUELCH_REC_MAX_MINUTES=120
 #SQUELCH_REC_KEEP_MB=2000
+#
+# Call transcripts, made on this box by Whisper (nothing leaves it). Set to 1,
+# run ./update.sh (installs it and fetches the model), then switch it on in
+# the Calls tab. small.en needs about 1 GB of memory while it works; base.en
+# is lighter, medium.en more accurate.
+#SQUELCH_TRANSCRIBE=1
+#SQUELCH_WHISPER_MODEL=small.en
+#SQUELCH_WHISPER_THREADS=2
+# Words to expect (street names, unit names, 10-codes), comma separated:
+#SQUELCH_WHISPER_PROMPT=
 ENVEOF
 fi
 

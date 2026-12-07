@@ -248,6 +248,23 @@ Audio is cut per call from the same stream you listen to, so muted talkgroups ar
 
 Call audio is not written when the disk has less than `SQUELCH_REC_MIN_FREE_MB` free.
 
+#### Transcripts (Whisper, on the box)
+
+Squelch can turn every saved call into text with [faster-whisper](https://github.com/SYSTRAN/faster-whisper), running on the radio box itself: no audio or text leaves it. The text shows under each call (tap it for all of it) and in **Related calls**, goes in the CSV export, and is searchable: tap 💬 next to the search box to search **what was said** instead of names. Every word must appear; `"structure fire"` finds the phrase, `engine*` any word starting with "engine". Transcripts outlive the call's audio when the audio is cleaned up, and go when the call does.
+
+To set it up, add `SQUELCH_TRANSCRIBE=1` to `squelch.env`, run `./update.sh` (installs faster-whisper and fetches the model, a few hundred MB, once), then tick **Transcribe calls** at the bottom of the Calls tab. It works through new calls first, then older ones that have audio.
+
+It is built to share a small box with OP25: one call at a time, on one low-priority thread; the model loads only while there are calls waiting and unloads after 10 idle minutes; it waits instead of loading when free memory is low. To try the model on your own audio: `venv/bin/python -m server.transcribe recordings/calls/<date>/*.mp3`.
+
+| Env var | Default | |
+|---|---|---|
+| `SQUELCH_TRANSCRIBE` | `0` | `1` installs Whisper (update.sh) and allows the switch in the Calls tab |
+| `SQUELCH_WHISPER_MODEL` | `small.en` | `base.en` uses less memory (~300 MB), `medium.en` is more accurate but slower and ~2 GB |
+| `SQUELCH_WHISPER_THREADS` | `2` | CPU threads Whisper may use |
+| `SQUELCH_WHISPER_IDLE_MIN` | `10` | unload the model after this many minutes with nothing to do |
+| `SQUELCH_WHISPER_MIN_FREE_MB` | `1200` | don't load the model while less memory than this is free |
+| `SQUELCH_WHISPER_PROMPT` | | words to expect: street names, unit names, 10-codes (comma separated). The call's talkgroup and unit names are added automatically |
+
 ### Radio unit names
 Tap **SRC 1234567** on the Monitor tab (or a unit in the Calls tab) to give that radio a name, like "Engine 214". It shows next to the unit ID from then on. Manage the list under **⚙ → Radio unit names**. Names are also written to `config/squelch_units.tsv` and passed to OP25 as its `rid_tags_file` the next time `op25` restarts, and they're included in backups.
 

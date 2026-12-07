@@ -226,6 +226,10 @@ function connectWS() {
         if (lastStatus) updateStatus(lastStatus);
         return;
       }
+      if (status.type === 'transcript') {
+        window.onTranscript?.(status);
+        return;
+      }
       if (status.type === 'lists') {
         applyLists(status);
       } else if (status.error) {

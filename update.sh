@@ -96,6 +96,15 @@ fi
 # ── 2. Python packages ────────────────────────────────────────────────────────
 echo -e "${YELLOW}[2/5] Refreshing Python packages...${NC}"
 venv_pip install -q -r "$SCRIPT_DIR/server/requirements.txt"
+# Call transcripts (Whisper, on this box) only when squelch.env asks for them.
+if [ "$(env_value SQUELCH_TRANSCRIBE)" = "1" ]; then
+    echo "  Call transcripts: installing Whisper (faster-whisper)..."
+    venv_pip install -q -r "$SCRIPT_DIR/server/requirements-transcribe.txt"
+    echo "  Fetching the Whisper model if it isn't here yet (a few hundred MB, once)..."
+    (cd "$SCRIPT_DIR" && set -a && . "$SCRIPT_DIR/squelch.env" && set +a &&
+        "$SCRIPT_DIR/venv/bin/python" -m server.transcribe --download) \
+        || echo -e "${YELLOW}  Could not fetch the Whisper model now; Squelch tries again when it needs it.${NC}"
+fi
 
 # ── 3. OP25, only if the pinned version changed ──────────────────────────────
 WANT=$(op25_ref)
