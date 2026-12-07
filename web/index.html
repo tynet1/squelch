@@ -90,7 +90,10 @@
 
     <!-- Saved systems -->
     <div class="config-section">
-      <label class="config-label">SAVED SYSTEMS</label>
+      <div class="muted-header">
+        <span class="config-label" style="margin:0">SAVED SYSTEMS</span>
+        <button class="rr-fetch-btn ed-small" id="new-system-btn">+ New system</button>
+      </div>
       <ul class="systems-list" id="systems-list">
         <li class="muted-empty">No saved systems yet</li>
       </ul>
@@ -776,11 +779,131 @@
     </button>
   </nav>
 
+  <!-- System editor: every part of a saved system (web/editor.js) -->
+  <div class="editor" id="sys-editor" role="dialog" aria-modal="true" aria-labelledby="ed-title" hidden>
+    <div class="ed-header">
+      <button class="ed-done" id="ed-done">Done</button>
+      <div class="ed-title-wrap">
+        <div class="ed-title" id="ed-title">System</div>
+        <div class="ed-sub" id="ed-sub"></div>
+      </div>
+      <span class="system-badge" id="ed-inuse" hidden>IN USE</span>
+    </div>
+    <div class="ed-banner" id="ed-banner" hidden>
+      <span id="ed-banner-text"></span>
+      <button class="rr-fetch-btn" id="ed-restart">Restart OP25</button>
+    </div>
+    <nav class="ed-tabs" id="ed-tabs" aria-label="Editor sections">
+      <button class="ed-tab active" data-sec="general">General</button>
+      <button class="ed-tab" data-sec="sites">Sites <span class="ed-count" id="ed-count-sites"></span></button>
+      <button class="ed-tab" data-sec="talkgroups">Talkgroups <span class="ed-count" id="ed-count-tgs"></span></button>
+    </nav>
+    <div class="ed-body">
+      <div class="ed-col ed-col-left">
+        <section class="ed-sec active" data-sec="general">
+          <div class="ed-sec-title">General</div>
+          <form id="ed-general" class="ed-form" autocomplete="off">
+            <label class="ed-field ed-wide"><span>Name</span>
+              <input name="name" class="config-input" required maxlength="100" /></label>
+            <label class="ed-field ed-wide"><span>System type</span>
+              <input name="system_type" class="config-input" list="ed-types" maxlength="60" placeholder="Project 25 Phase II" /></label>
+            <label class="ed-field"><span>Flavor</span>
+              <input name="flavor" class="config-input" maxlength="60" /></label>
+            <label class="ed-field"><span>Location</span>
+              <input name="location" class="config-input" maxlength="120" /></label>
+            <label class="ed-field"><span>WACN (hex)</span>
+              <input name="wacn" class="config-input ed-mono" maxlength="7" placeholder="BEE00" autocapitalize="characters" spellcheck="false" /></label>
+            <label class="ed-field"><span>System ID (hex)</span>
+              <input name="sysid" class="config-input ed-mono" maxlength="6" placeholder="1A3" autocapitalize="characters" spellcheck="false" /></label>
+            <label class="ed-field"><span>Modulation</span>
+              <select name="modulation" class="config-input">
+                <option value="cqpsk">CQPSK</option>
+                <option value="c4fm">C4FM</option>
+              </select></label>
+            <div class="ed-hint ed-wide">CQPSK suits most simulcast (LSM) systems; use C4FM for single-site systems
+              that don't decode well with CQPSK. OP25 reads the WACN and system ID from the air; Squelch uses them to match what it hears to this system.</div>
+            <label class="ed-field ed-wide"><span>Notes</span>
+              <textarea name="notes" class="config-textarea" rows="3" maxlength="4000"></textarea></label>
+            <div class="ed-hint ed-wide" id="ed-source"></div>
+            <button class="save-btn ed-wide" id="ed-general-save" type="submit" disabled>Save</button>
+          </form>
+          <datalist id="ed-types"></datalist>
+
+          <div class="ed-sec-title">Use and update</div>
+          <div class="ed-card">
+            <div class="ed-row">
+              <select id="ed-use-site" class="config-input" aria-label="Site to use"></select>
+              <button class="rr-fetch-btn" id="ed-use">Use this system</button>
+            </div>
+            <div class="ed-rr" id="ed-rr" hidden>
+              <div class="ed-row">
+                <label class="ed-check"><input type="checkbox" id="ed-rr-discard" /> Discard my edits</label>
+                <button class="rr-fetch-btn" id="ed-rr-refresh">Refresh from RadioReference</button>
+              </div>
+              <div class="ed-hint">A refresh brings in RadioReference's changes and keeps what you changed here,
+                unless you discard your edits.</div>
+            </div>
+            <div class="ed-row ed-row-end">
+              <button class="muted-clear-btn" id="ed-delete">Delete system</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="ed-sec" data-sec="sites">
+          <div class="ed-sec-title">Sites
+            <button class="rr-fetch-btn ed-small" id="ed-add-site">+ Add site</button></div>
+          <div id="ed-sites"></div>
+          <div id="ed-heard-sites"></div>
+        </section>
+      </div>
+
+      <div class="ed-col ed-col-right">
+        <section class="ed-sec" data-sec="talkgroups">
+          <div class="ed-sec-title">Talkgroups</div>
+          <form class="ed-tg-add" id="ed-tg-add" autocomplete="off">
+            <input name="tgid" class="config-input ed-mono" inputmode="numeric" placeholder="TG #" aria-label="Talkgroup number" />
+            <input name="alpha" class="config-input" placeholder="Name" maxlength="64" aria-label="Name" />
+            <button class="rr-fetch-btn" type="submit">Add</button>
+          </form>
+          <div id="ed-heard"></div>
+          <div class="ed-tg-tools">
+            <input id="ed-tg-search" class="config-input" type="search" placeholder="Search number, name, category"
+              autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Search talkgroups" />
+            <select id="ed-tg-filter" class="config-input" aria-label="Show">
+              <option value="">All</option>
+              <option value="locked">Locked out</option>
+              <option value="prio">Priority 1-2</option>
+              <option value="edited">Changed by you</option>
+              <option value="enc">Encrypted</option>
+              <option value="noname">No name</option>
+            </select>
+          </div>
+          <div class="ed-bulk" id="ed-bulk">
+            <span id="ed-tg-count"></span>
+            <span class="ed-bulk-actions">
+              <button class="ed-chip" data-bulk="lock">Lock out shown</button>
+              <button class="ed-chip" data-bulk="unlock">Unlock shown</button>
+              <select class="ed-chip" id="ed-bulk-prio" aria-label="Set priority of shown talkgroups">
+                <option value="">Priority…</option>
+                <option>1</option><option>2</option><option>3</option><option>4</option><option>5</option>
+                <option>6</option><option>7</option><option>8</option><option>9</option>
+              </select>
+            </span>
+          </div>
+          <ul class="ed-tg-list" id="ed-tg-list"></ul>
+          <button class="rr-fetch-btn ed-more" id="ed-tg-more" hidden>Show more</button>
+        </section>
+      </div>
+    </div>
+    <div class="ed-toast" id="ed-toast" role="status" aria-live="polite"></div>
+  </div>
+
   <script src="app.js"></script>
   <script src="receivers.js"></script>
   <script src="sdrtrunk.js"></script>
   <script src="analog.js"></script>
   <script src="calls.js"></script>
   <script src="learn.js"></script>
+  <script src="editor.js"></script>
 </body>
 </html>
