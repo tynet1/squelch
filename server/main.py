@@ -127,6 +127,41 @@ def _active_system_id() -> Optional[int]:
     return int(sys_id) if sys_id and sys_id.isdigit() else None
 
 
+# ── Lockouts: one list, two homes ────────────────────────────────────────────
+# A talkgroup of the saved system in use is locked out with its own lockout
+# flag (shown and edited in the system editor). Anything else goes in
+# lists.json's Lockout list, which applies whatever system is running.
+# Everything that asks "is this locked out?" goes through these.
+
+def _active_locked() -> dict[int, str]:
+    sys_id = _active_system_id()
+    return store.locked_talkgroups(sys_id) if sys_id is not None else {}
+
+
+def _is_locked(tgid: int) -> bool:
+    if tg_lists.has("lockout", tgid):
+        return True
+    sys_id = _active_system_id()
+    tg = store.get_talkgroup(sys_id, int(tgid)) if sys_id is not None else None
+    return bool(tg and tg["lockout"])
+
+
+def _lockout_count() -> int:
+    return tg_lists.count("lockout") + len(_active_locked())
+
+
+def _lists_snapshot() -> dict:
+    """lists.json plus the in-use system's locked talkgroups. Each lockout
+    entry says where it lives: scope "all" (Lockout list, every system) or
+    "system" (the saved system's own flag)."""
+    snap = tg_lists.snapshot()
+    lock = {e["tgid"]: {**e, "scope": "all"} for e in snap["lockout"]}
+    for tgid, tag in _active_locked().items():
+        lock.setdefault(tgid, {"tgid": tgid, "tag": tag, "scope": "system"})
+    snap["lockout"] = [lock[t] for t in sorted(lock)]
+    return snap
+
+
 # Radio unit names (units table), kept in memory for the 1 s status poll.
 _unit_tags: dict[int, str] = store.unit_tags()
 
@@ -308,7 +343,7 @@ async def _op25_command(client: httpx.AsyncClient, command: str, arg1: int = 0) 
 async def _maybe_auto_lockout(client: httpx.AsyncClient, tgid: Optional[int]) -> None:
     """Tell OP25 to lock out the current call if its talkgroup is on our list."""
     global _last_lockout
-    if not tgid or not tg_lists.has("lockout", tgid):
+    if not tgid or not _is_locked(tgid):
         return
     last_tgid, last_time = _last_lockout
     now = time.monotonic()
@@ -336,7 +371,7 @@ async def _poll_status():
             try:
                 muting = audio_hub.listeners and tg_lists.count("mute")
                 _poll_now.clear()
-                if (ws_clients or tg_lists.count("lockout") or muting or call_log.enabled or learner.enabled
+                if (ws_clients or _lockout_count() or muting or call_log.enabled or learner.enabled
                         or (tg_lists.count("alert") and notifier.url)
                         or time.monotonic() - last_poll >= SIGNAL_SAMPLE_EVERY):
                     sent_at = last_poll = time.monotonic()
@@ -540,7 +575,7 @@ class ListImport(BaseModel):
 
 
 def _lists_message() -> str:
-    return json.dumps({"type": "lists", **tg_lists.snapshot()})
+    return json.dumps({"type": "lists", **_lists_snapshot()})
 
 
 def _check_kind(kind: str) -> None:
@@ -550,18 +585,23 @@ def _check_kind(kind: str) -> None:
 
 async def _lists_changed() -> dict:
     await _broadcast(_lists_message())
-    return tg_lists.snapshot()
+    return _lists_snapshot()
 
 
 @app.get("/api/lists")
 async def get_lists():
-    return tg_lists.snapshot()
+    return _lists_snapshot()
 
 
 @app.put("/api/lists/{kind}/{tgid}")
 async def list_add(kind: str, tgid: int, entry: ListEntry):
     _check_kind(kind)
-    tg_lists.add(kind, tgid, entry.tag or "")
+    sys_id = _active_system_id()
+    if kind == "lockout" and sys_id is not None and store.get_talkgroup(sys_id, tgid):
+        # A talkgroup of the system in use: lock it out there (system editor).
+        store.edit_talkgroup(sys_id, tgid, {"lockout": 1})
+    else:
+        tg_lists.add(kind, tgid, entry.tag or "")
     if kind == "lockout":
         _write_blacklist()
     if kind == "lockout" and tgid == _last_tgid:
@@ -590,6 +630,9 @@ async def list_remove(kind: str, tgid: int):
     _check_kind(kind)
     tg_lists.remove(kind, tgid)
     if kind == "lockout":
+        sys_id = _active_system_id()
+        if sys_id is not None:
+            store.bulk_talkgroups(sys_id, [tgid], lockout=False)
         await _undo_op25_lockouts()
     return await _lists_changed()
 
@@ -599,6 +642,9 @@ async def list_clear(kind: str):
     _check_kind(kind)
     tg_lists.clear(kind)
     if kind == "lockout":
+        sys_id = _active_system_id()
+        if sys_id is not None:
+            store.bulk_talkgroups(sys_id, list(store.locked_talkgroups(sys_id)), lockout=False)
         await _undo_op25_lockouts()
     return await _lists_changed()
 
@@ -697,6 +743,7 @@ async def rr_sign_out():
 
 class RRImport(BaseModel):
     system: str   # RR system id, or a radioreference.com/db/sid/N link
+    discard_edits: bool = False   # drop your editor changes, match RR again
 
 
 @app.post("/api/rr/import")
@@ -709,8 +756,11 @@ async def rr_import(body: RRImport):
     data = await _rr(rr_client.fetch_system, _rr_creds(), sid)
     if not data["sites"]:
         raise HTTPException(404, f"RadioReference returned no sites for system {sid}")
-    system_id = store.upsert_rr_system(data)
-    return store.get_system(system_id)
+    system_id = store.upsert_rr_system(data, discard_edits=body.discard_edits)
+    result = await _system_edited(system_id)
+    system = store.get_system(system_id)
+    system["result"] = result
+    return system
 
 
 # ── Saved systems ────────────────────────────────────────────────────────────
@@ -735,47 +785,325 @@ async def get_system(system_id: int):
     return system
 
 
+def _with_global_lock(tg: Optional[dict]) -> Optional[dict]:
+    """global_lock: also on the Lockout list, which applies to every system."""
+    if tg is not None:
+        tg["global_lock"] = tg_lists.has("lockout", tg["tgid"])
+    return tg
+
+
 @app.get("/api/systems/{system_id}/talkgroups")
 async def get_system_talkgroups(system_id: int):
     _system_or_404(system_id)
-    return store.list_talkgroups(system_id)
+    return [_with_global_lock(t) for t in store.list_talkgroups(system_id)]
 
 
-class SystemUpdate(BaseModel):
+async def _unlock_everywhere(tgids: list[int]) -> None:
+    """Unlocking in the editor also takes the talkgroup off the every-system
+    Lockout list, so it really is unlocked."""
+    gone = [t for t in tgids if tg_lists.has("lockout", t)]
+    for t in gone:
+        tg_lists.remove("lockout", t)
+    if gone:
+        await _undo_op25_lockouts()
+        await _broadcast(_lists_message())
+
+
+# ── System editor ────────────────────────────────────────────────────────────
+# Everything about a saved system can be changed by hand. On a RadioReference
+# system, what you change is remembered (store.py "edited"), so "Refresh from
+# RR" brings in RR's updates and keeps your edits.
+
+SYSTEM_TYPES = ("Project 25 Phase I", "Project 25 Phase II", "Motorola Type II", "Motorola Type II SmartZone",
+                "Motorola Type II SmartZone OmniLink", "DMR Tier III", "DMR Motorola Capacity Plus",
+                "DMR Motorola Connect Plus", "DMR Hytera XPT", "NXDN", "EDACS", "LTR", "Other")
+
+
+def _hex_or_blank(val: Optional[str], what: str, max_bits: int) -> str:
+    """Hex as RR shows it (no 0x, upper case), or '' for unknown/auto."""
+    v = (val or "").strip().lower().removeprefix("0x")
+    if not v:
+        return ""
+    if not re.fullmatch(r"[0-9a-f]+", v) or int(v, 16) >= 1 << max_bits:
+        raise HTTPException(400, f"{what} must be hex, up to {max_bits // 4} digits")
+    return "" if int(v, 16) == 0 else f"{int(v, 16):X}"
+
+
+def _text(val: Optional[str], what: str, limit: int = 100, required: bool = False) -> Optional[str]:
+    if val is None:
+        return None
+    v = _sanitize_tsv(val)[:limit]
+    if required and not v:
+        raise HTTPException(400, f"{what} cannot be empty")
+    return v
+
+
+class SystemFields(BaseModel):
     name: Optional[str] = None
+    system_type: Optional[str] = None
+    flavor: Optional[str] = None
+    location: Optional[str] = None
+    wacn: Optional[str] = None
+    sysid: Optional[str] = None
     modulation: Optional[str] = None
+    notes: Optional[str] = None
+
+
+def _system_fields(body: SystemFields) -> dict:
+    if body.modulation is not None and body.modulation not in ("cqpsk", "c4fm"):
+        raise HTTPException(400, "modulation must be cqpsk or c4fm")
+    out = {
+        "name": _text(body.name, "Name", required=True),
+        "system_type": _text(body.system_type, "System type", 60),
+        "flavor": _text(body.flavor, "Flavor", 60),
+        "location": _text(body.location, "Location", 120),
+        "wacn": None if body.wacn is None else _hex_or_blank(body.wacn, "WACN", 20),
+        "sysid": None if body.sysid is None else _hex_or_blank(body.sysid, "System ID", 16),
+        "modulation": body.modulation,
+        # Notes are never written to OP25's files, so newlines are fine.
+        "notes": None if body.notes is None else body.notes.replace("\r", "")[:4000],
+    }
+    return {k: v for k, v in out.items() if v is not None}
+
+
+async def _system_edited(system_id: int) -> dict:
+    """After an edit: if this is the system in use, rewrite OP25's files and
+    have it reload talkgroups and lockouts. Changes to the control channels,
+    NAC, name or modulation need an OP25 restart (restart_needed)."""
+    if _active_system_id() != system_id:
+        return {"in_use": False, "applied": False, "restart_needed": False}
+    trunk = CONFIG_DIR / "trunk.tsv"
+    try:
+        before = trunk.read_text()
+    except OSError:
+        before = None
+    reloaded = await _rewrite_active_config(reload=True)
+    try:
+        after = trunk.read_text()
+    except OSError:
+        after = None
+    await _broadcast(_lists_message())
+    return {"in_use": True, "applied": reloaded, "restart_needed": before != after}
+
+
+def _editor_payload(system_id: int, result: Optional[dict] = None) -> dict:
+    system = _system_or_404(system_id)
+    system["learned_sites"] = store.learned_sites_for_saved(system_id)
+    if result is not None:
+        system["result"] = result
+    return system
+
+
+@app.get("/api/system-types")
+async def system_types():
+    return list(SYSTEM_TYPES)
+
+
+@app.post("/api/systems")
+async def create_system(body: SystemFields):
+    """A new, empty saved system (add sites and talkgroups in the editor)."""
+    fields = _system_fields(body)
+    if not fields.get("name"):
+        raise HTTPException(400, "Name cannot be empty")
+    return _editor_payload(store.create_system(fields))
 
 
 @app.patch("/api/systems/{system_id}")
-async def update_system(system_id: int, body: SystemUpdate):
+async def update_system(system_id: int, body: SystemFields):
     _system_or_404(system_id)
-    if body.modulation is not None and body.modulation not in ("cqpsk", "c4fm"):
-        raise HTTPException(400, "modulation must be cqpsk or c4fm")
-    name = _sanitize_tsv(body.name) if body.name is not None else None
-    if name == "":
-        raise HTTPException(400, "Name cannot be empty")
-    store.update_system(system_id, name=name, modulation=body.modulation)
-    return store.get_system(system_id)
+    store.edit_system(system_id, _system_fields(body))
+    return _editor_payload(system_id, await _system_edited(system_id))
+
+
+class FreqIn(BaseModel):
+    freq_mhz: float
+    use: Literal["d", "a", ""] = ""
+    lcn: Optional[int] = None
+
+
+class SiteFields(BaseModel):
+    site_number: Optional[str] = None
+    rfss: Optional[str] = None
+    nac: Optional[str] = None
+    description: Optional[str] = None
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    range_mi: Optional[float] = None
+    tdma_cc: Optional[bool] = None
+    freqs: Optional[list[FreqIn]] = None
+
+
+def _site_fields(body: SiteFields) -> tuple[dict, Optional[list[dict]]]:
+    for name, val, lo, hi in (("Latitude", body.lat, -90, 90), ("Longitude", body.lon, -180, 180),
+                              ("Range", body.range_mi, 0, 1000)):
+        if val is not None and not lo <= val <= hi:
+            raise HTTPException(400, f"{name} must be between {lo} and {hi}")
+    fields = {k: v for k, v in body.model_dump(exclude_unset=True).items() if k != "freqs"}
+    for k in ("site_number", "rfss", "description"):
+        if k in fields:
+            fields[k] = _text(fields[k] or "", k, 100)
+    if "nac" in fields:
+        fields["nac"] = _hex_or_blank(fields["nac"], "NAC", 12)
+    if "tdma_cc" in fields:
+        fields["tdma_cc"] = 1 if fields["tdma_cc"] else 0
+    freqs = None
+    if body.freqs is not None:
+        freqs, seen = [], set()
+        for f in body.freqs:
+            if not 25 <= f.freq_mhz <= 1300:
+                raise HTTPException(400, f"{f.freq_mhz} isn't a frequency in MHz (25-1300)")
+            key = round(f.freq_mhz, 5)
+            if key in seen:
+                raise HTTPException(400, f"{f.freq_mhz} MHz is listed twice")
+            seen.add(key)
+            freqs.append({"freq_mhz": key, "use": f.use, "lcn": f.lcn})
+    return fields, freqs
+
+
+@app.post("/api/systems/{system_id}/sites")
+async def add_site(system_id: int, body: SiteFields):
+    _system_or_404(system_id)
+    fields, freqs = _site_fields(body)
+    store.add_site(system_id, fields, freqs or [])
+    return _editor_payload(system_id, await _system_edited(system_id))
+
+
+@app.put("/api/systems/{system_id}/sites/{site_id}")
+async def edit_site(system_id: int, site_id: int, body: SiteFields):
+    _system_or_404(system_id)
+    fields, freqs = _site_fields(body)
+    if not store.edit_site(system_id, site_id, fields, freqs):
+        raise HTTPException(404, "Site not found in this system")
+    return _editor_payload(system_id, await _system_edited(system_id))
+
+
+@app.delete("/api/systems/{system_id}/sites/{site_id}")
+async def delete_site(system_id: int, site_id: int):
+    if not store.delete_site(system_id, site_id):
+        raise HTTPException(404, "Site not found in this system")
+    if _active_system_id() == system_id and store.get_setting(ACTIVE_SITE) is None:
+        # The site in use is gone: carry on with the system's first site.
+        system = _system_or_404(system_id)
+        if system["sites"]:
+            store.set_setting(ACTIVE_SITE, str(system["sites"][0]["id"]))
+    return _editor_payload(system_id, await _system_edited(system_id))
+
+
+@app.post("/api/systems/{system_id}/sites/learned/{learned_site_id}")
+async def add_learned_site(system_id: int, learned_site_id: int):
+    """Copy a site heard over the air (decoded or announced) into the system."""
+    _system_or_404(system_id)
+    if store.add_learned_site(system_id, learned_site_id) is None:
+        raise HTTPException(404, "That heard site isn't linked to this system or has no control channel")
+    return _editor_payload(system_id, await _system_edited(system_id))
 
 
 class TalkgroupUpdate(BaseModel):
+    alpha: Optional[str] = None
+    description: Optional[str] = None
+    mode: Optional[str] = None
+    category: Optional[str] = None
+    encrypted: Optional[int] = None
     priority: Optional[int] = None
     lockout: Optional[bool] = None
 
 
-@app.patch("/api/systems/{system_id}/talkgroups/{tgid}")
-async def update_system_talkgroup(system_id: int, tgid: int, body: TalkgroupUpdate):
+class TalkgroupNew(TalkgroupUpdate):
+    tgid: int
+
+
+def _tg_fields(body: TalkgroupUpdate) -> dict:
     if body.priority is not None and not 1 <= body.priority <= 9:
         raise HTTPException(400, "priority must be 1-9")
-    if not store.update_talkgroup(system_id, tgid, body.priority, body.lockout):
+    if body.encrypted is not None and body.encrypted not in (0, 1, 2):
+        raise HTTPException(400, "encrypted must be 0 (no), 1 (partly) or 2 (always)")
+    out = {
+        "alpha": _text(body.alpha, "Name", 64),
+        "description": _text(body.description, "Description", 200),
+        "mode": _text(body.mode, "Mode", 8),
+        "category": _text(body.category, "Category", 64),
+        "encrypted": body.encrypted,
+        "priority": body.priority,
+        "lockout": None if body.lockout is None else int(body.lockout),
+    }
+    return {k: v for k, v in out.items() if v is not None}
+
+
+@app.post("/api/systems/{system_id}/talkgroups")
+async def add_system_talkgroup(system_id: int, body: TalkgroupNew):
+    _system_or_404(system_id)
+    if not 1 <= body.tgid <= 16777215:
+        raise HTTPException(400, "Talkgroup must be 1-16777215")
+    if not store.add_talkgroup(system_id, body.tgid, _tg_fields(body)):
+        raise HTTPException(409, f"Talkgroup {body.tgid} is already in this system")
+    result = await _system_edited(system_id)
+    return {"ok": True, "talkgroup": _with_global_lock(store.get_talkgroup(system_id, body.tgid)), "result": result}
+
+
+@app.patch("/api/systems/{system_id}/talkgroups/{tgid}")
+async def update_system_talkgroup(system_id: int, tgid: int, body: TalkgroupUpdate):
+    if not store.edit_talkgroup(system_id, tgid, _tg_fields(body)):
         raise HTTPException(404, "Talkgroup not found")
-    return {"ok": True}
+    result = await _system_edited(system_id)
+    if body.lockout is False:
+        await _unlock_everywhere([tgid])
+    return {"ok": True, "talkgroup": _with_global_lock(store.get_talkgroup(system_id, tgid)), "result": result}
+
+
+@app.delete("/api/systems/{system_id}/talkgroups/{tgid}")
+async def delete_system_talkgroup(system_id: int, tgid: int):
+    if not store.delete_talkgroup(system_id, tgid):
+        raise HTTPException(404, "Talkgroup not found")
+    return {"ok": True, "result": await _system_edited(system_id)}
+
+
+class TalkgroupBulk(BaseModel):
+    tgids: list[int]
+    priority: Optional[int] = None
+    lockout: Optional[bool] = None
+
+
+@app.post("/api/systems/{system_id}/talkgroups/bulk")
+async def bulk_system_talkgroups(system_id: int, body: TalkgroupBulk):
+    """Set priority and/or lockout on many talkgroups at once."""
+    _system_or_404(system_id)
+    if body.priority is not None and not 1 <= body.priority <= 9:
+        raise HTTPException(400, "priority must be 1-9")
+    if len(body.tgids) > 20000:
+        raise HTTPException(400, "Too many talkgroups at once")
+    n = store.bulk_talkgroups(system_id, body.tgids, body.priority, body.lockout)
+    result = await _system_edited(system_id)
+    if body.lockout is False:
+        await _unlock_everywhere(body.tgids)
+    return {"ok": True, "changed": n, "result": result}
+
+
+@app.get("/api/systems/{system_id}/heard")
+async def heard_talkgroups(system_id: int):
+    """Talkgroups heard over the air on this system that it doesn't list yet."""
+    _system_or_404(system_id)
+    return store.heard_not_saved(system_id)
+
+
+class HeardAdd(BaseModel):
+    tgids: Optional[list[int]] = None   # None: all of them
+
+
+@app.post("/api/systems/{system_id}/heard/add")
+async def add_heard_talkgroups(system_id: int, body: HeardAdd):
+    _system_or_404(system_id)
+    n = store.add_heard_talkgroups(system_id, body.tgids)
+    return {"ok": True, "added": n, "result": await _system_edited(system_id)}
 
 
 @app.delete("/api/systems/{system_id}")
 async def delete_system(system_id: int):
+    was_active = _active_system_id() == system_id
     if not store.delete_system(system_id):
         raise HTTPException(404, "System not found")
+    if was_active:
+        _write_blacklist()
+        await _broadcast(_lists_message())
     return {"ok": True}
 
 
@@ -798,6 +1126,7 @@ async def activate_system(system_id: int, body: Activate):
     path = write_op25_config(system, site)
     store.set_setting(ACTIVE_SYSTEM, str(system_id))
     store.set_setting(ACTIVE_SITE, str(site["id"]))
+    await _broadcast(_lists_message())     # the in-use system's lockouts changed
     return {"ok": True, "path": str(path), "system_id": system_id, "site_id": site["id"]}
 
 

@@ -118,6 +118,14 @@ Then:
 
 Saved systems live in `config/squelch.db` (SQLite). **Refresh from RR** re-downloads a system and keeps your local talkgroup priority and lockout settings.
 
+**Editing a system.** Tap **Edit** on a saved system (or **+ New system**) to open the system editor, a full-screen page with three parts:
+
+- **General**: name, system type, flavor, location, WACN, system ID, modulation and your notes. From here you also switch the site in use, refresh from RadioReference, or delete the system.
+- **Sites**: add, change or delete sites (RFSS, site number, NAC, description, location, TDMA control channel) and each site's frequencies, marked control, alternate control or voice, with their LCNs. **Paste several…** takes a list of frequencies at once. Sites Squelch heard over the air (learn mode, or neighbours a control channel announced) that the system doesn't list yet can be added with one tap.
+- **Talkgroups**: add, rename, delete; set description, category, mode, encryption, priority and lockout; mute or alert. Search and filter (locked out, priority, changed by you, encrypted, no name), and lock out, unlock or set the priority of everything shown at once. Talkgroups heard on the system that it doesn't list are offered to add, with the names you gave them under Groups → Unknown.
+
+On a RadioReference system, what you change is remembered: **Refresh from RR** brings in RadioReference's updates and keeps your edited fields, sites you edited or added, and talkgroups you added. Tick **Discard my edits** to make it match RadioReference again. Editing the system in use updates OP25 at once (talkgroup names, priorities, lockouts); changes to control channels, NAC, name or modulation show a **Restart OP25** button.
+
 **Option B — Manual**
 
 Open **⚙ → Enter a system by hand**, or edit `config/trunk.tsv` directly. It uses OP25's tab-separated format:
@@ -291,7 +299,7 @@ A go box with no internet can't reach ntfy.sh. Failed alerts are counted under �
 | Action | Effect |
 |--------|--------|
 | **Mute** | The server replaces that TG's audio with silence in the stream (and in recordings), in step with the audio. OP25 keeps decoding. Stored on the server. |
-| **Lockout** | Sends the OP25 lockout command the instant that TG goes active. OP25 skips to the next call. Enforced by the server, so it works with no tab open. |
+| **Lockout** | Sends the OP25 lockout command the instant that TG goes active. OP25 skips to the next call. Enforced by the server, so it works with no tab open. A talkgroup of the saved system in use is locked out on that system (the same switch as in the system editor); any other number goes on the Lockout list, which applies to every system. Both show in one list. |
 | **Alert** (🔔) | Sends an ntfy push when that TG goes active. See [Alerts](#alerts). |
 | **Priority** (P1–P9) | Tap **P3** on a talkgroup in Groups and enter 1 (highest) to 9. With two dongles, when a lower-numbered talkgroup gets a grant during another call, OP25 leaves that call for it. Needs a saved system in use; applies immediately (no OP25 restart). With one dongle OP25 can't hear grants mid-call, so priority only decides between calls that start together. |
 | **Hold** | Tells OP25 to stay on the current TG. |
