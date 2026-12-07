@@ -64,6 +64,7 @@ function applyLists({ mute = [], lockout = [], alert = [] }) {
   alertList.clear();
   alert.forEach(({ tgid, tag }) => alertList.set(Number(tgid), tag));
   onListsChanged();
+  window.onEditorListsChanged?.(lockout);
   if (!listsMigrated) migrateLocalLists();
 }
 
@@ -1202,12 +1203,14 @@ function renderSystem(sys) {
       </select>
     </div>
     <div class="system-actions">
+      <button class="rr-fetch-btn edit-btn">Edit</button>
       <button class="rr-fetch-btn use-btn">${sys.active ? 'Update trunk.tsv' : 'Use this system'}</button>
       ${sys.rr_sid ? '<button class="rr-fetch-btn refresh-btn">Refresh from RR</button>' : ''}
       <button class="muted-clear-btn delete-btn">Delete</button>
     </div>`;
 
   const siteSel = li.querySelector('.site-select');
+  li.querySelector('.edit-btn').addEventListener('click', () => window.openSystemEditor?.(sys.id));
   li.querySelector('.mod-select').addEventListener('change', async (ev) => {
     try {
       await api('PATCH', `/api/systems/${sys.id}`, { modulation: ev.target.value });
