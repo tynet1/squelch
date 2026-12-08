@@ -265,6 +265,22 @@ It is built to share a small box with OP25: one call at a time, on one low-prior
 | `SQUELCH_WHISPER_MIN_FREE_MB` | `1200` | don't load the model while less memory than this is free |
 | `SQUELCH_WHISPER_PROMPT` | | words to expect: street names, unit names, 10-codes (comma separated). The call's talkgroup and unit names are added automatically |
 
+#### Claude summaries and incidents (opt-in)
+
+With transcripts on, Squelch can send the **transcript text** of the talkgroups you choose to Claude (Anthropic's API), which writes a one-line summary of each call and groups related calls into **incidents** ("Structure fire, 1200 W Main St"), across talkgroups. Audio never leaves the box.
+
+- **Turn it on:** put `ANTHROPIC_API_KEY=sk-ant-…` in `squelch.env`, `sudo systemctl restart op25-web`, then open **Claude summaries** at the bottom of the Calls tab and tick the switch. Only calls heard from then on are sent.
+- **Which talkgroups:** by default those at priority 1–2 in your saved systems (`SQUELCH_AI_PRIORITY`); tick or untick any talkgroup heard in the same panel (**reset** goes back to the default).
+- **How:** calls are sent per talkgroup once it has been quiet for 3 minutes (or after 15), together with the open incidents of the last 2 hours, to Claude Haiku 5.5 (`SQUELCH_AI_MODEL`) with low effort and a fixed JSON answer format. Incidents with no calls for 6 hours close by themselves.
+- **Where it shows:** the summary and an incident chip under each call; tap the chip, or the **Incidents** view (next to Activity), for each incident's summary, its calls in order with ▶ **Play all**, and **Mark closed / Rename / Export / Forget**. ✕ on a call takes it out of an incident Claude put it in by mistake.
+- **Cost:** about $1–3 a month at 500 calls a day. Every request's tokens and dollars are counted (this month and today are shown in the panel). A **monthly cap** (default $5) pauses summaries until the 1st; at 80% an ntfy alert goes out (if alerts are set up). Transcripts carry on regardless.
+
+| Env var | Default | |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | | needed; stays on the box, never sent to a browser |
+| `SQUELCH_AI_MODEL` | `claude-haiku-5-5` | |
+| `SQUELCH_AI_PRIORITY` | `2` | talkgroups at this priority or higher are sent unless you untick them |
+
 ### Radio unit names
 Tap **SRC 1234567** on the Monitor tab (or a unit in the Calls tab) to give that radio a name, like "Engine 214". It shows next to the unit ID from then on. Manage the list under **⚙ → Radio unit names**. Names are also written to `config/squelch_units.tsv` and passed to OP25 as its `rid_tags_file` the next time `op25` restarts, and they're included in backups.
 

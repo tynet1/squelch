@@ -297,6 +297,66 @@ def _v10_learned_site_nac(db: sqlite3.Connection) -> None:
                       GROUP BY lsys_id HAVING COUNT(*) = 1)""")
 
 
+def _v11_summaries(db: sqlite3.Connection) -> None:
+    """Claude summaries of transcribed calls, grouped into incidents (server/summarize.py).
+
+      call_summaries  one row per call that was looked at: status 'done'
+                      (summary), 'skipped' (nothing to say), 'error', 'refused'
+      incidents       what calls are about: "Structure fire, 1200 W Main"
+      incident_calls  which calls belong to which incident
+      ai_talkgroups   your choice of talkgroups to send (1) or not (0); a
+                      talkgroup with no row follows its priority
+      ai_usage        tokens and dollars per day and model, for the cap"""
+    db.execute("""
+        CREATE TABLE call_summaries (
+            call_id   INTEGER PRIMARY KEY REFERENCES calls(id) ON DELETE CASCADE,
+            status    TEXT NOT NULL,                 -- done | skipped | error | refused
+            summary   TEXT NOT NULL DEFAULT '',
+            detail    TEXT NOT NULL DEFAULT '',
+            model     TEXT NOT NULL DEFAULT '',
+            created   REAL NOT NULL
+        )""")
+    db.execute("""
+        CREATE TABLE incidents (
+            id        INTEGER PRIMARY KEY,
+            system    TEXT NOT NULL DEFAULT '',
+            title     TEXT NOT NULL,
+            summary   TEXT NOT NULL DEFAULT '',
+            kind      TEXT NOT NULL DEFAULT 'other',
+            priority  TEXT NOT NULL DEFAULT 'normal', -- low | normal | high
+            status    TEXT NOT NULL DEFAULT 'open',   -- open | closed
+            first     REAL NOT NULL,                  -- first call's start
+            last      REAL NOT NULL,                  -- last call's start
+            created   REAL NOT NULL,
+            updated   REAL NOT NULL
+        )""")
+    db.execute("CREATE INDEX incidents_last ON incidents(last)")
+    db.execute("""
+        CREATE TABLE incident_calls (
+            incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+            call_id     INTEGER NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+            PRIMARY KEY (incident_id, call_id)
+        )""")
+    db.execute("CREATE INDEX incident_calls_call ON incident_calls(call_id)")
+    db.execute("""
+        CREATE TABLE ai_talkgroups (
+            system  TEXT NOT NULL,
+            tgid    INTEGER NOT NULL,
+            send    INTEGER NOT NULL,
+            PRIMARY KEY (system, tgid)
+        )""")
+    db.execute("""
+        CREATE TABLE ai_usage (
+            day            TEXT NOT NULL,          -- YYYY-MM-DD, local
+            model          TEXT NOT NULL,
+            requests       INTEGER NOT NULL DEFAULT 0,
+            input_tokens   INTEGER NOT NULL DEFAULT 0,
+            output_tokens  INTEGER NOT NULL DEFAULT 0,
+            cost_usd       REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, model)
+        )""")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
@@ -308,6 +368,7 @@ MIGRATIONS = [
     (8, _v8_editor),
     (9, _v9_transcripts),
     (10, _v10_learned_site_nac),
+    (11, _v11_summaries),
 ]
 
 
@@ -1129,6 +1190,183 @@ class Store:
             else:
                 cur = self._db.execute("DELETE FROM call_transcripts")
         return cur.rowcount
+
+    # ── Claude summaries and incidents (summarize.py) ─────────────────────────
+    def calls_to_summarize(self, since: float, limit: int = 500) -> list[dict]:
+        """Transcribed calls (with words) since `since` that have no summary
+        yet, oldest first, with their transcript text."""
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                """SELECT c.*, t.text AS transcript FROM calls c
+                   JOIN call_transcripts t ON t.call_id=c.id
+                   LEFT JOIN call_summaries s ON s.call_id=c.id
+                   WHERE s.call_id IS NULL AND t.status='done' AND c.started>=?
+                   ORDER BY c.started LIMIT ?""", (since, max(1, int(limit))))]
+
+    def save_summaries(self, rows: list[dict], model: str = "") -> None:
+        """rows: {call_id, status, summary?, detail?}. Calls deleted meanwhile are skipped."""
+        now = time.time()
+        with self._lock, self._db:
+            for r in rows:
+                if not self._db.execute("SELECT 1 FROM calls WHERE id=?", (r["call_id"],)).fetchone():
+                    continue
+                self._db.execute(
+                    """INSERT INTO call_summaries(call_id,status,summary,detail,model,created)
+                       VALUES(?,?,?,?,?,?) ON CONFLICT(call_id) DO UPDATE SET status=excluded.status,
+                       summary=excluded.summary, detail=excluded.detail, model=excluded.model,
+                       created=excluded.created""",
+                    (r["call_id"], r["status"], (r.get("summary") or "")[:500],
+                     (r.get("detail") or "")[:500], model, now))
+
+    def summaries_for(self, ids: list[int]) -> dict[int, dict]:
+        """summary + incidents of these calls, for the call list."""
+        ids = [int(i) for i in ids][:1000]
+        if not ids:
+            return {}
+        q = ",".join("?" * len(ids))
+        out: dict[int, dict] = {}
+        with self._lock:
+            for r in self._db.execute(
+                    f"SELECT call_id, status, summary FROM call_summaries WHERE call_id IN ({q})", ids):
+                out[r["call_id"]] = {"summary": r["summary"] if r["status"] == "done" else "",
+                                     "incidents": []}
+            for r in self._db.execute(
+                    f"""SELECT ic.call_id, i.id, i.title, i.kind, i.priority, i.status
+                        FROM incident_calls ic JOIN incidents i ON i.id=ic.incident_id
+                        WHERE ic.call_id IN ({q}) ORDER BY i.id""", ids):
+                out.setdefault(r["call_id"], {"summary": "", "incidents": []})["incidents"].append(
+                    {"id": r["id"], "title": r["title"], "kind": r["kind"],
+                     "priority": r["priority"], "status": r["status"]})
+        return out
+
+    INCIDENT_FIELDS = ("title", "summary", "kind", "priority", "status")
+
+    def add_incident(self, system: str, title: str, first: float, **fields) -> int:
+        now = time.time()
+        cols = {k: fields[k] for k in self.INCIDENT_FIELDS if k in fields and k != "title"}
+        with self._lock, self._db:
+            cur = self._db.execute(
+                f"INSERT INTO incidents(system,title,first,last,created,updated"
+                f"{''.join(',' + k for k in cols)}) VALUES(?,?,?,?,?,?{',?' * len(cols)})",
+                (system, title[:200], first, first, now, now, *cols.values()))
+        return cur.lastrowid
+
+    def update_incident(self, incident_id: int, **fields) -> bool:
+        cols = {k: fields[k] for k in self.INCIDENT_FIELDS if fields.get(k) is not None}
+        if not cols:
+            return self.get_incident(incident_id) is not None
+        sets = ",".join(f"{k}=?" for k in cols)
+        with self._lock, self._db:
+            cur = self._db.execute(f"UPDATE incidents SET {sets}, updated=? WHERE id=?",
+                                   (*cols.values(), time.time(), incident_id))
+        return cur.rowcount > 0
+
+    def link_calls(self, incident_id: int, call_ids: list[int]) -> None:
+        with self._lock, self._db:
+            for cid in call_ids:
+                if self._db.execute("SELECT 1 FROM calls WHERE id=?", (cid,)).fetchone():
+                    self._db.execute("INSERT OR IGNORE INTO incident_calls VALUES(?,?)", (incident_id, cid))
+            self._db.execute(
+                """UPDATE incidents SET
+                     first=COALESCE((SELECT MIN(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
+                                     WHERE ic.incident_id=incidents.id), first),
+                     last=COALESCE((SELECT MAX(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
+                                    WHERE ic.incident_id=incidents.id), last),
+                     updated=? WHERE id=?""", (time.time(), incident_id))
+
+    def unlink_call(self, incident_id: int, call_id: int) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute("DELETE FROM incident_calls WHERE incident_id=? AND call_id=?",
+                                   (incident_id, call_id))
+        return cur.rowcount > 0
+
+    def get_incident(self, incident_id: int) -> Optional[dict]:
+        row = self._db.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_incidents(self, system: Optional[str] = None, since: Optional[float] = None,
+                       status: Optional[str] = None, limit: int = 100) -> list[dict]:
+        """Incidents, most recently active first, with their talkgroups and call count."""
+        where, args = [], []
+        if system is not None:
+            where.append("i.system=?"); args.append(system)
+        if since is not None:
+            where.append("i.last>=?"); args.append(since)
+        if status:
+            where.append("i.status=?"); args.append(status)
+        sql = ("""SELECT i.*, COUNT(c.id) AS calls,
+                         GROUP_CONCAT(DISTINCT COALESCE(NULLIF(c.tag,''), 'TG ' || c.tgid)) AS talkgroups
+                  FROM incidents i LEFT JOIN incident_calls ic ON ic.incident_id=i.id
+                  LEFT JOIN calls c ON c.id=ic.call_id""" +
+               (" WHERE " + " AND ".join(where) if where else "") +
+               " GROUP BY i.id ORDER BY i.last DESC LIMIT ?")
+        args.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = [dict(r) for r in self._db.execute(sql, args)]
+        for r in rows:
+            r["talkgroups"] = [t for t in (r["talkgroups"] or "").split(",") if t]
+        return rows
+
+    def incident_call_ids(self, incident_id: int) -> list[int]:
+        with self._lock:
+            return [r[0] for r in self._db.execute(
+                "SELECT ic.call_id FROM incident_calls ic JOIN calls c ON c.id=ic.call_id "
+                "WHERE ic.incident_id=? ORDER BY c.started", (incident_id,))]
+
+    def delete_incident(self, incident_id: int) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute("DELETE FROM incidents WHERE id=?", (incident_id,))
+        return cur.rowcount > 0
+
+    def prune_incidents(self) -> int:
+        """Forget incidents whose calls have all been pruned."""
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "DELETE FROM incidents WHERE id NOT IN (SELECT DISTINCT incident_id FROM incident_calls)")
+        return cur.rowcount
+
+    def ai_talkgroup_choices(self) -> dict[tuple[str, int], bool]:
+        with self._lock:
+            return {(r["system"], r["tgid"]): bool(r["send"])
+                    for r in self._db.execute("SELECT * FROM ai_talkgroups")}
+
+    def set_ai_talkgroup(self, system: str, tgid: int, send: Optional[bool]) -> None:
+        """send None: back to the default (follow priority)."""
+        with self._lock, self._db:
+            if send is None:
+                self._db.execute("DELETE FROM ai_talkgroups WHERE system=? AND tgid=?", (system, tgid))
+            else:
+                self._db.execute(
+                    "INSERT INTO ai_talkgroups VALUES(?,?,?) ON CONFLICT(system,tgid) "
+                    "DO UPDATE SET send=excluded.send", (system, tgid, 1 if send else 0))
+
+    def priority_talkgroups(self, max_priority: int) -> dict[str, set[int]]:
+        """Saved systems' talkgroups at this priority or higher (1 is highest), by system name."""
+        out: dict[str, set[int]] = {}
+        with self._lock:
+            for r in self._db.execute(
+                    "SELECT s.name, t.tgid FROM talkgroups t JOIN systems s ON s.id=t.system_id "
+                    "WHERE t.priority<=? AND t.lockout=0", (max_priority,)):
+                out.setdefault(r["name"], set()).add(r["tgid"])
+        return out
+
+    def add_ai_usage(self, day: str, model: str, input_tokens: int, output_tokens: int,
+                     cost: float) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                """INSERT INTO ai_usage VALUES(?,?,1,?,?,?) ON CONFLICT(day,model) DO UPDATE SET
+                   requests=requests+1, input_tokens=input_tokens+excluded.input_tokens,
+                   output_tokens=output_tokens+excluded.output_tokens,
+                   cost_usd=cost_usd+excluded.cost_usd""",
+                (day, model, int(input_tokens), int(output_tokens), float(cost)))
+
+    def ai_usage_since(self, day: str) -> dict:
+        with self._lock:
+            r = self._db.execute(
+                "SELECT COALESCE(SUM(requests),0) AS requests, COALESCE(SUM(input_tokens),0) AS input_tokens, "
+                "COALESCE(SUM(output_tokens),0) AS output_tokens, COALESCE(SUM(cost_usd),0) AS cost_usd "
+                "FROM ai_usage WHERE day>=?", (day,)).fetchone()
+        return dict(r)
 
     # ── radio unit names ──────────────────────────────────────────────────────
     def list_units(self) -> list[dict]:

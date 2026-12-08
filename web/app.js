@@ -230,6 +230,10 @@ function connectWS() {
         window.onTranscript?.(status);
         return;
       }
+      if (status.type === 'summaries') {
+        window.onSummaries?.(status);
+        return;
+      }
       if (status.type === 'lists') {
         applyLists(status);
       } else if (status.error) {

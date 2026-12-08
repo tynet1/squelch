@@ -129,6 +129,12 @@ if [ ! -f "$SCRIPT_DIR/squelch.env" ]; then
 #SQUELCH_WHISPER_THREADS=2
 # Words to expect (street names, unit names, 10-codes), comma separated:
 #SQUELCH_WHISPER_PROMPT=
+#
+# Claude summaries + incidents from transcripts (opt-in, switch in the Calls
+# tab). Only transcript text of the talkgroups you pick is sent; never audio.
+#ANTHROPIC_API_KEY=sk-ant-...
+#SQUELCH_AI_MODEL=claude-haiku-5-5
+#SQUELCH_AI_PRIORITY=2
 ENVEOF
 fi
 
