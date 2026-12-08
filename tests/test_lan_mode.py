@@ -240,3 +240,21 @@ def test_icons_are_public(lan):
     assert c.get("/icons/apple-touch-icon.png").status_code == 404
     assert c.get("/manifest.json").status_code == 404
     assert c.get("/icons/../api/thing").status_code in (401, 404)
+
+
+def test_sign_out_everywhere(lan, tmp_path):
+    phone, laptop = client(lan), client(lan)
+    for c in (phone, laptop):
+        c.post("/login", data={"password": PASSWORD, "next": "/"}, follow_redirects=False)
+        assert c.get("/api/thing").status_code == 200
+    stolen = laptop.cookies[LAN_COOKIE]
+    # Not signed in: refused.
+    assert client(lan).post("/logout?all=1", follow_redirects=False).status_code == 401
+    assert phone.post("/logout?all=1", follow_redirects=False).status_code == 303
+    assert laptop.get("/api/thing").status_code == 401
+    assert not lan.session_ok(stolen)
+    # The new secret survives a restart; the password still works.
+    assert not LanAuth(PASSWORD, tmp_path / "lan_secret").session_ok(stolen)
+    phone.cookies.clear()
+    phone.post("/login", data={"password": PASSWORD, "next": "/"}, follow_redirects=False)
+    assert phone.get("/api/thing").status_code == 200

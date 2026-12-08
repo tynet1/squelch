@@ -520,7 +520,10 @@ class Ingest:
             self.rejected += 1
             return 401, "Invalid API key"
         try:
-            sys_ = cfg["systems"][int(form.get("system")) - 1]
+            index = int(form.get("system")) - 1
+            if index < 0:
+                raise IndexError(index)      # system=0 would be [-1], the last one
+            sys_ = cfg["systems"][index]
         except (TypeError, ValueError, IndexError):
             self.rejected += 1
             return 417, "Invalid system"

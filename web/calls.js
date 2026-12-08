@@ -735,6 +735,7 @@
           <span class="inc-icon">${KIND_ICON[i.kind] || '📍'}</span>
           <span class="inc-main">
             <button class="inc-title" data-act="inc-toggle" aria-expanded="${isOpen}">${esc(i.title)}</button>
+            <span class="inc-badge inc-ai" title="Written by Claude from speech-to-text of radio traffic: anyone on the air can say anything, so check the calls">AI</span>
             ${i.priority !== 'normal' ? `<span class="inc-badge p-${esc(i.priority)}">${esc(i.priority)}</span>` : ''}
             ${i.status === 'closed' ? '<span class="inc-badge">closed</span>' : ''}
             <div class="inc-bits">${esc(bits)}</div>
