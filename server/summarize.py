@@ -20,14 +20,14 @@ How it works:
     ntfy alert.
 
 Which talkgroups: by default those at priority SQUELCH_AI_PRIORITY or higher
-(1-2) in your saved systems; tick or untick any talkgroup in the Calls tab.
+(1-2) in your saved systems; tick or untick any talkgroup in Settings > Claude.
 Only calls heard after the switch is turned on are sent.
 
 Settings (squelch.env):
   ANTHROPIC_API_KEY=sk-ant-...       needed; without it the switch stays off
   SQUELCH_AI_MODEL=claude-haiku-5-5
   SQUELCH_AI_PRIORITY=2              default talkgroups: this priority or higher
-The switch and the monthly cap (default $5) are in the Calls tab.
+The switch and the monthly cap (default $5) are in Settings > Claude.
 """
 
 from __future__ import annotations
@@ -324,7 +324,8 @@ class Summarizer:
 
     def _context(self, system: str) -> tuple[list[dict], dict[int, str]]:
         since = self.clock() - CONTEXT_HOURS * 3600
-        incidents = self.store.list_incidents(system=system, since=since, status="open", limit=MAX_OPEN)
+        incidents = self.store.list_incidents(system=system, since=since, status="open", limit=MAX_OPEN,
+                                              view="active")
         return incidents, self.store.unit_tags()
 
     async def _summarize(self, calls: list[dict], split: bool = True) -> None:
@@ -454,7 +455,7 @@ class Summarizer:
             return
         self.store.set_setting(SETTING_WARNED, f"{month}:{cap:.2f}:{level}")
         if self.notify:
-            stop = ("Summaries are paused until the 1st (or raise the cap in the Calls tab)."
+            stop = ("Summaries are paused until the 1st (or raise the cap in Settings > Claude)."
                     if level == 100 else "They pause at the cap.")
             try:
                 await self.notify(f"Claude summaries have used ${used:.2f} of the ${cap:.2f} monthly cap. {stop}",
@@ -463,7 +464,6 @@ class Summarizer:
                 pass
 
     def _close_stale(self) -> None:
-        self.store.prune_incidents()
         cutoff = self.clock() - CLOSE_AFTER
         for i in self.store.list_incidents(status="open", limit=500):
             if i["last"] < cutoff:

@@ -225,17 +225,33 @@ def test_cap_pauses_and_warns_at_80_and_100(env):
     assert not env.s.over_cap()
 
 
-def test_stale_incidents_close_and_empty_ones_go(env):
+def test_stale_incidents_close_and_outlive_their_calls(env):
     iid = env.store.add_incident("County", "Old", env.clock.t - summarize.CLOSE_AFTER - 10)
     cid = call(env, summarize.CLOSE_AFTER + 10)
     env.store.link_calls(iid, [cid])
-    empty = env.store.add_incident("County", "Nothing", env.clock.t)
     step(env)
     assert env.store.get_incident(iid)["status"] == "closed"
-    assert env.store.get_incident(empty) is None
+    # Its calls going (retention) leaves the incident readable: incidents
+    # have their own retention (CallLog.prune), not the calls'.
     env.store.delete_call(cid)
     step(env)
-    assert env.store.get_incident(iid) is None
+    assert env.store.get_incident(iid) is not None
+
+
+def test_dismissed_incidents_are_not_shown_to_claude(env):
+    keep = env.store.add_incident("County", "Fire", env.clock.t - 60)
+    gone = env.store.add_incident("County", "Noise", env.clock.t - 60)
+    env.store.update_incident(gone, dismissed=env.clock.t)
+    incidents, _ = env.s._context("County")
+    assert [i["id"] for i in incidents] == [keep]
+
+
+def test_claude_cannot_undismiss_or_unsave(env):
+    iid = env.store.add_incident("County", "Fire", env.clock.t - 60)
+    env.store.update_incident(iid, saved=1, dismissed=5.0)
+    env.store.save_ai_batch("County", {}, [(iid, {"title": "Fire out", "saved": 0, "dismissed": 0})], [], [], "m")
+    i = env.store.get_incident(iid)
+    assert (i["title"], i["saved"], i["dismissed"]) == ("Fire out", 1, 5.0)
 
 
 def test_prompt_and_cost():

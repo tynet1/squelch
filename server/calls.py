@@ -17,8 +17,11 @@ Settings (squelch.env):
   SQUELCH_CALL_LOG=0             turn the call log off entirely
   SQUELCH_CALLS_KEEP_DAYS=30     forget calls older than this (starred calls stay)
   SQUELCH_CALLS_KEEP_MB=2000     drop the oldest call audio past this total
-"Save call audio" can be switched off in the UI; calls are then logged
-without audio.
+  SQUELCH_INCIDENTS_KEEP_DAYS=90 forget incidents older than this (0 = never)
+These are only the defaults: Settings > Calls changes all three, and the
+choice made there wins. "Save call audio" can be switched off there too;
+calls are then logged without audio. Starred calls and the calls of a
+saved incident are never pruned.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ def _env_num(name: str, default: float) -> float:
 ENABLED    = os.getenv("SQUELCH_CALL_LOG", "1") != "0"
 KEEP_DAYS  = _env_num("SQUELCH_CALLS_KEEP_DAYS", 30)
 KEEP_BYTES = int(_env_num("SQUELCH_CALLS_KEEP_MB", 2000) * 1024 * 1024)
+INCIDENTS_KEEP_DAYS = _env_num("SQUELCH_INCIDENTS_KEEP_DAYS", 90)
 MIN_FREE   = int(_env_num("SQUELCH_REC_MIN_FREE_MB", 500) * 1024 * 1024)
 TAIL       = 2.0           # seconds after the last voice frame before a call is over
 MAX_CALL   = 600.0         # split a call (e.g. a stuck mic) after this long
@@ -52,6 +56,9 @@ MIN_CALL   = 0.5           # ignore blips shorter than this with no talkgroup
 TICK       = 0.5
 PRUNE_EVERY = 600.0
 AUDIO_SETTING = "call_audio"
+KEEP_DAYS_SETTING = "calls_keep_days"
+KEEP_MB_SETTING = "calls_keep_mb"
+INC_DAYS_SETTING = "incidents_keep_days"
 
 
 class _Call:
@@ -74,7 +81,8 @@ class CallLog:
                  call_info: Callable[[float], Optional[dict]],
                  on_call: Optional[Callable[[dict], object]] = None, *,
                  enabled: bool = ENABLED, keep_days: float = KEEP_DAYS,
-                 keep_bytes: int = KEEP_BYTES, min_free: int = MIN_FREE,
+                 keep_bytes: int = KEEP_BYTES, incidents_keep_days: float = INCIDENTS_KEEP_DAYS,
+                 min_free: int = MIN_FREE,
                  tail: float = TAIL, max_call: float = MAX_CALL,
                  disk_free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free):
         """call_info(since_monotonic) returns the current call's details from a
@@ -86,8 +94,10 @@ class CallLog:
         self.call_info = call_info
         self.on_call = on_call
         self.enabled = enabled
-        self.keep_days = keep_days
-        self.keep_bytes = keep_bytes
+        # squelch.env defaults; a choice made in Settings (store) wins.
+        self._keep_days = keep_days
+        self._keep_bytes = keep_bytes
+        self._incidents_keep_days = incidents_keep_days
         self.min_free = min_free
         self.tail = tail
         self.max_call = max_call
@@ -104,6 +114,40 @@ class CallLog:
     @save_audio.setter
     def save_audio(self, on: bool) -> None:
         self.store.set_setting(AUDIO_SETTING, "1" if on else "0")
+
+    def _num_setting(self, key: str, default: float) -> float:
+        try:
+            v = self.store.get_setting(key)
+            return float(v) if v is not None else default
+        except ValueError:
+            return default
+
+    @property
+    def keep_days(self) -> float:
+        """0 = no age limit (the audio space limit still applies)."""
+        return self._num_setting(KEEP_DAYS_SETTING, self._keep_days)
+
+    @keep_days.setter
+    def keep_days(self, days: float) -> None:
+        self.store.set_setting(KEEP_DAYS_SETTING, f"{days:g}")
+
+    @property
+    def keep_bytes(self) -> int:
+        mb = self.store.get_setting(KEEP_MB_SETTING)
+        return int(self._num_setting(KEEP_MB_SETTING, 0) * 1024 * 1024) if mb is not None else self._keep_bytes
+
+    @keep_bytes.setter
+    def keep_bytes(self, n: int) -> None:
+        self.store.set_setting(KEEP_MB_SETTING, f"{n / 1024 / 1024:g}")
+
+    @property
+    def incidents_keep_days(self) -> float:
+        """0 = keep incidents until deleted."""
+        return self._num_setting(INC_DAYS_SETTING, self._incidents_keep_days)
+
+    @incidents_keep_days.setter
+    def incidents_keep_days(self, days: float) -> None:
+        self.store.set_setting(INC_DAYS_SETTING, f"{days:g}")
 
     def path_of(self, call: dict) -> Optional[Path]:
         if not call.get("file"):
@@ -221,8 +265,15 @@ class CallLog:
         await asyncio.to_thread(self.prune)
 
     def prune(self) -> int:
-        cutoff = time.time() - self.keep_days * 86400
+        now = time.time()
+        days = self.keep_days
+        cutoff = now - days * 86400 if days != 0 else 0.0     # 0 = no age limit
         files = self.store.prune_calls(cutoff, self.keep_bytes)
+        inc_days = self.incidents_keep_days
+        try:
+            self.store.prune_incidents(now - inc_days * 86400 if inc_days > 0 else None)
+        except Exception:
+            log.exception("pruning incidents")
         # Learn-mode sweep candidates go after a month, with the call log.
         try:
             self.store.prune_candidates(time.time() - 30 * 86400)
@@ -244,6 +295,12 @@ class CallLog:
             pass
         return len(files)
 
+    def _free_mb(self) -> Optional[int]:
+        try:
+            return round(self.disk_free(self.dir if self.dir.exists() else self.dir.parent) / 1024 / 1024)
+        except OSError:
+            return None
+
     def delete(self, call_id: int) -> bool:
         row = self.store.delete_call(call_id)
         if not row:
@@ -262,6 +319,8 @@ class CallLog:
             "save_audio": self.save_audio,
             "keep_days": self.keep_days,
             "keep_mb": round(self.keep_bytes / 1024 / 1024),
+            "incidents_keep_days": self.incidents_keep_days,
+            "disk_free_mb": self._free_mb(),
             "audio_mb": round(self.store.call_audio_bytes() / 1024 / 1024, 1),
             "in_call": self.current is not None,
             "last_error": self.last_error,

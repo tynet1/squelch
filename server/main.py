@@ -2094,13 +2094,35 @@ async def calls_settings():
 
 
 class CallSettings(BaseModel):
-    save_audio: bool
+    save_audio: Optional[bool] = None
+    keep_days: Optional[float] = None           # 0 = no age limit
+    keep_mb: Optional[float] = None
+    incidents_keep_days: Optional[float] = None  # 0 = keep until deleted
 
 
 @app.put("/api/calls/settings")
 async def calls_settings_update(body: CallSettings):
-    call_log.save_audio = body.save_audio
-    return call_log.status()
+    """Save audio, and how long calls and incidents are kept (Settings > Calls).
+    A shorter limit takes effect at once: older calls go now."""
+    for name, val, lo, hi in (("keep_days", body.keep_days, 0, 3650),
+                              ("keep_mb", body.keep_mb, 100, 1_000_000),
+                              ("incidents_keep_days", body.incidents_keep_days, 0, 3650)):
+        if val is not None and not lo <= val <= hi:
+            raise HTTPException(400, f"{name} must be between {lo} and {hi}")
+    if body.keep_days is not None and 0 < body.keep_days < 1:
+        raise HTTPException(400, "Keep calls for at least a day (or 0 for no age limit)")
+    if body.save_audio is not None:
+        call_log.save_audio = body.save_audio
+    pruned = False
+    if body.keep_days is not None:
+        call_log.keep_days = body.keep_days; pruned = True
+    if body.keep_mb is not None:
+        call_log.keep_bytes = int(body.keep_mb * 1024 * 1024); pruned = True
+    if body.incidents_keep_days is not None:
+        call_log.incidents_keep_days = body.incidents_keep_days; pruned = True
+    if pruned:
+        await asyncio.to_thread(call_log.prune)
+    return await asyncio.to_thread(call_log.status)
 
 
 @app.get("/api/transcripts")
@@ -2184,10 +2206,23 @@ async def ai_talkgroup_set(body: AiTalkgroup):
 
 
 @app.get("/api/incidents")
-async def incidents_list(system: Optional[str] = "@active", hours: float = 24, status: str = ""):
-    since = time.time() - max(1.0, min(hours, 24 * 31)) * 3600
+async def incidents_list(system: Optional[str] = "@active", hours: float = 24, status: str = "",
+                         view: str = "active", q: str = "", limit: int = 100, offset: int = 0):
+    """Incidents, most recent first. hours=0: any time. view: active (not
+    dismissed), saved, dismissed or all. q searches titles, summaries,
+    talkgroups and what was said in their calls."""
+    since = time.time() - min(hours, 24 * 3650) * 3600 if hours > 0 else None
     st = status if status in ("open", "closed") else None
-    return await asyncio.to_thread(store.list_incidents, _call_system(system), since, st, 200)
+    v = view if view in store.INCIDENT_VIEWS else "active"
+    sys_name = _call_system(system) if system else None      # "" = every system
+    return await asyncio.to_thread(lambda: store.list_incidents(
+        sys_name, since, st, limit, view=v, q=q, offset=offset))
+
+
+@app.get("/api/incidents/counts")
+async def incidents_counts(system: Optional[str] = "@active"):
+    """How many incidents are active, open, saved and dismissed."""
+    return await asyncio.to_thread(store.incident_counts, _call_system(system) if system else None)
 
 
 def _incident_or_404(incident_id: int) -> dict:
@@ -2213,6 +2248,8 @@ class IncidentUpdate(BaseModel):
     summary: Optional[str] = None
     priority: Optional[Literal["low", "normal", "high"]] = None
     status: Optional[Literal["open", "closed"]] = None
+    saved: Optional[bool] = None        # keep it, and its calls, past retention
+    dismissed: Optional[bool] = None    # hide it from the list (kept, can be restored)
 
 
 @app.patch("/api/incidents/{incident_id}")
@@ -2221,9 +2258,12 @@ async def incident_update(incident_id: int, body: IncidentUpdate):
     title = body.title.strip()[:200] if body.title is not None else None
     if title == "":
         raise HTTPException(400, "A title can't be empty")
+    dismissed = None if body.dismissed is None else (time.time() if body.dismissed else 0)
     await asyncio.to_thread(store.update_incident, incident_id, title=title,
                             summary=body.summary[:1000] if body.summary is not None else None,
-                            priority=body.priority, status=body.status)
+                            priority=body.priority, status=body.status,
+                            saved=None if body.saved is None else int(body.saved),
+                            dismissed=dismissed)
     return store.get_incident(incident_id)
 
 
