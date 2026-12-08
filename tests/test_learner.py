@@ -173,8 +173,8 @@ def test_api_names_go_to_op25_tags(tmp_path, monkeypatch):
             assert c.get("/api/learned/systems").json()[0]["talkgroup_count"] == 2
             assert [u["unit"] for u in c.get("/api/learned/units").json()["units"]] == [1]
     finally:
-        monkeypatch.delenv("SQUELCH_CONFIG_DIR")
-        monkeypatch.delenv("OP25_URL")
+        # Back to the test run's own config dir (conftest), never the repo's config/.
+        monkeypatch.undo()
         importlib.reload(paths)
         importlib.reload(main)
 
@@ -264,7 +264,7 @@ def test_api_fallback_rewrites_trunk(tmp_path, monkeypatch):
             c.post(f"/api/systems/{sys_id}/activate", json={})
             assert (tmp_path / "trunk.tsv").read_text().splitlines()[1].split("\t")[1] == '"851.0125"'
     finally:
-        monkeypatch.delenv("SQUELCH_CONFIG_DIR")
-        monkeypatch.delenv("OP25_URL")
+        # Back to the test run's own config dir (conftest), never the repo's config/.
+        monkeypatch.undo()
         importlib.reload(paths)
         importlib.reload(main)

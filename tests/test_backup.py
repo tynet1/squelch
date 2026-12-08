@@ -171,3 +171,32 @@ def test_api_download_and_restore(client, tmp_path):
     assert client.get("/api/backup/status").json()["auto"]
 
     assert client.post("/api/backup/restore", content=b"nope").status_code == 400
+
+
+def test_restore_keeps_ai_settings_and_choices(tmp_path):
+    from server.store import Store
+    from server import backup
+    s = Store(tmp_path / "squelch.db")
+    s.set_setting("ai_since", "100")
+    s.set_setting("active_system_id", "1")
+    data = backup.export(s, files={})
+    del data["tables"]["ai_talkgroups"]          # a backup from before they existed
+    s.set_setting("ai_since", "999")
+    s.set_setting("ai_summaries", "1")
+    s.set_ai_talkgroup("County", 100, True)
+    backup.restore(s, data, files={})
+    assert s.get_setting("ai_since") == "999" and s.get_setting("ai_summaries") == "1"
+    assert s.get_setting("active_system_id") == "1"
+    assert s.ai_talkgroup_choices() == {("County", 100): True}
+
+
+def test_database_snapshot(tmp_path):
+    import sqlite3
+    from server.store import Store
+    from server import backup
+    s = Store(tmp_path / "squelch.db")
+    cid = s.add_call(started=1.0, tgid=5)
+    for _ in range(3):
+        p = backup.snapshot_db(s, tmp_path / "b", keep=2)
+    assert len(backup.list_db_snapshots(tmp_path / "b")) <= 2
+    assert sqlite3.connect(p).execute("SELECT id FROM calls").fetchall() == [(cid,)]

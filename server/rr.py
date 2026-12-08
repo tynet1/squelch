@@ -23,6 +23,8 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
+from . import secrets_env
+
 WSDL_VERSION = os.getenv("RR_API_VERSION", "18")
 # HTTPS only: every call carries the RR username, password and app key.
 WSDL_URL = os.getenv(
@@ -65,7 +67,7 @@ class CredentialStore:
         if not data.get("username") or not data.get("password"):
             return None
         # An app key in the environment wins over the stored one.
-        data["app_key"] = os.getenv("RR_APP_KEY") or data.get("app_key", "")
+        data["app_key"] = secrets_env.get("RR_APP_KEY") or data.get("app_key", "")
         return data
 
     def save(self, username: str, password: str, app_key: str, account: dict) -> None:

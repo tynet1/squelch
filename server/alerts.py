@@ -30,6 +30,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import secrets_env
+
 log = logging.getLogger("squelch.alerts")
 
 KEY_URL = "alerts_url"
@@ -89,7 +91,7 @@ class Notifier:
 
     @property
     def token(self) -> str:
-        return self.store.get_setting(KEY_TOKEN) or os.getenv("SQUELCH_NTFY_TOKEN", "")
+        return self.store.get_setting(KEY_TOKEN) or secrets_env.get("SQUELCH_NTFY_TOKEN")
 
     @property
     def watchdog_on(self) -> bool:

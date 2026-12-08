@@ -35,6 +35,10 @@ Environment=SQUELCH_CONFIG_DIR=$SCRIPT_DIR/config
 EnvironmentFile=-$SCRIPT_DIR/squelch.env
 # Skip (not fail) while the radios are released (Status → Radios).
 ExecCondition=/bin/sh -c 'cd $SCRIPT_DIR && $SCRIPT_DIR/venv/bin/python -m server.radios check'
+# OP25 needs none of the secrets in squelch.env; keep them out of its process.
+UnsetEnvironment=ANTHROPIC_API_KEY SQUELCH_LAN_PASSWORD RR_APP_KEY SQUELCH_NTFY_TOKEN
+# If memory runs out (Whisper, Ollama...), the kernel kills something else first.
+OOMScoreAdjust=-500
 # Rebuild op25.json from trunk.tsv + sdr.json on every start
 ExecStartPre=/bin/sh -c 'cd $SCRIPT_DIR && $SCRIPT_DIR/venv/bin/python -m server.op25_config'
 ExecStart=/usr/bin/python3 $OP25_APP/multi_rx.py -c \${SQUELCH_CONFIG_DIR}/op25.json -v 1
@@ -64,6 +68,9 @@ Environment=SQUELCH_CONFIG_DIR=$SCRIPT_DIR/config
 Environment=SQUELCH_BIND=127.0.0.1
 Environment=SQUELCH_PORT=8888
 EnvironmentFile=-$SCRIPT_DIR/squelch.env
+# Holds Whisper when transcripts are on: under memory pressure it goes
+# before OP25 (and systemd restarts it).
+OOMScoreAdjust=200
 # Localhost only: reach it through tailscale serve (see README).
 ExecStart=$SCRIPT_DIR/venv/bin/uvicorn server.main:app --host \${SQUELCH_BIND} --port \${SQUELCH_PORT} --no-proxy-headers --timeout-graceful-shutdown 3
 Restart=on-failure
@@ -96,6 +103,8 @@ Environment=SQUELCH_CONFIG_DIR=$SCRIPT_DIR/config
 Environment=SQUELCH_PORT=8888
 Environment=SQUELCH_SDRTRUNK_DIR=$SDRTRUNK_DIR
 EnvironmentFile=-$SCRIPT_DIR/squelch.env
+# SDRTrunk needs none of the secrets in squelch.env.
+UnsetEnvironment=ANTHROPIC_API_KEY SQUELCH_LAN_PASSWORD RR_APP_KEY SQUELCH_NTFY_TOKEN
 # No window; SDRTrunk keeps its playlist, logs and settings under home/SDRTrunk.
 Environment="JAVA_OPTS=-Djava.awt.headless=true -Duser.home=$SDRTRUNK_DIR/home"
 # Skip (not fail) while SDRTrunk is off or has no dongle of its own.

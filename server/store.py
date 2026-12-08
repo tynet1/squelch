@@ -357,6 +357,14 @@ def _v11_summaries(db: sqlite3.Connection) -> None:
         )""")
 
 
+def _v12_calls_system_index(db: sqlite3.Connection) -> None:
+    """The Calls tab's talkgroup and system pickers (and the Claude talkgroup
+    list) group the call log by system and talkgroup. Without an index that
+    is a full table scan, about 0.3 s at 300,000 calls, with the store lock
+    held. This one covers the query (tag included): about 20 ms."""
+    db.execute("CREATE INDEX calls_system_tgid ON calls(system, tgid, started, tag)")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
@@ -369,6 +377,7 @@ MIGRATIONS = [
     (9, _v9_transcripts),
     (10, _v10_learned_site_nac),
     (11, _v11_summaries),
+    (12, _v12_calls_system_index),
 ]
 
 
@@ -390,14 +399,20 @@ def migrate(db: sqlite3.Connection, path: Optional[Path] = None, migrations=None
         return current
     has_tables = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
     if path is not None and has_tables and path.exists():
+        # Always a fresh copy: update.sh's rollback restores this file, and one
+        # left from an earlier run (switching between main and sdrtrunk) would
+        # be older than the database it replaces. Migrations are transactional,
+        # so a failed one leaves the database as this copy has it anyway.
         backup = path.with_name(f"{path.name}.bak-v{current}")
-        if not backup.exists():
-            # sqlite's backup API gives a consistent copy even mid-write.
-            dest = sqlite3.connect(str(backup))
-            try:
-                db.backup(dest)
-            finally:
-                dest.close()
+        tmp = backup.with_name(backup.name + ".tmp")
+        tmp.unlink(missing_ok=True)
+        # sqlite's backup API gives a consistent copy even mid-write.
+        dest = sqlite3.connect(str(tmp))
+        try:
+            db.backup(dest)
+        finally:
+            dest.close()
+        tmp.replace(backup)
     for version, fn in pending:
         # isolation_level=None below, so BEGIN/COMMIT here are the real thing:
         # a failed migration leaves the database at the previous version.
@@ -510,6 +525,13 @@ class Store:
         self._db = sqlite3.connect(str(path), check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
+        # WAL: the nightly database copy (backup.snapshot_db) and the sqlite3
+        # tool can read while the server writes.
+        try:
+            self._db.execute("PRAGMA journal_mode = WAL")
+            self._db.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.OperationalError:
+            pass
         # Migrations manage their own transactions (ALTER TABLE included).
         level = self._db.isolation_level
         self._db.isolation_level = None
@@ -518,22 +540,38 @@ class Store:
         finally:
             self._db.isolation_level = level
         self._db = LockedConnection(self._db, self._lock)
+        self._settings: dict[str, Optional[str]] = {}
+        self.reload_settings()
 
     # ── settings ──────────────────────────────────────────────────────────────
+    # Settings are read on hot paths of the event loop (the 1 s status poll,
+    # every call), so they are served from memory: a read never waits for the
+    # store lock while a worker thread runs a long query. Every write goes
+    # through set_setting(); anything that rewrites the table directly (backup
+    # restore) calls reload_settings().
+    def reload_settings(self) -> None:
+        with self._lock:
+            self._settings = {r["key"]: r["value"] for r in
+                              self._db.execute("SELECT key, value FROM settings")}
+
     def get_setting(self, key: str) -> Optional[str]:
-        row = self._db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-        return row["value"] if row else None
+        return self._settings.get(key)
 
     def set_setting(self, key: str, value: Optional[str]) -> None:
-        with self._lock, self._db:
+        with self._lock:
+            with self._db:
+                if value is None:
+                    self._db.execute("DELETE FROM settings WHERE key=?", (key,))
+                else:
+                    self._db.execute(
+                        "INSERT INTO settings(key,value) VALUES(?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (key, str(value)),
+                    )
             if value is None:
-                self._db.execute("DELETE FROM settings WHERE key=?", (key,))
+                self._settings.pop(key, None)
             else:
-                self._db.execute(
-                    "INSERT INTO settings(key,value) VALUES(?,?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (key, str(value)),
-                )
+                self._settings[key] = str(value)
 
     # ── systems ───────────────────────────────────────────────────────────────
     def list_systems(self) -> list[dict]:
@@ -779,7 +817,20 @@ class Store:
             self._db.execute(
                 f"UPDATE systems SET {''.join(f'{k}=?, ' for k in sets)}edited=?, updated_at=? WHERE id=?",
                 (*sets.values(), ",".join(sorted(edited)), time.time(), system_id))
+            if "name" in sets and sets["name"] != row["name"]:
+                self._rename_in_log(row["name"], sets["name"])
         return True
+
+    def _rename_in_log(self, old: str, new: str) -> None:
+        """A saved system was renamed: the call log, incidents and the Claude
+        talkgroup choices follow it, so the Calls tab's system filter and the
+        talkgroups sent to Claude (matched by system name) keep working.
+        Skipped if another saved system already has the old name."""
+        if not old or self._db.execute("SELECT 1 FROM systems WHERE name=?", (old,)).fetchone():
+            return
+        self._db.execute("UPDATE calls SET system=? WHERE system=?", (new, old))
+        self._db.execute("UPDATE incidents SET system=? WHERE system=?", (new, old))
+        self._db.execute("UPDATE OR REPLACE ai_talkgroups SET system=? WHERE system=?", (new, old))
 
     def _write_freqs(self, site_id: int, freqs: list[dict]) -> None:
         self._db.execute("DELETE FROM site_freqs WHERE site_id=?", (site_id,))
@@ -1263,6 +1314,8 @@ class Store:
 
     def link_calls(self, incident_id: int, call_ids: list[int]) -> None:
         with self._lock, self._db:
+            if not self._db.execute("SELECT 1 FROM incidents WHERE id=?", (incident_id,)).fetchone():
+                return
             for cid in call_ids:
                 if self._db.execute("SELECT 1 FROM calls WHERE id=?", (cid,)).fetchone():
                     self._db.execute("INSERT OR IGNORE INTO incident_calls VALUES(?,?)", (incident_id, cid))
@@ -1273,6 +1326,53 @@ class Store:
                      last=COALESCE((SELECT MAX(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
                                     WHERE ic.incident_id=incidents.id), last),
                      updated=? WHERE id=?""", (time.time(), incident_id))
+
+    def save_ai_batch(self, system: str, new: dict, updates: list, links: list,
+                      summaries: list[dict], model: str) -> None:
+        """One Claude answer, stored in one transaction (summarize.apply):
+        new incidents {key: fields}, updates [(incident id, fields)], links
+        [(key or incident id, call ids)], then the call summaries. Calls and
+        incidents deleted while the request was out are skipped, so the
+        batch is never sent (and paid for) twice."""
+        now = time.time()
+        with self._lock, self._db:
+            ids: dict = {}
+            for key, f in new.items():
+                ids[key] = self._db.execute(
+                    "INSERT INTO incidents(system,title,summary,kind,priority,first,last,created,updated) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (system, f["title"][:200], f["summary"], f["kind"], f["priority"],
+                     f["first"], f["first"], now, now)).lastrowid
+            for iid, fields in updates:
+                cols = {k: v for k, v in fields.items() if k in self.INCIDENT_FIELDS and v is not None}
+                if cols:
+                    self._db.execute(
+                        f"UPDATE incidents SET {','.join(f'{k}=?' for k in cols)}, updated=? WHERE id=?",
+                        (*cols.values(), now, iid))
+            for ref, cids in links:
+                iid = ids.get(ref) if isinstance(ref, str) else ref
+                if iid is None or not self._db.execute("SELECT 1 FROM incidents WHERE id=?", (iid,)).fetchone():
+                    continue
+                for cid in cids:
+                    if self._db.execute("SELECT 1 FROM calls WHERE id=?", (cid,)).fetchone():
+                        self._db.execute("INSERT OR IGNORE INTO incident_calls VALUES(?,?)", (iid, cid))
+                self._db.execute(
+                    """UPDATE incidents SET
+                         first=COALESCE((SELECT MIN(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
+                                         WHERE ic.incident_id=incidents.id), first),
+                         last=COALESCE((SELECT MAX(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
+                                        WHERE ic.incident_id=incidents.id), last),
+                         updated=? WHERE id=?""", (now, iid))
+            for r in summaries:
+                if not self._db.execute("SELECT 1 FROM calls WHERE id=?", (r["call_id"],)).fetchone():
+                    continue
+                self._db.execute(
+                    """INSERT INTO call_summaries(call_id,status,summary,detail,model,created)
+                       VALUES(?,?,?,?,?,?) ON CONFLICT(call_id) DO UPDATE SET status=excluded.status,
+                       summary=excluded.summary, detail=excluded.detail, model=excluded.model,
+                       created=excluded.created""",
+                    (r["call_id"], r["status"], (r.get("summary") or "")[:500],
+                     (r.get("detail") or "")[:500], model, now))
 
     def unlink_call(self, incident_id: int, call_id: int) -> bool:
         with self._lock, self._db:

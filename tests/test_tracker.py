@@ -343,7 +343,7 @@ def test_save_learned_as_system_and_alert(tmp_path, monkeypatch):
             asyncio.run(t2(run2, run2.candidates[0], run2.dongles[0]))
             assert len(sent) == 1
     finally:
-        monkeypatch.delenv("SQUELCH_CONFIG_DIR")
-        monkeypatch.delenv("OP25_URL")
+        # Back to the test run's own config dir (conftest), never the repo's config/.
+        monkeypatch.undo()
         importlib.reload(paths)
         importlib.reload(main)

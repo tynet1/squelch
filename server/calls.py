@@ -321,8 +321,9 @@ def _csv_text(rows: list[dict]) -> str:
     w = csv.DictWriter(buf, CSV_COLUMNS, lineterminator="\r\n")
     w.writeheader()
     for r in rows:
-        # A leading = + - @ would make a spreadsheet run the cell as a formula.
-        w.writerow({k: ("'" + v if isinstance(v, str) and v[:1] and v[0] in "=+-@" else v)
+        # A leading = + - @ (or a tab or CR before one) would make a
+        # spreadsheet run the cell as a formula.
+        w.writerow({k: ("'" + v if isinstance(v, str) and v[:1] and v[0] in "=+-@\t\r" else v)
                     for k, v in r.items()})
     return buf.getvalue()
 
