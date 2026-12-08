@@ -49,7 +49,11 @@ STALL_TIMEOUT  = float(os.getenv("SQUELCH_STALL_TIMEOUT", "15"))
 # Minimum seconds between repeated auto-lockout commands for the same talkgroup.
 LOCKOUT_REPEAT = 3.0
 
-ws_clients: list[WebSocket] = []
+# Open WebSockets, each with its own outbox. A sender task per client drains
+# it, so one slow or stalled client (a sleeping iPad, a backed-up proxy) can
+# never hold up the status poll that drives lockouts, mute and alerts.
+WS_OUTBOX = 120          # about two minutes of status frames
+ws_clients: dict[WebSocket, asyncio.Queue] = {}
 
 # Where OP25's decoded voice comes from. op25.json points every channel's
 # "destination" at udp://127.0.0.1:23456 (SQUELCH_OP25_AUDIO_PORT); an http(s):// URL is also accepted.
@@ -146,16 +150,24 @@ def _active_locked() -> dict[int, str]:
     return store.locked_talkgroups(sys_id) if sys_id is not None else {}
 
 
+# The in-use system's locked talkgroups, kept in memory for the 1 s status
+# poll and auto-lockout: the poll refreshes it off the event loop each round,
+# so a long query on another thread (which holds the store lock) never stalls
+# audio, mute or alerts. Endpoints that change lockouts refresh it at once.
+_system_locked: frozenset[int] = frozenset()
+
+
+def _refresh_locked() -> None:
+    global _system_locked
+    _system_locked = frozenset(_active_locked())
+
+
 def _is_locked(tgid: int) -> bool:
-    if tg_lists.has("lockout", tgid):
-        return True
-    sys_id = _active_system_id()
-    tg = store.get_talkgroup(sys_id, int(tgid)) if sys_id is not None else None
-    return bool(tg and tg["lockout"])
+    return tg_lists.has("lockout", tgid) or int(tgid) in _system_locked
 
 
 def _lockout_count() -> int:
-    return tg_lists.count("lockout") + len(_active_locked())
+    return tg_lists.count("lockout") + len(_system_locked)
 
 
 def _lists_snapshot() -> dict:
@@ -194,15 +206,32 @@ def _status_payload(status: Optional[dict]) -> str:
 
 
 async def _broadcast(payload: str):
-    dead = []
-    for ws in list(ws_clients):
+    """Queue a message for every client; never waits on a client's socket.
+    A client whose outbox is full has stopped reading: drop it (its page
+    reconnects and gets the full state again)."""
+    for ws, outbox in list(ws_clients.items()):
         try:
-            await ws.send_text(payload)
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        if ws in ws_clients:
-            ws_clients.remove(ws)
+            outbox.put_nowait(payload)
+        except asyncio.QueueFull:
+            _drop_ws(ws)
+
+
+def _drop_ws(ws: WebSocket) -> None:
+    if ws_clients.pop(ws, None) is not None:
+        # Closing makes the client's receive loop end, which stops its sender.
+        asyncio.get_running_loop().create_task(_close_ws(ws))
+
+
+async def _close_ws(ws: WebSocket) -> None:
+    try:
+        await asyncio.wait_for(ws.close(code=1013), 5)
+    except Exception:
+        pass
+
+
+async def _ws_sender(ws: WebSocket, outbox: asyncio.Queue) -> None:
+    while True:
+        await ws.send_text(await outbox.get())
 
 
 notifier = alerts.Notifier(store)
@@ -303,6 +332,7 @@ watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status, try_fallback=_try_f
 async def lifespan(app: FastAPI):
     global _poll_now
     _poll_now = asyncio.Event()
+    await asyncio.to_thread(_refresh_locked)
     await analog.recover_after_crash()
     await learn.recover_after_crash()
     tasks = [
@@ -390,6 +420,7 @@ async def _poll_status():
             try:
                 muting = audio_hub.listeners and tg_lists.count("mute")
                 _poll_now.clear()
+                await asyncio.to_thread(_refresh_locked)
                 if (ws_clients or _lockout_count() or muting or call_log.enabled or learner.enabled
                         or (tg_lists.count("alert") and notifier.url)
                         or time.monotonic() - last_poll >= SIGNAL_SAMPLE_EVERY):
@@ -682,23 +713,32 @@ async def list_import(data: ListImport):
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
-    ws_clients.append(websocket)
+    outbox: asyncio.Queue = asyncio.Queue(maxsize=WS_OUTBOX)
+    # The current state goes first, ahead of anything broadcast meanwhile.
+    outbox.put_nowait(_lists_message())
+    ws_clients[websocket] = outbox
+    sender = asyncio.create_task(_ws_sender(websocket, outbox))
     try:
-        await websocket.send_text(_lists_message())
-        # Send current status immediately on connect
         async with httpx.AsyncClient() as client:
-            await websocket.send_text(_status_payload(await _get_status(client)))
-        await websocket.send_text(json.dumps(watchdog.snapshot()))
-        await websocket.send_text(json.dumps(learn.status()))
+            status = await _get_status(client)
+        for payload in (_status_payload(status), json.dumps(watchdog.snapshot()), json.dumps(learn.status())):
+            try:
+                outbox.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
 
         while True:
             # Keep socket open; client sends pings
             await websocket.receive_text()
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
-        if websocket in ws_clients:
-            ws_clients.remove(websocket)
+        ws_clients.pop(websocket, None)
+        sender.cancel()
+        try:
+            await sender
+        except BaseException:
+            pass
 
 
 # ── RadioReference account (official API, Premium required) ─────────────────
@@ -1376,6 +1416,7 @@ def _write_blacklist(saved_locked: Optional[list] = None) -> None:
     talkgroups plus Squelch's Lockout list. OP25 reads it at start and on
     "reload" (squelch_tk_p25), so a locked talkgroup can't slip through once
     after a restart, and unlocking one takes effect on the next reload."""
+    _refresh_locked()        # every lockout change comes through here
     if saved_locked is None:
         saved_locked = []
         sys_id = store.get_setting(ACTIVE_SYSTEM)
