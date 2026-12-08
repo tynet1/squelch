@@ -40,6 +40,9 @@ ExecStartPre=/bin/sh -c 'cd $SCRIPT_DIR && $SCRIPT_DIR/venv/bin/python -m server
 ExecStart=/usr/bin/python3 $OP25_APP/multi_rx.py -c \${SQUELCH_CONFIG_DIR}/op25.json -v 1
 Restart=on-failure
 RestartSec=5
+# A stop sends SIGTERM; a shell wrapper (or the JVM) then exits 143 (128+15).
+# That is a clean stop, not a failure.
+SuccessExitStatus=143
 StandardOutput=journal
 StandardError=journal
 
@@ -65,6 +68,9 @@ EnvironmentFile=-$SCRIPT_DIR/squelch.env
 ExecStart=$SCRIPT_DIR/venv/bin/uvicorn server.main:app --host \${SQUELCH_BIND} --port \${SQUELCH_PORT} --no-proxy-headers --timeout-graceful-shutdown 3
 Restart=on-failure
 RestartSec=5
+# A stop sends SIGTERM; a shell wrapper (or the JVM) then exits 143 (128+15).
+# That is a clean stop, not a failure.
+SuccessExitStatus=143
 StandardOutput=journal
 StandardError=journal
 
@@ -99,6 +105,8 @@ ExecStartPre=$SCRIPT_DIR/venv/bin/python -m server.sdrtrunk write
 ExecStart=$SDRTRUNK_DIR/app/bin/sdr-trunk
 Restart=on-failure
 RestartSec=10
+# The JVM exits 143 (128+SIGTERM) on a normal stop.
+SuccessExitStatus=143
 StandardOutput=journal
 StandardError=journal
 
