@@ -824,6 +824,22 @@ function openSheet() {
 }
 
 // ── Backup ──
+// LAN mode: "Sign out everywhere" (security.py makes a new LAN secret).
+fetch('/login/status').then(r => r.json()).then(st => {
+  if (st && st.lan_mode) $('lan-section').hidden = false;
+}).catch(() => {});
+$('lan-signout-all').addEventListener('click', async e => {
+  const btn = e.currentTarget;
+  if (btn.dataset.armed !== '1') {
+    btn.dataset.armed = '1';
+    btn.textContent = 'Tap again to sign everyone out';
+    setTimeout(() => { btn.dataset.armed = ''; btn.textContent = 'Sign out everywhere'; }, 3000);
+    return;
+  }
+  await fetch('/logout?all=1', { method: 'POST' }).catch(() => {});
+  location.reload();
+});
+
 const backupStatus = $('backup-status');
 
 async function loadBackupStatus() {

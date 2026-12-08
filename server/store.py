@@ -399,14 +399,20 @@ def migrate(db: sqlite3.Connection, path: Optional[Path] = None, migrations=None
         return current
     has_tables = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
     if path is not None and has_tables and path.exists():
+        # Always a fresh copy: update.sh's rollback restores this file, and one
+        # left from an earlier run (switching between main and sdrtrunk) would
+        # be older than the database it replaces. Migrations are transactional,
+        # so a failed one leaves the database as this copy has it anyway.
         backup = path.with_name(f"{path.name}.bak-v{current}")
-        if not backup.exists():
-            # sqlite's backup API gives a consistent copy even mid-write.
-            dest = sqlite3.connect(str(backup))
-            try:
-                db.backup(dest)
-            finally:
-                dest.close()
+        tmp = backup.with_name(backup.name + ".tmp")
+        tmp.unlink(missing_ok=True)
+        # sqlite's backup API gives a consistent copy even mid-write.
+        dest = sqlite3.connect(str(tmp))
+        try:
+            db.backup(dest)
+        finally:
+            dest.close()
+        tmp.replace(backup)
     for version, fn in pending:
         # isolation_level=None below, so BEGIN/COMMIT here are the real thing:
         # a failed migration leaves the database at the previous version.
