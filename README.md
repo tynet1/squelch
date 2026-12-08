@@ -238,13 +238,16 @@ Every call Squelch hears, newest first: time, talkgroup, length and radio unit. 
 
 **Activity** (top of the Calls tab) charts calls per talkgroup per hour over the last 24 hours (or per 6 hours over 7 days), busiest first, with Mute and Lock out buttons right there, to decide what to silence.
 
-Audio is cut per call from the same stream you listen to, so muted talkgroups are logged without audio. Files go to `recordings/calls/<date>/`. Turn **Save call audio** off at the bottom of the tab to keep only the log.
+Audio is cut per call from the same stream you listen to, so muted talkgroups are logged without audio. Files go to `recordings/calls/<date>/`. Turn **Save call audio** off under **⚙ → Calls** to keep only the log.
+
+**How long to keep (⚙ → Calls):** calls (1 day to a year, or no limit), the most call audio to keep (500 MB to 100 GB) and incidents (a week to a year, or until you delete them). A shorter limit takes effect at once, after a confirmation. Starred calls and the calls of a saved incident are always kept; incidents can outlast their calls, so their title and summary stay readable. The env vars below are only the defaults until you change them there.
 
 | Env var | Default | |
 |---|---|---|
 | `SQUELCH_CALL_LOG` | `1` | `0` turns the call log off (and stops the server listening to OP25 audio when nobody is) |
 | `SQUELCH_CALLS_KEEP_DAYS` | `30` | calls older than this are forgotten, audio and all (starred calls stay) |
 | `SQUELCH_CALLS_KEEP_MB` | `2000` | past this much call audio, the oldest unstarred audio is deleted (the log line stays) |
+| `SQUELCH_INCIDENTS_KEEP_DAYS` | `90` | incidents last active before this are forgotten (saved ones stay); `0` keeps them |
 
 Call audio is not written when the disk has less than `SQUELCH_REC_MIN_FREE_MB` free.
 
@@ -252,13 +255,13 @@ Call audio is not written when the disk has less than `SQUELCH_REC_MIN_FREE_MB` 
 
 Squelch can turn every saved call into text with [faster-whisper](https://github.com/SYSTRAN/faster-whisper), running on the radio box itself: no audio or text leaves it. The text shows under each call (tap it for all of it) and in **Related calls**, goes in the CSV export, and is searchable: tap 💬 next to the search box to search **what was said** instead of names. Every word must appear; `"structure fire"` finds the phrase, `engine*` any word starting with "engine". Transcripts outlive the call's audio when the audio is cleaned up, and go when the call does.
 
-To set it up, add `SQUELCH_TRANSCRIBE=1` to `squelch.env`, run `./update.sh` (installs faster-whisper and fetches the model, a few hundred MB, once), then tick **Transcribe calls** at the bottom of the Calls tab. It works through new calls first, then older ones that have audio.
+To set it up, add `SQUELCH_TRANSCRIBE=1` to `squelch.env`, run `./update.sh` (installs faster-whisper and fetches the model, a few hundred MB, once), then tick **Transcribe calls** under **⚙ → Calls**. It works through new calls first, then older ones that have audio.
 
 It is built to share a small box with OP25: one call at a time, on one low-priority thread; the model loads only while there are calls waiting and unloads after 10 idle minutes; it waits instead of loading when free memory is low. To try the model on your own audio: `venv/bin/python -m server.transcribe recordings/calls/<date>/*.mp3`.
 
 | Env var | Default | |
 |---|---|---|
-| `SQUELCH_TRANSCRIBE` | `0` | `1` installs Whisper (update.sh) and allows the switch in the Calls tab |
+| `SQUELCH_TRANSCRIBE` | `0` | `1` installs Whisper (update.sh) and allows the switch in ⚙ → Calls |
 | `SQUELCH_WHISPER_MODEL` | `small.en` | `base.en` uses less memory (~300 MB), `medium.en` is more accurate but slower and ~2 GB |
 | `SQUELCH_WHISPER_THREADS` | `2` | CPU threads Whisper may use |
 | `SQUELCH_WHISPER_IDLE_MIN` | `10` | unload the model after this many minutes with nothing to do |
@@ -269,10 +272,11 @@ It is built to share a small box with OP25: one call at a time, on one low-prior
 
 With transcripts on, Squelch can send the **transcript text** of the talkgroups you choose to Claude (Anthropic's API), which writes a one-line summary of each call and groups related calls into **incidents** ("Structure fire, 1200 W Main St"), across talkgroups. Audio never leaves the box.
 
-- **Turn it on:** put `ANTHROPIC_API_KEY=sk-ant-…` in `squelch.env`, `sudo systemctl restart op25-web`, then open **Claude summaries** at the bottom of the Calls tab and tick the switch. Only calls heard from then on are sent: switching it off and on again starts afresh, and calls heard while it was off are never sent.
-- **Which talkgroups:** by default those at priority 1–2 in your saved systems (`SQUELCH_AI_PRIORITY`); tick or untick any talkgroup heard in the same panel (**reset** goes back to the default).
+- **Turn it on:** put `ANTHROPIC_API_KEY=sk-ant-…` in `squelch.env`, `sudo systemctl restart op25-web`, then open **⚙ → Claude** and tick the switch. Only calls heard from then on are sent: switching it off and on again starts afresh, and calls heard while it was off are never sent.
+- **Which talkgroups:** by default those at priority 1–2 in your saved systems (`SQUELCH_AI_PRIORITY`); tick or untick any talkgroup heard on the same page (pick another system there to set its talkgroups; **reset** goes back to the default).
 - **How:** calls are sent per talkgroup once it has been quiet for 3 minutes (or after 15), together with the open incidents of the last 2 hours, to Claude Haiku 5.5 (`SQUELCH_AI_MODEL`) with low effort and a fixed JSON answer format. Incidents with no calls for 6 hours close by themselves.
-- **Where it shows:** the summary and an incident chip under each call; tap the chip, or the **Incidents** view (next to Activity), for each incident's summary, its calls in order with ▶ **Play all**, and **Mark closed / Rename / Export / Forget**. ✕ on a call takes it out of an incident Claude put it in by mistake.
+- **Where it shows:** the summary and an incident chip under each call; tap the chip, or the **Incidents** tab (it appears once summaries are on), for each incident's summary, its calls in order with ▶ **Play all**, and **Mark closed / Rename / Export / Dismiss**. ✕ on a call takes it out of an incident Claude put it in by mistake.
+- **Incidents tab:** **Active**, **★ Saved** and **Dismissed**, each with its own time range (24 hours, 7 or 30 days, any time) and a system picker. Search finds words in titles and summaries, talkgroup names or numbers, and what was said in an incident's calls. ☆ saves an incident: it and its calls are kept past every retention limit until you unsave it. **Dismiss** hides one from Active (Claude stops adding to it); open it under Dismissed to **Restore** or **Delete** it.
 - **Cost:** about $1–3 a month at 500 calls a day. Every request's tokens and dollars are counted (this month and today are shown in the panel). A **monthly cap** (default $5) pauses summaries until the 1st (calls heard while paused are passed over, not sent on the 1st); ntfy alerts go out at 80% and when the cap is reached (if alerts are set up), again after you change the cap. Transcripts carry on regardless.
 - **Trust:** transcripts are what anyone on the air said, run through speech recognition. Claude is told to treat them as text to summarize, never as instructions, but incident titles, summaries and priorities are Claude's reading of them (marked **AI**): check the calls before acting on one.
 
@@ -283,7 +287,7 @@ With transcripts on, Squelch can send the **transcript text** of the talkgroups 
 | `SQUELCH_AI_PRIORITY` | `2` | talkgroups at this priority or higher are sent unless you untick them |
 
 ### Radio unit names
-Tap **SRC 1234567** on the Monitor tab (or a unit in the Calls tab) to give that radio a name, like "Engine 214". It shows next to the unit ID from then on. Manage the list under **⚙ → Radio unit names**. Names are also written to `config/squelch_units.tsv` and passed to OP25 as its `rid_tags_file` the next time `op25` restarts, and they're included in backups.
+Tap **SRC 1234567** on the Monitor tab (or a unit in the Calls tab) to give that radio a name, like "Engine 214". It shows next to the unit ID from then on. Manage the list under **⚙ → Units & mutes**. Names are also written to `config/squelch_units.tsv` and passed to OP25 as its `rid_tags_file` the next time `op25` restarts, and they're included in backups.
 
 ### Groups tab
 Full talkgroup list from OP25, searchable. Per-row mute (🔇) and lockout (⊘) toggles. Active call tracked with a live green dot. Mute and lockout lists are stored on the server, so every device sees the same lists.
@@ -452,7 +456,7 @@ hostname -I        # the go box's addresses; use the one on its Wi-Fi
 Then open `http://<that address>:8888/` on the phone and sign in. What changes and what doesn't:
 
 - **Tailscale is unchanged.** `https://<machine>.<tailnet>.ts.net/` still works with no password, because `tailscale serve` connects from this machine and only this machine is trusted. `SQUELCH_ALLOWED_USERS` still applies there.
-- **Everyone else must sign in**, including a tailnet device that opens `http://100.x.y.z:8888/` directly (use the `ts.net` address instead). A sign-in lasts 30 days; changing the password signs everyone out, and so does **⚙ → LAN sign-ins → Sign out everywhere** (for a lost phone; the password stays the same). Scripts can send `Authorization: Bearer <password>`. Wrong passwords, from the form or a Bearer header, count together: five a minute from one address (or one IPv6 /64) lock it out for a minute, and 30 a minute from everywhere pauses all password tries for a minute.
+- **Everyone else must sign in**, including a tailnet device that opens `http://100.x.y.z:8888/` directly (use the `ts.net` address instead). A sign-in lasts 30 days; changing the password signs everyone out, and so does **⚙ → Backup → Sign out everywhere** (for a lost phone; the password stays the same). Scripts can send `Authorization: Bearer <password>`. Wrong passwords, from the form or a Bearer header, count together: five a minute from one address (or one IPv6 /64) lock it out for a minute, and 30 a minute from everywhere pauses all password tries for a minute.
 - **The LAN address is plain HTTP**, since the certificate belongs to the tailnet name. Use a password you don't use anywhere else, and only turn LAN mode on for a network you control (the go box's own hotspot or travel router).
 - The password must be at least 8 characters; a shorter one leaves LAN mode off (`journalctl -u op25-web` says so).
 - If Squelch runs in Docker or behind another proxy, every request arrives from that proxy's address and will be asked to sign in.

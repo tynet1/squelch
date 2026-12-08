@@ -12,8 +12,7 @@
     search: $('calls-search'), starred: $('calls-starred'), more: $('calls-more'),
     tg: $('calls-tg'), sort: $('calls-sort'), player: $('calls-player'), system: $('calls-system'),
     exportBox: $('calls-export'), exportZip: $('calls-export-zip'), exportCsv: $('calls-export-csv'),
-    saveAudio: $('calls-save-audio'), usage: $('calls-usage'),
-    said: $('calls-said'), transcribe: $('calls-transcribe'), transcribeNote: $('calls-transcribe-note'),
+    said: $('calls-said'),
   };
 
   let calls = [];               // in the chosen sort order
@@ -154,46 +153,19 @@
     load();
   }
 
+  // 💬 (search what was said) shows once there are transcripts or they are on.
   async function loadTranscribe() {
     let s;
     try { s = await api('GET', '/api/transcripts'); } catch (_) { return; }
-    el.transcribe.checked = s.enabled;
-    el.transcribe.disabled = !s.allowed || !s.installed;
     el.said.hidden = !(s.enabled || s.done);
     if (el.said.hidden && saidMode) { saidMode = false; applySaidMode(); }
-    let note;
-    if (!s.allowed) note = 'Off on this box. To use it, add SQUELCH_TRANSCRIBE=1 to squelch.env and run ./update.sh.';
-    else if (!s.installed) note = 'Whisper (faster-whisper) isn’t installed yet: run ./update.sh.';
-    else {
-      const bits = [`Whisper ${s.model}, on this box; nothing leaves it.`,
-                    `${s.done.toLocaleString()} transcribed`];
-      if (s.waiting) bits.push(`${s.waiting.toLocaleString()} waiting`);
-      if (s.errors) bits.push(`${s.errors} failed`);
-      if (s.speed) bits.push(`last call took ${s.last_took}s (${s.speed}× real time)`);
-      if (s.waiting_for_memory) bits.push('paused: the box is short of memory');
-      if (s.last_error) bits.push(`last problem: ${s.last_error}`);
-      note = bits.join(' · ') + '.';
-    }
-    el.transcribeNote.textContent = note;
   }
+  window.onTranscribeChanged = loadTranscribe;
 
   function applySaidMode() {
     el.said.classList.toggle('active', saidMode);
     el.said.setAttribute('aria-pressed', String(saidMode));
     el.search.placeholder = saidMode ? 'Search what was said… ("a phrase", engine*)' : 'Search name, TGID or unit…';
-  }
-
-  async function loadSettings() {
-    loadTranscribe();
-    loadAi();
-    try {
-      const s = await api('GET', '/api/calls/settings');
-      el.saveAudio.checked = s.save_audio;
-      el.saveAudio.disabled = !s.enabled;
-      el.usage.textContent = s.enabled
-        ? `Call audio uses ${s.audio_mb} MB of ${s.keep_mb} MB. Calls are kept ${s.keep_days} days; starred calls are kept until you delete them.`
-        : 'The call log is turned off on the server (SQUELCH_CALL_LOG=0).';
-    } catch (_) {}
   }
 
   const fmtTime = t => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -322,7 +294,7 @@
   }
 
   function render() {
-    if (typeof view !== 'undefined' && view === 'incidents') renderIncidents();
+    window.onCallPlayback?.();
     el.starred.classList.toggle('active', starredOnly);
     el.starred.setAttribute('aria-pressed', String(starredOnly));
     el.tg.classList.toggle('active', !!tgFilter);
@@ -378,15 +350,14 @@
   // Claude summarized some calls (WebSocket, from app.js).
   window.onSummaries = m => {
     let hit = false;
-    for (const list of [calls, related?.calls || [], incident.calls || []]) {
+    for (const list of [calls, related?.calls || []]) {
       for (const c of list) {
         const s = m.calls?.[c.id];
         if (s) { c.summary = s.summary || null; c.incidents = s.incidents || []; hit = true; }
       }
     }
-    if (!el.page.classList.contains('active')) return;
-    if (view === 'incidents') loadIncidents();
-    else if (hit) render();
+    window.onIncidentsChanged?.();
+    if (hit && el.page.classList.contains('active')) render();
   };
 
   // A call was just logged (WebSocket, from app.js).
@@ -438,6 +409,13 @@
     window.setNowPlaying?.(c.tag || `TG ${c.tgid}`, `Replay · ${fmtDay(c.started)} ${fmtTime(c.started)}`);
     render();
   }
+
+  // The Incidents page plays calls through this same player.
+  window.callsPlayer = {
+    play: (c, queue = []) => { if (quickReplay) { quickReplay.resumeLive = false; finishQuickReplay(); } play(c, queue); },
+    stop: () => { stopPlayback(); render(); },
+    playingId: () => playingId,
+  };
 
   // ── Instant replay (the ⟲ button on Monitor) ──
   // Plays the most recent saved call, like a scanner's replay key. If live
@@ -500,7 +478,7 @@
     const stopQuick = () => { if (quickReplay) { quickReplay.resumeLive = false; finishQuickReplay(); } };
     if (act === 'play') { stopQuick(); return play(c, listQueue(c)); }
     if (act === 'related') return openRelated(c.id);
-    if (act === 'incident') return openIncident(Number(btn.dataset.inc));
+    if (act === 'incident') return window.openIncident?.(Number(btn.dataset.inc));
     if (act === 'text') {
       if (openTexts.has(c.id)) openTexts.delete(c.id); else openTexts.add(c.id);
       return render();
@@ -547,8 +525,7 @@
     // A talkgroup number means something else on another system.
     tgFilter = null;
     loadTalkgroups();
-    if (view === 'activity') loadActivity(); else if (view === 'incidents') loadIncidents(); else load();
-    if (ai.box.open) loadAiTalkgroups();
+    if (view === 'activity') loadActivity(); else load();
   });
   el.sort.addEventListener('change', () => {
     sort = el.sort.value;
@@ -574,25 +551,6 @@
     if (el.search.value.trim()) load(); else render();
     el.search.focus();
   });
-  el.transcribe.addEventListener('change', async () => {
-    try {
-      await api('PUT', '/api/transcripts', { enabled: el.transcribe.checked });
-    } catch (e) {
-      el.transcribe.checked = !el.transcribe.checked;
-      el.transcribeNote.textContent = e.message;
-      return;
-    }
-    loadTranscribe();
-  });
-  el.saveAudio.addEventListener('change', async () => {
-    try {
-      await api('PUT', '/api/calls/settings', { save_audio: el.saveAudio.checked });
-    } catch (e) {
-      el.saveAudio.checked = !el.saveAudio.checked;
-    }
-    loadSettings();
-  });
-
   // ── Activity: calls per talkgroup per hour, to decide what to mute ──
   const act = { box: $('calls-activity'), log: $('calls-log'), list: $('activity-list'), meta: $('activity-meta') };
   let view = 'log';
@@ -658,210 +616,13 @@
     setTimeout(loadActivity, 300);
   });
 
-  // ── Incidents view: what the calls were about, from Claude ──
-  const inc = { box: $('calls-incidents'), list: $('incidents-list'), meta: $('incidents-meta'),
-                tab: $('calls-incidents-tab') };
-  let incidents = [];
-  let incHours = 24;
-  const incident = { open: null, calls: null };     // the expanded one
-
-  async function loadIncidents() {
-    const p = new URLSearchParams({ hours: incHours });
-    if (systemFilter) p.set('system', systemFilter); else p.set('system', '');
-    try { incidents = await api('GET', `/api/incidents?${p}`); } catch (e) { inc.meta.textContent = e.message; return; }
-    if (incident.open) await loadIncidentCalls(incident.open, false);
-    renderIncidents();
-  }
-
-  async function loadIncidentCalls(id, draw = true) {
-    try { incident.calls = (await api('GET', `/api/incidents/${id}`)).calls; } catch (_) { incident.calls = []; }
-    if (draw) renderIncidents();
-  }
-
-  async function openIncident(id) {
-    incident.open = id;
-    incident.calls = null;
-    if (view !== 'incidents') showView('incidents'); else renderIncidents();
-    await loadIncidentCalls(id);
-    // Not in the list's time range or system: show it anyway.
-    if (!incidents.some(i => i.id === id)) {
-      try { incidents.unshift(await api('GET', `/api/incidents/${id}`)); } catch (_) {}
-      renderIncidents();
-    }
-    inc.list.querySelector(`[data-iid="${id}"]`)?.scrollIntoView({ block: 'nearest' });
-  }
-
-  function span(i) {
-    const a = fmtClock(i.first), b = fmtClock(i.last);
-    return `${fmtShortDay(i.first)} ${a}${a !== b ? '–' + b : ''}`;
-  }
-
-  function renderIncidents() {
-    const open = incidents.filter(i => i.status === 'open').length;
-    inc.meta.textContent = incidents.length
-      ? `${incidents.length} INCIDENT${incidents.length === 1 ? '' : 'S'} · ${open} OPEN` : '';
-    if (!incidents.length) {
-      inc.list.innerHTML = `<li class="call-item-empty">No incidents ${incHours > 24 ? 'this week' : 'in the last 24 hours'}. Turn on Claude summaries at the bottom of this tab; incidents appear as calls come in.</li>`;
-      return;
-    }
-    inc.list.innerHTML = incidents.map(i => {
-      const isOpen = incident.open === i.id;
-      const bits = [span(i), `${i.calls} call${i.calls === 1 ? '' : 's'}`, (i.talkgroups || []).join(', ')]
-        .filter(Boolean).join(' · ');
-      let detail = '';
-      if (isOpen) {
-        const list = incident.calls;
-        const rows = !list ? '<li class="rel-empty">Loading…</li>' : list.map(c => `
-          <li class="inc-call" data-cid="${c.id}">
-            <span class="rel-time">${fmtTime(c.started)}</span>
-            <span class="rel-info"><span class="rel-name">${esc(c.tag || `TG ${c.tgid}`)}</span>
-              ${c.summary ? `<span class="rel-text">${esc(c.summary)}</span>` : ''}
-              ${c.transcript ? `<span class="rel-bits">“${esc(c.transcript)}”</span>` : ''}</span>
-            ${playBtn(c).replace('data-act="play"', 'data-act="inc-play"')}
-            <button class="tg-action-btn" data-act="inc-drop" title="Not part of this incident" aria-label="Remove from incident">✕</button>
-          </li>`).join('');
-        const playable = (list || []).filter(c => c.file).length;
-        detail = `<ul class="inc-calls">${rows}</ul>
-          <div class="inc-actions">
-            <button class="calls-view" data-act="inc-playall" ${playable ? '' : 'disabled'}>▶ Play all ${playable}</button>
-            <button class="calls-view" data-act="inc-status">${i.status === 'open' ? 'Mark closed' : 'Reopen'}</button>
-            <button class="calls-view" data-act="inc-rename">Rename</button>
-            <a class="calls-view" href="/api/calls/export?ids=${(list || []).map(c => c.id).join(',')}&format=zip" download>Export</a>
-            <button class="calls-view" data-act="inc-delete">Forget</button>
-          </div>`;
-      }
-      return `<li class="tg-item inc-item ${i.status === 'closed' ? 'is-closed' : ''}" data-iid="${i.id}">
-        <div class="inc-head">
-          <span class="inc-icon">${KIND_ICON[i.kind] || '📍'}</span>
-          <span class="inc-main">
-            <button class="inc-title" data-act="inc-toggle" aria-expanded="${isOpen}">${esc(i.title)}</button>
-            <span class="inc-badge inc-ai" title="Written by Claude from speech-to-text of radio traffic: anyone on the air can say anything, so check the calls">AI</span>
-            ${i.priority !== 'normal' ? `<span class="inc-badge p-${esc(i.priority)}">${esc(i.priority)}</span>` : ''}
-            ${i.status === 'closed' ? '<span class="inc-badge">closed</span>' : ''}
-            <div class="inc-bits">${esc(bits)}</div>
-          </span>
-        </div>
-        ${i.summary ? `<div class="inc-summary">${esc(i.summary)}</div>` : ''}
-        ${detail}
-      </li>`;
-    }).join('');
-  }
-
-  inc.list.addEventListener('click', async e => {
-    const btn = e.target.closest('[data-act]');
-    const item = e.target.closest('.inc-item');
-    if (!btn || !item) return;
-    const id = Number(item.dataset.iid);
-    const i = incidents.find(x => x.id === id);
-    const act = btn.dataset.act;
-    const list = incident.calls || [];
-    if (act === 'inc-toggle') {
-      if (incident.open === id) { incident.open = null; incident.calls = null; return renderIncidents(); }
-      return openIncident(id);
-    }
-    if (act === 'inc-play') {
-      const c = list.find(x => x.id === Number(btn.closest('.inc-call').dataset.cid));
-      return c && play(c, list.slice(list.indexOf(c) + 1));
-    }
-    if (act === 'inc-playall') { const [first, ...rest] = list.filter(c => c.file); return first && play(first, rest); }
-    try {
-      if (act === 'inc-drop') {
-        const cid = Number(btn.closest('.inc-call').dataset.cid);
-        await api('DELETE', `/api/incidents/${id}/calls/${cid}`);
-      } else if (act === 'inc-status') {
-        await api('PATCH', `/api/incidents/${id}`, { status: i.status === 'open' ? 'closed' : 'open' });
-      } else if (act === 'inc-rename') {
-        const title = window.prompt('Incident name', i.title);
-        if (!title || !title.trim()) return;
-        await api('PATCH', `/api/incidents/${id}`, { title: title.trim() });
-      } else if (act === 'inc-delete') {
-        await api('DELETE', `/api/incidents/${id}`);
-        incident.open = null; incident.calls = null;
-      } else return;
-    } catch (err) { inc.meta.textContent = err.message; return; }
-    loadIncidents();
-  });
-
-  document.querySelectorAll('#incidents-range .calls-view').forEach(b => b.addEventListener('click', () => {
-    incHours = Number(b.dataset.hours);
-    document.querySelectorAll('#incidents-range .calls-view').forEach(x => x.classList.toggle('active', x === b));
-    loadIncidents();
-  }));
-
-  // ── Claude settings (bottom of the tab) ──
-  const ai = { box: $('calls-ai'), on: $('calls-ai-on'), note: $('calls-ai-note'), state: $('calls-ai-state'),
-               cap: $('calls-ai-cap'), tgs: $('calls-ai-tgs') };
-  const money = v => `$${v < 0.01 && v > 0 ? v.toFixed(4) : v.toFixed(2)}`;
-
-  async function loadAi() {
-    let s;
-    try { s = await api('GET', '/api/ai'); } catch (_) { return; }
-    ai.on.checked = s.enabled;
-    ai.on.disabled = !s.key_set;
-    if (document.activeElement !== ai.cap) ai.cap.value = s.cap_usd;
-    inc.tab.hidden = !(s.enabled || s.month_requests);
-    ai.state.textContent = !s.key_set ? '· no API key' : s.enabled
-      ? `· on, ${money(s.month_usd)} of ${money(s.cap_usd)} this month` : '· off';
-    let note;
-    if (!s.key_set) note = 'Add ANTHROPIC_API_KEY=… to squelch.env and restart op25-web (sudo systemctl restart op25-web). The key stays on the box.';
-    else {
-      const bits = [`${s.model}: only transcript text of the talkgroups ticked below goes to Anthropic, never audio.`,
-                    `This month ${money(s.month_usd)} (${s.month_requests} request${s.month_requests === 1 ? '' : 's'}), today ${money(s.today_usd)}.`];
-      if (s.paused === 'cap') bits.push('Paused: the monthly cap is reached. It starts again on the 1st, or raise the cap.');
-      if (s.paused === 'error' || s.last_error) bits.push(`Last problem: ${s.last_error}`);
-      note = bits.join(' ');
-    }
-    ai.note.textContent = note;
-    if (ai.box.open) loadAiTalkgroups();
-  }
-
-  async function loadAiTalkgroups() {
-    let rows;
-    const p = new URLSearchParams({ system: systemFilter || '' });
-    try { rows = await api('GET', `/api/ai/talkgroups?${p}`); } catch (_) { return; }
-    if (!rows.length) { ai.tgs.innerHTML = '<li class="config-hint">No talkgroups heard yet.</li>'; return; }
-    ai.tgs.innerHTML = rows.map(t => `<li data-sys="${esc(t.system)}" data-tgid="${t.tgid}">
-        <input type="checkbox" ${t.send ? 'checked' : ''} aria-label="Send ${esc(t.tag || t.tgid)}" />
-        <span>${esc(t.tag || `TG ${t.tgid}`)} <span class="tg-def">TG ${t.tgid} · ${t.calls} call${t.calls === 1 ? '' : 's'}${t.default ? ' · priority' : ''}</span></span>
-        ${t.chosen !== null && t.chosen !== undefined ? '<button data-reset title="Back to the default (priority talkgroups)">reset</button>' : ''}
-      </li>`).join('');
-  }
-
-  ai.box.addEventListener('toggle', () => { if (ai.box.open) loadAiTalkgroups(); });
-  ai.tgs.addEventListener('change', async e => {
-    const li = e.target.closest('li');
-    if (!li) return;
-    try {
-      await api('PUT', '/api/ai/talkgroups', { system: li.dataset.sys, tgid: Number(li.dataset.tgid), send: e.target.checked });
-    } catch (_) { e.target.checked = !e.target.checked; }
-    loadAiTalkgroups();
-  });
-  ai.tgs.addEventListener('click', async e => {
-    if (!e.target.closest('[data-reset]')) return;
-    const li = e.target.closest('li');
-    await api('PUT', '/api/ai/talkgroups', { system: li.dataset.sys, tgid: Number(li.dataset.tgid), send: null }).catch(() => {});
-    loadAiTalkgroups();
-  });
-  ai.on.addEventListener('change', async () => {
-    try { await api('PUT', '/api/ai', { enabled: ai.on.checked }); }
-    catch (e) { ai.on.checked = !ai.on.checked; ai.note.textContent = e.message; return; }
-    loadAi();
-  });
-  ai.cap.addEventListener('change', async () => {
-    const v = Number(ai.cap.value);
-    try { await api('PUT', '/api/ai', { cap_usd: v }); } catch (e) { ai.note.textContent = e.message; }
-    loadAi();
-  });
-
   function showView(v) {
     view = v;
     document.querySelectorAll('#page-calls .calls-views:not(.calls-range) .calls-view')
       .forEach(b => b.classList.toggle('active', b.dataset.view === v));
     act.box.hidden = v !== 'activity';
     act.log.hidden = v !== 'log';
-    inc.box.hidden = v !== 'incidents';
     if (v === 'activity') loadActivity();
-    else if (v === 'incidents') loadIncidents();
     else { load(); loadTalkgroups(); }
   }
 
@@ -882,7 +643,7 @@
   // ── Tab lifecycle ──
   document.querySelectorAll('.nav-tab').forEach(tab => {
     tab.addEventListener('click', () => {
-      if (tab.dataset.page === 'calls') { openCalls(); loadSettings(); }
+      if (tab.dataset.page === 'calls') { openCalls(); loadTranscribe(); }
     });
   });
 })();
