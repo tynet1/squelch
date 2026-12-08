@@ -84,7 +84,10 @@ def test_broadcast_never_waits_for_a_stalled_client(monkeypatch, tmp_path):
             await main._broadcast(f"frame {i}")
         assert time.monotonic() - start < 0.5
         assert ws not in main.ws_clients        # dropped once its outbox filled
-        await asyncio.sleep(0)
+        for _ in range(50):                     # the close runs as its own task
+            if ws.closed:
+                break
+            await asyncio.sleep(0.01)
         assert ws.closed
         sender.cancel()
 
