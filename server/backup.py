@@ -8,6 +8,12 @@ Settings backup: everything you set up, in one JSON file.
   analog.json  analog presets and receiver settings
   sdr.json     dongle setup
 
+The call log (calls, transcripts, Claude summaries and incidents) is too big
+for this file. The daily run also copies the whole database to
+$SQUELCH_DATA_DIR/backups/squelch-db-<date>.sqlite (SQUELCH_DB_BACKUP_KEEP of
+them, default 2). To bring one back: stop op25-web, copy it over squelch.db,
+start op25-web.
+
 Left out on purpose: rr_account.json (your RadioReference password; sign in
 again after a restore), the LAN secret, recordings, and trunk.tsv/op25.json
 (rebuilt from the database and sdr.json).
@@ -35,7 +41,16 @@ log = logging.getLogger("squelch.backup")
 FORMAT = 1
 # Parents before children, so inserts satisfy the foreign keys.
 TABLES = ("systems", "sites", "site_freqs", "talkgroups", "channels", "settings", "units",
-          "learned_systems", "learned_sites", "learned_talkgroups", "learned_units", "learn_candidates")
+          "learned_systems", "learned_sites", "learned_talkgroups", "learned_units", "learn_candidates",
+          "ai_talkgroups")
+# Added after the first backups were made: a backup without them leaves the
+# current rows alone rather than emptying the table.
+LATER_TABLES = {"ai_talkgroups"}
+# Settings that describe this box's running state rather than your setup:
+# a restore keeps their current values. Bringing back an old "ai_since"
+# would send every call since then to Claude; the cap and switches are
+# whatever you set last.
+KEEP_SETTINGS = ("ai_", "transcribe")
 MAX_BYTES = 20 * 1024 * 1024
 
 BACKUP_DIR = DATA_DIR / "backups"
@@ -44,6 +59,10 @@ try:
 except ValueError:
     KEEP = 14
 NIGHTLY_EVERY = 24 * 3600
+try:
+    DB_KEEP = max(0, int(os.getenv("SQUELCH_DB_BACKUP_KEEP", "2")))
+except ValueError:
+    DB_KEEP = 2
 
 
 class BackupError(ValueError):
@@ -120,9 +139,12 @@ def restore(store, data: dict, files: Optional[dict[str, Path]] = None) -> dict:
         try:
             db.execute("BEGIN")
             try:
-                for t in reversed(TABLES):
+                kept = [(r["key"], r["value"]) for r in db.execute("SELECT key, value FROM settings")
+                        if r["key"].startswith(KEEP_SETTINGS)]
+                tables = [t for t in TABLES if t not in LATER_TABLES or t in data["tables"]]
+                for t in reversed(tables):
                     db.execute(f"DELETE FROM {t}")
-                for t in TABLES:
+                for t in tables:
                     cols = {r[1] for r in db.execute(f"PRAGMA table_info({t})")}
                     n = 0
                     for row in data["tables"].get(t, []):
@@ -136,6 +158,8 @@ def restore(store, data: dict, files: Optional[dict[str, Path]] = None) -> dict:
                         db.execute(f"INSERT INTO {t}({names}) VALUES({marks})", tuple(keep.values()))
                         n += 1
                     counts[t] = n
+                db.execute("DELETE FROM settings WHERE key LIKE 'ai\\_%' ESCAPE '\\' OR key='transcribe'")
+                db.executemany("INSERT INTO settings(key, value) VALUES(?, ?)", kept)
                 db.execute("COMMIT")
             except Exception as e:
                 db.execute("ROLLBACK")
@@ -195,6 +219,39 @@ def backup_due(directory: Path = None, now: float = None) -> bool:
         return True
 
 
+def list_db_snapshots(directory: Path = None) -> list[Path]:
+    directory = BACKUP_DIR if directory is None else directory
+    return sorted(directory.glob("squelch-db-*.sqlite"), reverse=True)
+
+
+def snapshot_db(store, directory: Path = None, keep: int = None) -> Optional[Path]:
+    """A consistent copy of the whole database (VACUUM INTO), made on a
+    connection of its own: in WAL mode it reads alongside the server's
+    writes without holding the store lock."""
+    import sqlite3
+    directory = BACKUP_DIR if directory is None else directory
+    keep = DB_KEEP if keep is None else keep
+    if keep <= 0:
+        return None
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"squelch-db-{datetime.now():%Y%m%d-%H%M%S}.sqlite"
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    src = sqlite3.connect(f"file:{store.path}?mode=ro", uri=True, timeout=30)
+    try:
+        src.execute("VACUUM INTO ?", (str(tmp),))
+    finally:
+        src.close()
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    for old in list_db_snapshots(directory)[keep:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return path
+
+
 async def daily_loop(store, check_every: float = 3600) -> None:
     """Keep a copy no older than a day. Checked hourly rather than at a fixed
     time, so a go box that is off at night still gets one."""
@@ -203,6 +260,9 @@ async def daily_loop(store, check_every: float = 3600) -> None:
             if backup_due():
                 path = await asyncio.to_thread(write_backup, store)
                 log.info("backup: wrote %s", path)
+                snap = await asyncio.to_thread(snapshot_db, store)
+                if snap:
+                    log.info("backup: copied the database to %s", snap)
         except Exception as e:      # never take the server down over a backup
             log.warning("backup: automatic copy failed: %s", e)
         await asyncio.sleep(check_every)

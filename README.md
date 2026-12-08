@@ -94,7 +94,7 @@ Squelch's OP25s and web server listen on localhost ports. If another program on 
 
 Learn mode checks its port before a run and refuses to start if it's taken. A candidate whose check couldn't start OP25 is marked "not checked (OP25 error)" with the reason, not "not P25", and a run whose first three checks all fail to start stops with the reason.
 
-If an update adds a database change, the first start copies `config/squelch.db` to `config/squelch.db.bak-v<N>` before changing it. To go back to an older version after that, restore that copy too.
+If an update adds a database change, the first start copies `config/squelch.db` to `config/squelch.db.bak-v<N>` before changing it. To go back to an older version after that, restore that copy too (with op25-web stopped, deleting `squelch.db-wal` and `squelch.db-shm` first).
 
 ---
 
@@ -247,11 +247,12 @@ It is built to share a small box with OP25: one call at a time, on one low-prior
 
 With transcripts on, Squelch can send the **transcript text** of the talkgroups you choose to Claude (Anthropic's API), which writes a one-line summary of each call and groups related calls into **incidents** ("Structure fire, 1200 W Main St"), across talkgroups. Audio never leaves the box.
 
-- **Turn it on:** put `ANTHROPIC_API_KEY=sk-ant-…` in `squelch.env`, `sudo systemctl restart op25-web`, then open **Claude summaries** at the bottom of the Calls tab and tick the switch. Only calls heard from then on are sent.
+- **Turn it on:** put `ANTHROPIC_API_KEY=sk-ant-…` in `squelch.env`, `sudo systemctl restart op25-web`, then open **Claude summaries** at the bottom of the Calls tab and tick the switch. Only calls heard from then on are sent: switching it off and on again starts afresh, and calls heard while it was off are never sent.
 - **Which talkgroups:** by default those at priority 1–2 in your saved systems (`SQUELCH_AI_PRIORITY`); tick or untick any talkgroup heard in the same panel (**reset** goes back to the default).
 - **How:** calls are sent per talkgroup once it has been quiet for 3 minutes (or after 15), together with the open incidents of the last 2 hours, to Claude Haiku 5.5 (`SQUELCH_AI_MODEL`) with low effort and a fixed JSON answer format. Incidents with no calls for 6 hours close by themselves.
 - **Where it shows:** the summary and an incident chip under each call; tap the chip, or the **Incidents** view (next to Activity), for each incident's summary, its calls in order with ▶ **Play all**, and **Mark closed / Rename / Export / Forget**. ✕ on a call takes it out of an incident Claude put it in by mistake.
-- **Cost:** about $1–3 a month at 500 calls a day. Every request's tokens and dollars are counted (this month and today are shown in the panel). A **monthly cap** (default $5) pauses summaries until the 1st; at 80% an ntfy alert goes out (if alerts are set up). Transcripts carry on regardless.
+- **Cost:** about $1–3 a month at 500 calls a day. Every request's tokens and dollars are counted (this month and today are shown in the panel). A **monthly cap** (default $5) pauses summaries until the 1st (calls heard while paused are passed over, not sent on the 1st); ntfy alerts go out at 80% and when the cap is reached (if alerts are set up), again after you change the cap. Transcripts carry on regardless.
+- **Trust:** transcripts are what anyone on the air said, run through speech recognition. Claude is told to treat them as text to summarize, never as instructions, but incident titles, summaries and priorities are Claude's reading of them (marked **AI**): check the calls before acting on one.
 
 | Env var | Default | |
 |---|---|---|
@@ -308,6 +309,8 @@ Live systemd status for `op25` and `op25-web` with restart buttons. Dependency c
 Your RadioReference password is **not** in the file; sign in again after restoring on a new box.
 
 Squelch also keeps an automatic copy at most a day old in `config/backups/` (checked hourly, so a box that is off at night still gets one). `SQUELCH_BACKUP_KEEP` (default `14`) sets how many it keeps. Copy that folder off the box now and then if the SD card is the only place your setup lives.
+
+The call log (calls, transcripts, Claude summaries and incidents) is too big for that file, so the same daily run also copies the whole database to `config/backups/squelch-db-<date>.sqlite` (`SQUELCH_DB_BACKUP_KEEP`, default `2`; `0` turns it off). To go back to one: `sudo systemctl stop op25-web`, copy it over `config/squelch.db` (and delete `squelch.db-wal` / `squelch.db-shm` if present), then start op25-web. A JSON **Restore** keeps your current Claude and transcript switches, cap and spending, and keeps your Claude talkgroup choices if the backup predates them.
 
 ---
 

@@ -1993,6 +1993,7 @@ select.ed-chip { -webkit-appearance: none; appearance: none; }
   padding: 0; text-align: left; cursor: pointer; }
 .inc-bits { font-size: 12px; color: var(--text-dim); }
 .inc-badge { font-size: 11px; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border); margin-left: 4px; }
+.inc-badge.inc-ai { color: var(--text-dim); letter-spacing: .04em; }
 .inc-summary { font-size: 13px; line-height: 1.4; }
 .inc-item.is-closed .inc-title { color: var(--text-dim); }
 .inc-actions { display: flex; gap: 8px; flex-wrap: wrap; }

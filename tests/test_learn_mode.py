@@ -146,8 +146,8 @@ def test_api(tmp_path, monkeypatch, svc):
             rows = c.get(f"/api/learn/runs/{st['last']['id']}/candidates").json()
             assert [r["freq_mhz"] for r in rows] == [851.0125]
     finally:
-        monkeypatch.delenv("SQUELCH_CONFIG_DIR")
-        monkeypatch.delenv("OP25_URL")
+        # Back to the test run's own config dir (conftest), never the repo's config/.
+        monkeypatch.undo()
         importlib.reload(paths)
         importlib.reload(main)
 
