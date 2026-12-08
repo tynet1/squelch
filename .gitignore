@@ -28,3 +28,5 @@ config/sdrtrunk.tmp
 sdrtrunk/
 # Learn mode sweep CSVs (SQUELCH_DATA_DIR/learn)
 config/learn/
+# Whisper model cache (call transcripts)
+config/whisper-models/

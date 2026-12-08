@@ -1172,7 +1172,8 @@ function learnedSitesHtml(sites) {
     const how = x.source === 'decoded'
       ? `decoded ${ago(x.last_verified || x.last_seen)}`
       : `announced by a neighbour ${ago(x.last_seen)}`;
-    return `<li><b>Site ${escHtml(x.rfss)}-${escHtml(x.site)}</b> · ${escHtml(cc)} · ${escHtml(how)}</li>`;
+    const nac = x.nac ? ` · NAC ${x.nac.toString(16).toUpperCase()}` : '';
+    return `<li><b>Site ${escHtml(x.rfss)}-${escHtml(x.site)}</b> · ${escHtml(cc)}${nac} · ${escHtml(how)}</li>`;
   }).join('');
   return `<details class="learned-sites"><summary>Heard over the air: ${sites.length} site${sites.length === 1 ? '' : 's'}</summary>
     <ul>${rows}</ul>

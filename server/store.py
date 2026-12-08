@@ -286,6 +286,17 @@ def _v9_transcripts(db: sqlite3.Connection) -> None:
         INSERT INTO calls_fts(rowid, text) VALUES (new.call_id, new.text); END""")
 
 
+def _v10_learned_site_nac(db: sqlite3.Connection) -> None:
+    """Each learned site keeps the NAC heard on its own control channel
+    (simulcast cells of one system often use different NACs). 0 = not known.
+    A system with only one decoded site can only have heard its NAC there."""
+    db.execute("ALTER TABLE learned_sites ADD COLUMN nac INTEGER NOT NULL DEFAULT 0")
+    db.execute("""UPDATE learned_sites SET nac = (SELECT l.nac FROM learned_systems l WHERE l.id = lsys_id)
+                  WHERE source = 'decoded' AND lsys_id IN (
+                      SELECT lsys_id FROM learned_sites WHERE source = 'decoded'
+                      GROUP BY lsys_id HAVING COUNT(*) = 1)""")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
@@ -296,6 +307,7 @@ MIGRATIONS = [
     (7, _v7_learned_rr),
     (8, _v8_editor),
     (9, _v9_transcripts),
+    (10, _v10_learned_site_nac),
 ]
 
 
@@ -349,6 +361,86 @@ SITE_FIELDS = ("site_number", "rfss", "nac", "description", "lat", "lon", "range
 ACTIVE_SITE = "active_site_id"
 
 
+class _Result:
+    """A finished query: every row already fetched, so nothing touches the
+    connection after the lock is released."""
+    __slots__ = ("_rows", "_i", "lastrowid", "rowcount", "description")
+
+    def __init__(self, cur: sqlite3.Cursor):
+        self._rows = cur.fetchall() if cur.description is not None else []
+        self._i = 0
+        self.lastrowid, self.rowcount, self.description = cur.lastrowid, cur.rowcount, cur.description
+
+    def fetchone(self):
+        if self._i >= len(self._rows):
+            return None
+        self._i += 1
+        return self._rows[self._i - 1]
+
+    def fetchall(self) -> list:
+        rows, self._i = self._rows[self._i:], len(self._rows)
+        return rows
+
+    def __iter__(self):
+        while (row := self.fetchone()) is not None:
+            yield row
+
+
+class LockedConnection:
+    """One sqlite3 connection shared by the event loop, asyncio.to_thread
+    workers and the transcriber thread. Python's sqlite3 connection is not
+    safe to use from two threads at once (it fails with "InterfaceError: bad
+    parameter or other API misuse"), so every statement runs, and is read to
+    the end, under one lock. `with conn:` holds the lock for the whole
+    transaction."""
+
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock):
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_lock", lock)
+
+    def execute(self, sql: str, params=()) -> _Result:
+        with self._lock:
+            return _Result(self._conn.execute(sql, params))
+
+    def executemany(self, sql: str, seq) -> _Result:
+        with self._lock:
+            return _Result(self._conn.executemany(sql, seq))
+
+    def commit(self):
+        with self._lock:
+            self._conn.commit()
+
+    def rollback(self):
+        with self._lock:
+            self._conn.rollback()
+
+    def close(self):
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self):
+        self._lock.acquire()
+        try:
+            self._conn.__enter__()
+        except BaseException:
+            self._lock.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            return self._conn.__exit__(*exc)
+        finally:
+            self._lock.release()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name, value):
+        with self._lock:
+            setattr(self._conn, name, value)
+
+
 class Store:
     def __init__(self, path: Path):
         self.path = path
@@ -364,6 +456,7 @@ class Store:
             self.schema_version = migrate(self._db, path)
         finally:
             self._db.isolation_level = level
+        self._db = LockedConnection(self._db, self._lock)
 
     # ── settings ──────────────────────────────────────────────────────────────
     def get_setting(self, key: str) -> Optional[str]:
@@ -752,7 +845,7 @@ class Store:
     def add_learned_site(self, system_id: int, learned_site_id: int) -> Optional[int]:
         """Copy a site heard over the air into the saved system."""
         row = self._db.execute(
-            """SELECT ls.*, l.nac FROM learned_sites ls JOIN learned_systems l ON l.id=ls.lsys_id
+            """SELECT ls.* FROM learned_sites ls JOIN learned_systems l ON l.id=ls.lsys_id
                WHERE ls.id=? AND l.system_id=?""", (learned_site_id, system_id)).fetchone()
         if not row or not row["cc_mhz"]:
             return None
@@ -1152,9 +1245,10 @@ class Store:
 
     def learned_site(self, lsys_id: int, rfss: int, site: int, cc_mhz: Optional[float],
                      alt_cc: list[float], source: str, now: Optional[float] = None,
-                     verified: bool = False, decode_rate: Optional[float] = None) -> None:
+                     verified: bool = False, decode_rate: Optional[float] = None, nac: int = 0) -> None:
         """Record a site. A site we decoded ourselves stays 'decoded' even when
-        another site later announces it as adjacent."""
+        another site later announces it as adjacent. nac is the NAC heard on
+        this site's own control channel (only known for a decoded site)."""
         now = time.time() if now is None else now
         alt = ",".join(f"{f:.5f}".rstrip("0").rstrip(".") for f in alt_cc)
         with self._lock, self._db:
@@ -1163,9 +1257,9 @@ class Store:
             if row is None:
                 self._db.execute(
                     "INSERT INTO learned_sites(lsys_id, rfss, site, cc_mhz, alt_cc, source, first_seen, last_seen, "
-                    "last_verified, decode_rate) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    "last_verified, decode_rate, nac) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (lsys_id, rfss, site, cc_mhz, alt, source, now, now,
-                     now if verified else None, decode_rate if verified else None))
+                     now if verified else None, decode_rate if verified else None, nac or 0))
                 return
             keep_source = row["source"] == "decoded" and source != "decoded"
             sets = ["last_seen=?"]
@@ -1176,6 +1270,8 @@ class Store:
                 sets.append("alt_cc=?"); vals.append(alt)
             if not keep_source:
                 sets.append("source=?"); vals.append(source)
+            if nac:
+                sets.append("nac=?"); vals.append(nac)
             if verified:
                 sets.append("last_verified=?"); vals.append(now)
                 if decode_rate is not None:
@@ -1368,7 +1464,7 @@ class Store:
             for s in sites:
                 site_id = self._db.execute(
                     "INSERT INTO sites(system_id, site_number, rfss, nac, description) VALUES(?,?,?,?,?)",
-                    (system_id, str(s["site"]), str(s["rfss"]), f"{lsys['nac']:X}" if lsys["nac"] else "",
+                    (system_id, str(s["site"]), str(s["rfss"]), f"{s['nac']:X}" if s["nac"] else "",
                      "Learned over the air" if s["source"] == "decoded" else "Announced by a neighbour")).lastrowid
                 freqs = [(s["cc_mhz"], "d")] + [(float(f), "a") for f in s["alt_cc"].split(",") if f.strip()]
                 self._db.executemany("INSERT INTO site_freqs(site_id, freq_mhz, use) VALUES(?,?,?)",
