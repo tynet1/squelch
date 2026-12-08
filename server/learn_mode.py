@@ -117,6 +117,26 @@ class LearnRun:
         }
 
 
+def summarize_cut_short(cands: list[dict], reason: str) -> str:
+    """The result line for a run that the time limit or Stop ended before the
+    engine could write its own summary."""
+    def n(count: int, word: str) -> str:
+        return f"{count} {word}{'s' if count != 1 else ''}"
+    why = "Stopped at the time limit" if reason == "time limit" else "Stopped"
+    if not cands:
+        return f"{why} before the sweep found any always-on carriers."
+    checked = [c for c in cands if c.get("verdict") and c.get("verdict") != "error"]
+    if not checked:
+        return f"{why} before any checks: the sweep found {n(len(cands), 'always-on carrier')}."
+    count = {v: sum(1 for c in checked if c.get("verdict") == v) for v in ("p25_cc", "smartnet_cc", "voice")}
+    found = [n(count["p25_cc"], "P25 control channel")]
+    if count["smartnet_cc"]:
+        found.append(n(count["smartnet_cc"], "SmartNet control channel"))
+    if count["voice"]:
+        found.append(n(count["voice"], "voice channel") + " of found systems")
+    return f"{why}: checked {len(checked)} of {n(len(cands), 'candidate')}, found " + ", ".join(found) + "."
+
+
 Engine = Callable[[LearnRun], Awaitable[None]]
 
 
@@ -241,6 +261,10 @@ class LearnMode:
         async with self.lock:
             if self.run is not run:
                 return
+            if reason in ("time limit", "stopped"):
+                # The engine was cut off mid-step: replace its in-progress line
+                # ("Checking 773.3875 MHz with OP25.") with what the run found.
+                run.message = summarize_cut_short(run.candidates, reason)
             run.stage = "done"
             summary = {
                 "id": run.id, "bands": run.bands, "started": run.started, "ended": time.time(),

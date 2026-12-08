@@ -87,7 +87,8 @@ def site_of(sys_: dict) -> Optional[dict]:
         m = _mhz(f)
         if m and m != cc and m not in alt:
             alt.append(m)
-    return {"rfss": _int(sys_.get("rfid")), "site": _int(sys_.get("stid")), "cc": cc, "alt": sorted(alt)}
+    return {"rfss": _int(sys_.get("rfid")), "site": _int(sys_.get("stid")), "cc": cc, "alt": sorted(alt),
+            "nac": _int(sys_.get("nac"))}
 
 
 def adjacent_sites(sys_: dict) -> list[dict]:
@@ -187,10 +188,11 @@ class Learner:
             self._adjacent_key = None
         site = site_of(sys_)
         if site:
-            key = (site["rfss"], site["site"], site["cc"], tuple(site["alt"]))
+            key = (site["rfss"], site["site"], site["cc"], tuple(site["alt"]), site["nac"])
             if key != self._site_key:
                 self.store.learned_site(self.lsys_id, site["rfss"], site["site"], site["cc"], site["alt"],
-                                        "decoded", now=now, verified=True, decode_rate=decode_rate)
+                                        "decoded", now=now, verified=True, decode_rate=decode_rate,
+                                        nac=site["nac"])
                 self._site_key = key
         adjacent = [a for a in adjacent_sites(sys_)
                     if not site or (a["rfss"], a["site"]) != (site["rfss"], site["site"])]

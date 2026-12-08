@@ -87,3 +87,18 @@ def test_failed_migration_rolls_back(tmp_path):
     assert db.execute("PRAGMA user_version").fetchone()[0] == LATEST
     cols = [r[1] for r in db.execute("PRAGMA table_info(talkgroups)")]
     assert "half_done" not in cols
+
+
+def test_v10_gives_a_single_decoded_site_its_systems_nac(tmp_path):
+    db = sqlite3.connect(":memory:")
+    db.isolation_level = None
+    migrate(db, migrations=[m for m in MIGRATIONS if m[0] <= 9])
+    db.execute("INSERT INTO learned_systems(id, wacn, sysid, nac, source, first_seen, last_seen) "
+               "VALUES(1, 1, 1, 1173, 'learn', 0, 0), (2, 2, 2, 659, 'learn', 0, 0)")
+    rows = [(1, 1, 1, 'decoded'), (1, 1, 2, 'adjacent'),          # one decoded site: it gets the NAC
+            (2, 1, 1, 'decoded'), (2, 1, 2, 'decoded')]           # two: nobody knows which had it
+    db.executemany("INSERT INTO learned_sites(lsys_id, rfss, site, source, first_seen, last_seen) "
+                   "VALUES(?,?,?,?,0,0)", rows)
+    migrate(db)
+    got = db.execute("SELECT lsys_id, site, nac FROM learned_sites ORDER BY lsys_id, site").fetchall()
+    assert got == [(1, 1, 1173), (1, 2, 0), (2, 1, 0), (2, 2, 0)]
