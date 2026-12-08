@@ -7,6 +7,7 @@ import pytest
 from server.watchdog import (
     Actions, Dongle, Watchdog, WatchdogConfig,
     check_p25_dongles, configured_serials, extract_progress, extract_rx_activity, find_rtl_dongles,
+    parse_start_skipped,
 )
 
 P25 = Dongle("1-1.2", "2838", "P25-NOOELEC", 1, 5)
@@ -22,6 +23,7 @@ class Fake:
         self.decoding = True
         self.api_up = True
         self.svc = "active"
+        self.skipped = False
         self.dongles = [P25]
         self.reset_ok = True
         self.calls: list[str] = []
@@ -39,6 +41,9 @@ class Fake:
 
     async def service_state(self):
         return self.svc
+
+    async def start_skipped(self):
+        return self.skipped
 
     async def restart(self):
         self.calls.append("restart")
@@ -63,6 +68,7 @@ class Fake:
 
     def actions(self):
         return Actions(fetch_status=self.fetch_status, service_state=self.service_state,
+                       start_skipped=self.start_skipped,
                        restart=self.restart, stop=self.stop, start=self.start,
                        find_dongles=lambda: list(self.dongles), usb_reset=self.usb_reset,
                        sleep=self.sleep, clock=lambda: self.t)
@@ -185,6 +191,7 @@ def test_analog_marker_pauses_watchdog(box):
     box.api_up = False
     run_for(wd, box, 300)
     assert wd.state == "paused"
+    assert wd.snapshot()["message"] == "Analog listening is using the dongle."
     assert box.calls == []
 
     box.cfg.analog_marker.unlink()
@@ -446,3 +453,33 @@ def test_learn_marker_pauses_watchdog(box):
     box.decoding = True
     run_for(wd, box, 30)
     assert wd.state == "ok"
+
+
+def test_start_check_that_says_no_pauses_instead_of_stopped(box):
+    """A box-level gate (ExecCondition=) kept OP25 off: say so, don't blame analog."""
+    wd = make(box)
+    run_for(wd, box, 30)
+    box.svc = "inactive"
+    box.skipped = True
+    box.api_up = False
+    run_for(wd, box, 300)
+    snap = wd.snapshot()
+    assert wd.state == "paused"
+    assert snap["message"] == "OP25 is switched off on this box."
+    assert "start check" in snap["detail"]
+    assert "Analog" not in snap["message"] + snap["detail"]
+    assert box.calls == []
+
+    box.svc = "active"
+    box.skipped = False
+    box.api_up = True
+    run_for(wd, box, 30)
+    assert wd.state == "ok"
+    assert box.calls == []
+
+
+def test_parse_start_skipped():
+    assert parse_start_skipped("Result=exec-condition\nConditionResult=yes\n")
+    assert parse_start_skipped("Result=success\nConditionResult=no\n")
+    assert not parse_start_skipped("Result=success\nConditionResult=yes\n")
+    assert not parse_start_skipped("")

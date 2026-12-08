@@ -266,7 +266,7 @@ const WD_LABELS = {
   replug_needed: 'replug needed',
   lost_control: 'no control channel',
   op25_stopped: 'OP25 stopped',
-  paused: 'paused (analog or learn mode)',
+  paused: 'paused',
   disabled: 'disabled',
 };
 

@@ -260,6 +260,27 @@ async def service_state(unit: str = "op25") -> str:
         return "unknown"
 
 
+def parse_start_skipped(show_output: str) -> bool:
+    """`systemctl show -p Result -p ConditionResult` output: True when the last
+    start was skipped by ExecCondition= (Result=exec-condition) or a
+    Condition*= line (ConditionResult=no)."""
+    props = dict(line.split("=", 1) for line in show_output.splitlines() if "=" in line)
+    return props.get("Result") == "exec-condition" or props.get("ConditionResult") == "no"
+
+
+async def start_skipped(unit: str = "op25") -> bool:
+    loop = asyncio.get_running_loop()
+    try:
+        r = await loop.run_in_executor(
+            None,
+            lambda: subprocess.run(["systemctl", "show", unit, "-p", "Result", "-p", "ConditionResult"],
+                                   capture_output=True, text=True, timeout=3),
+        )
+        return parse_start_skipped(r.stdout)
+    except Exception:
+        return False
+
+
 def usb_reset(dongle: Dongle) -> tuple[bool, str]:
     """
     Try a USBDEVFS_RESET ioctl first (works unprivileged thanks to the 0666
@@ -293,8 +314,12 @@ RECOVERING    = "recovering"     # a recovery step ran; waiting for decode
 REPLUG        = "replug_needed"  # dongle gone, or nothing helped
 LOST_CC       = "lost_control"   # radio receiving fine, but no control channel
 STOPPED       = "op25_stopped"   # op25 deliberately stopped; hands off
-PAUSED        = "paused"         # analog listening or learn mode has the dongle; hands off
+PAUSED        = "paused"         # something else has the dongle on purpose; hands off
 DISABLED      = "disabled"
+
+ANALOG_DETAIL = "Analog listening borrowed the dongle. OP25 comes back when it stops."
+GATED_DETAIL = ("OP25's start check said no, so another program has the dongle "
+                "(for example a radio-mode switch). The watchdog leaves it alone until OP25 runs again.")
 
 MESSAGES = {
     OK:         "Decoding normally.",
@@ -302,7 +327,7 @@ MESSAGES = {
     STALLED:    "OP25 stopped decoding. Recovering.",
     RECOVERING: "Recovering OP25.",
     STOPPED:    "OP25 is stopped. Start it from the Status tab.",
-    PAUSED:     "Analog listening is using the dongle.",
+    PAUSED:     "OP25 is paused.",
     LOST_CC:    "Lost the control channel.",
     DISABLED:   "Watchdog disabled.",
 }
@@ -330,6 +355,8 @@ class Actions:
     stop:          Callable[[], Awaitable[tuple[bool, str]]] = lambda: systemctl("stop")
     start:         Callable[[], Awaitable[tuple[bool, str]]] = lambda: systemctl("start")
     find_dongles:  Callable[[], list[Dongle]]            = find_rtl_dongles
+    # True when op25 is inactive because a start check said no (see _tick).
+    start_skipped: Callable[[], Awaitable[bool]]         = start_skipped
     usb_reset:     Callable[[Dongle], tuple[bool, str]]  = usb_reset
     sleep:         Callable[[float], Awaitable[None]]    = asyncio.sleep
     clock:         Callable[[], float]                   = time.monotonic
@@ -422,7 +449,7 @@ class Watchdog:
 
         # 0. Analog listening borrowed the dongle (and stopped OP25). Hands off.
         if self.cfg.analog_marker.exists():
-            await self._set(PAUSED, "")
+            await self._set(PAUSED, ANALOG_DETAIL)
             return
         if self.cfg.learn_marker.exists():
             await self._set(PAUSED, "Learn mode is using the dongles. OP25 comes back when it ends.")
@@ -452,7 +479,13 @@ class Watchdog:
         # 2. Did someone stop OP25 on purpose? Hands off.
         svc = await self.a.service_state()
         if svc == "inactive":
-            await self._set(STOPPED, "")
+            # A start check (ExecCondition=, Condition*=) said no: something
+            # outside Squelch, such as a radio-mode switch, gave the dongle to
+            # another program. Not a manual stop, and nothing to recover.
+            if await self.a.start_skipped():
+                await self._set(PAUSED, GATED_DETAIL)
+            else:
+                await self._set(STOPPED, "")
             return
 
         # 3. Decode progress
@@ -594,8 +627,13 @@ class Watchdog:
     def _message(self) -> str:
         if self.state == REPLUG:
             return "Replug the P25 dongle."
-        if self.state == PAUSED and self.detail.startswith("Learn mode"):
-            return "Learn mode is using the dongles."
+        if self.state == PAUSED:
+            if self.detail.startswith("Learn mode"):
+                return "Learn mode is using the dongles."
+            if self.detail == ANALOG_DETAIL:
+                return "Analog listening is using the dongle."
+            if self.detail == GATED_DETAIL:
+                return "OP25 is switched off on this box."
         return MESSAGES.get(self.state, "")
 
     def _log(self, event: str, detail: str):
