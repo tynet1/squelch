@@ -138,7 +138,7 @@ private struct NowPlayingCard: View {
                     .accessibilityIdentifier("talkgroup")
                 HStack(spacing: 8) {
                     if inCall, let s {
-                        Text("TG \(s.tgid)").font(.subheadline.monospacedDigit()).foregroundStyle(Theme.textDim)
+                        Text(verbatim: "TG \(s.tgid)").font(.subheadline.monospacedDigit()).foregroundStyle(Theme.textDim)
                         if !s.unitName.isEmpty {
                             Text("·").foregroundStyle(Theme.textDim)
                             Label(s.unitName, systemImage: "person.wave.2")

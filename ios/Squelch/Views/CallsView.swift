@@ -118,7 +118,7 @@ struct CallRow: View {
                 }
                 HStack(spacing: 6) {
                     Text(call.durationText)
-                    if let src = call.src, src != 0 { Text("· Unit \(src)") }
+                    if let src = call.src, src != 0 { Text(verbatim: "· Unit \(src)") }
                     if !compact, !call.system.isEmpty { Text("· \(call.system)") }
                 }
                 .font(.caption)
