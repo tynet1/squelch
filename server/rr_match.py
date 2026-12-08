@@ -82,7 +82,7 @@ def _site_label(s: dict) -> str:
 
 def compare(lsys: dict, sites: list[dict], talkgroups: list[dict], voice: list[float], rr: dict) -> dict:
     """What RR says about a learned system. Pure: no RR or database calls."""
-    wacn, sysid, nac = lsys["wacn"], lsys["sysid"], lsys.get("nac") or 0
+    wacn, sysid = lsys["wacn"], lsys["sysid"]
     ids = id_status(wacn, sysid, _pairs(rr))
     issues: list[dict] = []
 
@@ -115,6 +115,7 @@ def compare(lsys: dict, sites: list[dict], talkgroups: list[dict], voice: list[f
                 rr_site = s
                 break
         row = {"rfss": ls["rfss"], "site": ls["site"], "cc_mhz": ls["cc_mhz"], "source": ls["source"],
+               "nac": f"{ls['nac']:X}" if ls.get("nac") else "",
                "rr_site": _site_label(rr_site) if rr_site else "", "status": "ok", "notes": []}
         label = f"Site {ls['rfss']}-{ls['site']}"
         heard = "announced by a neighbour" if ls["source"] == "adjacent" else "decoded"
@@ -142,6 +143,9 @@ def compare(lsys: dict, sites: list[dict], talkgroups: list[dict], voice: list[f
                 if not any(s is rr_site for s, _ in find(alt)):
                     row["notes"].append(f"secondary {_fmt(alt)} not listed")
                     issue("info", f"{label}: secondary control channel {_fmt(alt)} MHz isn't on RadioReference.")
+            # Each site's own NAC (simulcast cells of one system often differ).
+            # A site learned before NACs were kept per site has none: skip it.
+            nac = ls.get("nac") or 0
             rr_nac = _hex(rr_site.get("nac"))
             if nac and rr_nac and rr_nac != nac and ls["source"] == "decoded":
                 row["notes"].append(f"NAC {nac:X}, RR says {rr_nac:X}")

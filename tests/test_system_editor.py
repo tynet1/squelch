@@ -195,7 +195,7 @@ def test_add_heard_sites_and_talkgroups(app):
     now = time.time()
     lsys = store.learned_system(0xBEE00, 0x1A3, nac=0x293, now=now)
     store.link_learned_system(lsys, sid)
-    store.learned_site(lsys, 1, 9, 856.1, [856.2], "adjacent", now=now)
+    store.learned_site(lsys, 1, 9, 856.1, [856.2], "decoded", now=now, nac=0x294)
     for tgid in (100, 4000, 4001):
         store.learned_call(lsys, tgid, now, 12)
     store.update_learned_talkgroup(lsys, 4000, name="Heard Ops")
@@ -212,7 +212,7 @@ def test_add_heard_sites_and_talkgroups(app):
     learned_site = app.get(f"/api/systems/{sid}").json()["learned_sites"][0]
     r = app.post(f"/api/systems/{sid}/sites/learned/{learned_site['id']}")
     added = [s for s in r.json()["sites"] if s["site_number"] == "9"][0]
-    assert added["nac"] == "293" and added["rfss"] == "1"
+    assert added["nac"] == "294" and added["rfss"] == "1"      # the site's own NAC, not the system's
     assert [(f["freq_mhz"], f["use"]) for f in added["freqs"]] == [(856.1, "d"), (856.2, "a")]
     assert app.post(f"/api/systems/{sid}/sites/learned/99999").status_code == 404
 
