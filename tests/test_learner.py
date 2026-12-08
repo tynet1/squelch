@@ -34,7 +34,7 @@ def test_parsers():
     up = update(voice=(100, 5001), fdata=grant(852500000, 200, 6001))
     assert identity(up[0]["0"]) == (WACN, SYSID, NAC)
     assert identity({"wacn": 0, "sysid": 5}) is None
-    assert site_of(up[0]["0"]) == {"rfss": 1, "site": 3, "cc": 851.0125, "alt": [851.2625]}
+    assert site_of(up[0]["0"]) == {"rfss": 1, "site": 3, "cc": 851.0125, "alt": [851.2625], "nac": NAC}
     g = grants(up)
     assert g[100] == {"followed": True, "encrypted": False, "units": {5001}}
     assert g[200] == {"followed": False, "encrypted": False, "units": {6001}}

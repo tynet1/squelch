@@ -330,7 +330,8 @@ def test_save_learned_as_system_and_alert(tmp_path, monkeypatch):
             assert (sys_["wacn"], sys_["sysid"]) == ("BEE00", "1A3")
             assert [(s["rfss"], s["site_number"], s["nac"], [(f["freq_mhz"], f["use"]) for f in s["freqs"]])
                     for s in sys_["sites"]] == [("1", "3", "293", [(851.0125, "d"), (851.2625, "a")]),
-                                                ("1", "4", "293", [(852.0125, "d")])]
+                                                # announced, not decoded: its own NAC is unknown
+                                                ("1", "4", "", [(852.0125, "d")])]
             assert sys_["talkgroup_count"] == 1
             assert c.post(f"/api/learned/systems/{lsys}/save", json={}).status_code == 409
             assert c.post("/api/learned/systems/999/save", json={}).status_code == 404

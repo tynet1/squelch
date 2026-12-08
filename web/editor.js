@@ -410,7 +410,7 @@
     if (!rows.length) { box.innerHTML = ''; return; }
     box.innerHTML = `<div class="ed-sec-title ed-sub-title">Heard over the air, not listed</div>
       <ul class="ed-heard-list">${rows.map(x => `<li>
-        <span><b>Site ${escHtml(x.rfss)}-${escHtml(x.site)}</b> · ${escHtml([x.cc_mhz, ...(x.alt_cc ? x.alt_cc.split(',') : [])].join(', '))}
+        <span><b>Site ${escHtml(x.rfss)}-${escHtml(x.site)}</b> · ${escHtml([x.cc_mhz, ...(x.alt_cc ? x.alt_cc.split(',') : [])].join(', '))}${x.nac ? ` · NAC ${x.nac.toString(16).toUpperCase()}` : ''}
           <span class="ed-dim">${x.source === 'decoded' ? 'decoded' : 'announced by a neighbour'}</span></span>
         <button class="ed-chip" data-learned="${x.id}">Add</button></li>`).join('')}</ul>`;
     box.querySelectorAll('[data-learned]').forEach(b => b.addEventListener('click', async () => {
