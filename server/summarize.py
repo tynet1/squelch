@@ -40,6 +40,8 @@ import time
 from datetime import datetime
 from typing import Callable, Optional
 
+from . import secrets_env
+
 log = logging.getLogger("squelch.summarize")
 
 def _env_int(name: str, default: int) -> int:
@@ -124,7 +126,7 @@ SCHEMA = {
 
 
 def key_set() -> bool:
-    return bool(os.getenv("ANTHROPIC_API_KEY", "").strip())
+    return bool(secrets_env.get("ANTHROPIC_API_KEY").strip())
 
 
 def cost_of(model: str, input_tokens: int, output_tokens: int) -> float:
@@ -253,7 +255,8 @@ class Summarizer:
     def client(self):
         if self._client is None:
             import anthropic
-            self._client = anthropic.AsyncAnthropic(timeout=120.0)
+            self._client = anthropic.AsyncAnthropic(api_key=secrets_env.get("ANTHROPIC_API_KEY") or None,
+                                                  timeout=120.0)
         return self._client
 
     async def run(self) -> None:

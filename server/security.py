@@ -37,7 +37,8 @@ password); every other peer, including a tailnet device that connects
 straight to port 8888, must sign in or send "Authorization: Bearer
 <password>". Wrong passwords count against the same limit either way (five a
 minute per address, and a cap across all addresses). Sign-ins last 30 days;
-changing the password signs everyone out. With LAN mode off (no password, or
+changing the password signs everyone out, and so does "Sign out everywhere"
+in Settings (POST /logout?all=1), which makes a new LAN secret. With LAN mode off (no password, or
 one too short), non-local peers are refused.
 """
 
@@ -172,9 +173,23 @@ class LanAuth:
         self._clock = clock
         self._fails: dict[str, list[float]] = {}
         self._all_fails: list[float] = []
+        self._secret_file = secret_file
         secret = self._load_secret(secret_file) if self.enabled else b""
+        self._set_key(secret)
+
+    def _set_key(self, secret: bytes) -> None:
         # Keyed on the password too, so changing it signs everyone out.
         self._key = hashlib.sha256(secret + b"\0" + self._password).digest()
+
+    def sign_out_everywhere(self) -> None:
+        """New LAN secret: every session cookie stops working (a lost phone,
+        a copied cookie). The password stays the same."""
+        if self._secret_file is not None:
+            try:
+                self._secret_file.unlink()
+            except OSError:
+                pass
+        self._set_key(self._load_secret(self._secret_file))
 
     @staticmethod
     def _load_secret(path: Optional[Path]) -> bytes:
@@ -199,7 +214,8 @@ class LanAuth:
     @classmethod
     def from_env(cls) -> "LanAuth":
         from .paths import DATA_DIR
-        auth = cls(os.getenv("SQUELCH_LAN_PASSWORD", ""), DATA_DIR / "lan_secret")
+        from . import secrets_env
+        auth = cls(secrets_env.get("SQUELCH_LAN_PASSWORD"), DATA_DIR / "lan_secret")
         if auth.too_short:
             print(f"security: SQUELCH_LAN_PASSWORD is shorter than {LAN_MIN_PASSWORD} "
                   "characters; LAN mode stays off", flush=True)
@@ -436,6 +452,10 @@ class RequestGuard:
         if path == "/logout":
             if method != "POST":
                 return await _respond(send, 405, b"", [(b"allow", b"POST")])
+            if query.get("all", [""])[0] == "1":
+                if not signed_in:
+                    return await _respond(send, 401, b"", [(b"x-squelch-login", b"1")])
+                self.lan.sign_out_everywhere()
             return await _respond(send, 303, b"", [
                 (b"location", b"/login"),
                 (b"set-cookie", f"{LAN_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax".encode())])

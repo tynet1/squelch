@@ -168,6 +168,10 @@ done
 
 if [ "$ok" = 1 ]; then
     echo -e "${GREEN}Squelch is updated and running ($(git log -1 --format='%h %s')).${NC}"
+    if ! grep -qE '^[[:space:]]*SQUELCH_ALLOWED_USERS=.+' "$SCRIPT_DIR/squelch.env" 2>/dev/null; then
+        # Every device on the tailnet (shared nodes, tagged servers) can use Squelch.
+        echo -e "${YELLOW}Tip: set SQUELCH_ALLOWED_USERS=you@github in squelch.env so only your own Tailscale login gets in (see README, Security).${NC}"
+    fi
 else
     echo -e "${RED}Updated, but a service is not running. To go back to the previous version:"
     NEW_SCHEMA=$( [ -n "$DB" ] && [ -f "$DB" ] && schema_version "$DB" || echo 0)

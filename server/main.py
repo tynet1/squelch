@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import Literal, Optional
 
 import httpx
+
+from . import secrets_env
+secrets_env.scrub()          # before anything starts a child process
+
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -769,7 +773,7 @@ async def rr_account():
     if not creds:
         return {
             "signed_in": False,
-            "app_key_set": bool(os.getenv("RR_APP_KEY")),
+            "app_key_set": bool(secrets_env.get("RR_APP_KEY")),
         }
     account = creds.get("account") or {}
     return {
@@ -787,7 +791,7 @@ async def rr_sign_in(body: RRLogin):
     if not username or not body.password:
         raise HTTPException(400, "Username and password are required")
     stored = rr_creds.load() or {}
-    app_key = (body.app_key or "").strip() or os.getenv("RR_APP_KEY") or stored.get("app_key", "")
+    app_key = (body.app_key or "").strip() or secrets_env.get("RR_APP_KEY") or stored.get("app_key", "")
     creds = {"username": username, "password": body.password, "app_key": app_key}
     account = await _rr(rr_client.get_user, creds)
     rr_creds.save(username, body.password, (body.app_key or "").strip() or stored.get("app_key", ""), account)
