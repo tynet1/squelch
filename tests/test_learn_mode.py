@@ -150,3 +150,49 @@ def test_api(tmp_path, monkeypatch, svc):
         monkeypatch.delenv("OP25_URL")
         importlib.reload(paths)
         importlib.reload(main)
+
+
+def _stuck_engine(run):
+    """Checked some candidates, then hangs mid-check like a real run."""
+    async def engine(r):
+        r.candidates[:] = [{"freq_mhz": 851.0125, "verdict": "p25_cc"},
+                           {"freq_mhz": 852.0125, "verdict": "p25_cc"},
+                           {"freq_mhz": 853.0125, "verdict": "none"},
+                           {"freq_mhz": 773.3875, "verdict": ""},
+                           {"freq_mhz": 774.0, "verdict": ""}]
+        r.message = "Checking 773.3875 MHz with OP25."
+        await asyncio.Event().wait()
+    return engine
+
+
+@pytest.mark.parametrize("how", ["time limit", "stopped"])
+def test_cut_short_run_gets_a_result_line(tmp_path, svc, monkeypatch, how):
+    """gobox: a run ended by the time limit kept "Checking 773.3875 MHz with
+    OP25." as its summary."""
+    store = Store(tmp_path / "squelch.db")
+    monkeypatch.setattr(learn_mode, "SECONDS_PER_MINUTE", 0.05 if how == "time limit" else 60)
+
+    async def go():
+        lm = learn_mode.LearnMode(store, analog_busy=lambda: False, engine=_stuck_engine(None))
+        await lm.start(["700"], 1)
+        if how == "time limit":
+            await asyncio.wait_for(lm.task, 5)
+        else:
+            for _ in range(50):
+                if lm.status()["run"]["message"].startswith("Checking"):
+                    break
+                await asyncio.sleep(0)
+            await lm.stop()
+        return lm.last_run()
+
+    last = run(go())
+    assert last["reason"] == how
+    why = "Stopped at the time limit" if how == "time limit" else "Stopped"
+    assert last["message"] == f"{why}: checked 3 of 5 candidates, found 2 P25 control channels."
+
+
+def test_cut_short_summary_before_any_check():
+    assert learn_mode.summarize_cut_short([], "stopped") == \
+        "Stopped before the sweep found any always-on carriers."
+    assert learn_mode.summarize_cut_short([{"verdict": ""}, {"verdict": "error"}], "time limit") == \
+        "Stopped at the time limit before any checks: the sweep found 2 always-on carriers."

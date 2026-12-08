@@ -17,7 +17,7 @@ T = 1_700_000_000.0
 
 def learned(store, nac=NAC, cc=851.0125, site=1, alt=(851.5125,)):
     lsys = store.learned_system(WACN, SYSID, nac, now=T, source="learn")
-    store.learned_site(lsys, 1, site, cc, list(alt), "decoded", now=T, verified=True)
+    store.learned_site(lsys, 1, site, cc, list(alt), "decoded", now=T, verified=True, nac=nac)
     for tgid in (100, 300):
         store.learned_call(lsys, tgid, T, 12)
         store.learned_call_end(lsys, tgid, T + 5, False, [])
@@ -176,3 +176,28 @@ def test_zip_search_finds_by_ids(app):
     r = app.post(f"/api/learned/systems/{lsys}/rr/check", json={"zip": "00000"})
     assert r.status_code == 404
     assert app.post("/api/learned/systems/999/rr/check", json={}).status_code == 404
+
+
+def test_each_site_is_checked_against_its_own_nac(tmp_path):
+    """Simulcast cells of one system use different NACs (gobox: Maricopa
+    County sites 1-33/34/36 are 493/494/496, the system was last heard on 495)."""
+    s = Store(tmp_path / "squelch.db")
+    lsys = s.learned_system(WACN, SYSID, 0x2AA, now=T, source="learn")
+    rr = rr_system()
+    nacs = {site["site_number"]: site["nac"] for site in rr["sites"]}
+    for site_number, rr_nac in nacs.items():
+        site = int(site_number)
+        cc = next(f["freq_mhz"] for rs in rr["sites"] if rs["site_number"] == site_number
+                  for f in rs["freqs"] if f["use"] in ("d", "a"))
+        s.learned_site(lsys, 1, site, cc, [], "decoded", now=T, verified=True, nac=int(rr_nac, 16))
+    r = report(s, lsys, rr)
+    assert not any("NAC" in i["text"] for i in r["issues"])
+    assert {row["nac"] for row in r["sites"]} == {n.upper().lstrip("0") or "0" for n in nacs.values()}
+
+
+def test_site_without_its_own_nac_is_not_checked(tmp_path):
+    s = Store(tmp_path / "squelch.db")
+    lsys = s.learned_system(WACN, SYSID, 0x2AA, now=T, source="learn")
+    s.learned_site(lsys, 1, 1, 851.0125, [], "decoded", now=T, verified=True)   # learned before v10
+    r = report(s, lsys, rr_system())
+    assert not any("NAC" in i["text"] for i in r["issues"])
