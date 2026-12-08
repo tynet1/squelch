@@ -503,7 +503,7 @@ $('muted-clear-btn').addEventListener('click', async () => {
 });
 
 // Render muted groups on sheet open
-$('gear-btn').addEventListener('click', renderMutedGroups, { capture: true });
+// (Muted groups are drawn when Settings opens: showPage.)
 
 // ── Recent calls list ─────────────────────────────────────────────────────────
 function addRecentCall({ tgid, tag, time }) {
@@ -774,9 +774,6 @@ function flashBtn(el, label) {
 
 // ── Config sheet ──────────────────────────────────────────────────────────────
 const gearBtn     = $('gear-btn');
-const configSheet = $('config-sheet');
-const backdrop    = $('sheet-backdrop');
-const sheetClose  = $('sheet-close');
 const rrUrlInput  = $('rr-url');
 const rrFetchBtn  = $('rr-fetch-btn');
 const rrStatus    = $('rr-status');
@@ -812,10 +809,8 @@ async function api(method, url, body) {
   return data;
 }
 
+// The Settings page (⚙). Its own sections are switched in settings.js.
 function openSheet() {
-  configSheet.classList.add('open');
-  backdrop.classList.add('open');
-  configSheet.removeAttribute('aria-hidden');
   loadRRAccount();
   loadSystems();
   loadBackupStatus();
@@ -985,15 +980,18 @@ $('alert-test').addEventListener('click', async () => {
   } catch (e) { setStatus(alertStatus, 'error', e.message); }
 });
 
-function closeSheet() {
-  configSheet.classList.remove('open');
-  backdrop.classList.remove('open');
-  configSheet.setAttribute('aria-hidden', 'true');
-}
-
-gearBtn.addEventListener('click', openSheet);
-sheetClose.addEventListener('click', closeSheet);
-backdrop.addEventListener('click', closeSheet);
+// ⚙ opens Settings; a second tap goes back to the page you came from.
+let pageBeforeSettings = 'monitor';
+gearBtn.addEventListener('click', () => {
+  if (currentPage === 'settings') return showPage(pageBeforeSettings);
+  pageBeforeSettings = currentPage;
+  showPage('settings');
+});
+window.openSettings = sec => {
+  if (currentPage !== 'settings') pageBeforeSettings = currentPage;
+  showPage('settings');
+  if (sec) window.showSettingsSection?.(sec);
+};
 
 // ── RadioReference account ──
 let rrAccount = { signed_in: false };
@@ -1319,22 +1317,33 @@ function drawSignalGraph(data) {
 // ── Tab navigation ────────────────────────────────────────────────────────────
 let statusPollTimer = null;
 
-document.querySelectorAll('.nav-tab').forEach(tab => {
-  tab.addEventListener('click', () => {
-    const page = tab.dataset.page;
-    document.querySelectorAll('.nav-tab').forEach(t => t.classList.remove('active'));
-    document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-    tab.classList.add('active');
-    document.getElementById(`page-${page}`).classList.add('active');
+let currentPage = 'monitor';
+// Pages other scripts load when shown: window.onPageShown[page]()
+window.onPageShown = window.onPageShown || {};
 
-    clearInterval(statusPollTimer);
-    if (page === 'status') {
-      refreshStatus();
-      statusPollTimer = setInterval(refreshStatus, 4000);
-    } else if (page === 'groups') {
-      refreshTgList();
-    }
-  });
+function showPage(page) {
+  currentPage = page;
+  document.querySelectorAll('.nav-tab').forEach(t => t.classList.toggle('active', t.dataset.page === page));
+  document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === `page-${page}`));
+  gearBtn.classList.toggle('active', page === 'settings');
+  gearBtn.setAttribute('aria-pressed', String(page === 'settings'));
+
+  clearInterval(statusPollTimer);
+  if (page === 'status') {
+    refreshStatus();
+    statusPollTimer = setInterval(refreshStatus, 4000);
+  } else if (page === 'groups') {
+    refreshTgList();
+  } else if (page === 'settings') {
+    openSheet();
+    renderMutedGroups();
+  }
+  window.onPageShown[page]?.();
+}
+window.showPage = showPage;
+
+document.querySelectorAll('.nav-tab').forEach(tab => {
+  tab.addEventListener('click', () => showPage(tab.dataset.page));
 });
 
 // ── Record button ─────────────────────────────────────────────────────────────

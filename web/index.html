@@ -44,166 +44,6 @@
     <button class="wd-retry-btn" id="learn-banner-stop" hidden>Stop learning</button>
   </div>
 
-  <!-- Config Sheet -->
-  <div class="sheet-backdrop" id="sheet-backdrop"></div>
-  <div class="config-sheet" id="config-sheet" aria-hidden="true">
-    <div class="sheet-handle"></div>
-    <div class="sheet-header">
-      <span class="sheet-title">System Setup</span>
-      <button class="sheet-close" id="sheet-close">✕</button>
-    </div>
-
-    <!-- RadioReference account (Premium + app key) -->
-    <div class="config-section">
-      <label class="config-label">RADIOREFERENCE ACCOUNT</label>
-      <div id="rr-signed-in" class="rr-account" hidden>
-        <div class="rr-account-text">
-          <div id="rr-account-name" class="rr-account-name"></div>
-          <div id="rr-account-sub" class="rr-account-sub"></div>
-        </div>
-        <button class="muted-clear-btn" id="rr-signout-btn">Sign out</button>
-      </div>
-      <form id="rr-signin-form" class="rr-signin" autocomplete="on">
-        <input id="rr-user" class="config-input" type="text" placeholder="Username"
-          autocomplete="username" autocorrect="off" autocapitalize="off" spellcheck="false" />
-        <input id="rr-pass" class="config-input" type="password" placeholder="Password"
-          autocomplete="current-password" />
-        <input id="rr-appkey" class="config-input" type="text" placeholder="API app key"
-          autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
-        <button class="rr-fetch-btn rr-signin-btn" id="rr-signin-btn" type="submit">Sign in</button>
-        <div class="config-hint">Needs a RadioReference Premium account and an API app key
-          (request one at radioreference.com/account/api/apply). Saved only on this server.</div>
-      </form>
-      <div class="rr-status" id="rr-account-status"></div>
-    </div>
-
-    <div class="config-section">
-      <label class="config-label">IMPORT TRUNKED SYSTEM</label>
-      <div class="rr-input-row">
-        <input id="rr-url" class="config-input" type="text" inputmode="url"
-          placeholder="System ID or radioreference.com/db/sid/XXXX link"
-          autocorrect="off" autocapitalize="off" spellcheck="false" />
-        <button class="rr-fetch-btn" id="rr-fetch-btn">Import</button>
-      </div>
-      <div class="rr-status" id="rr-status"></div>
-    </div>
-
-    <!-- Saved systems -->
-    <div class="config-section">
-      <div class="muted-header">
-        <span class="config-label" style="margin:0">SAVED SYSTEMS</span>
-        <button class="rr-fetch-btn ed-small" id="new-system-btn">+ New system</button>
-      </div>
-      <ul class="systems-list" id="systems-list">
-        <li class="muted-empty">No saved systems yet</li>
-      </ul>
-      <div class="save-status" id="save-status"></div>
-    </div>
-
-    <!-- Manual entry -->
-    <details class="manual-entry">
-      <summary class="config-label">ENTER A SYSTEM BY HAND</summary>
-
-      <div class="config-section">
-        <label class="config-label">System Name</label>
-        <input id="cfg-name" class="config-input" type="text" placeholder="My P25 System" />
-      </div>
-
-      <div class="config-section">
-        <label class="config-label">Control Channels (MHz, one per line)</label>
-        <textarea id="cfg-freqs" class="config-textarea" rows="4"
-          placeholder="851.0125&#10;851.5125&#10;852.0125"
-          autocorrect="off" spellcheck="false"></textarea>
-      </div>
-
-      <div class="config-row-3">
-        <div class="config-section">
-          <label class="config-label">NAC (hex)</label>
-          <input id="cfg-nac" class="config-input" type="text" placeholder="293" autocorrect="off" />
-        </div>
-        <div class="config-section">
-          <label class="config-label">WACN (hex)</label>
-          <input id="cfg-wacn" class="config-input" type="text" placeholder="BEE00" autocorrect="off" />
-        </div>
-        <div class="config-section">
-          <label class="config-label">SYS ID (hex)</label>
-          <input id="cfg-sysid" class="config-input" type="text" placeholder="1A3" autocorrect="off" />
-        </div>
-      </div>
-
-      <button class="save-btn" id="cfg-save-btn">Save and use</button>
-      <div class="save-status" id="manual-status"></div>
-    </details>
-
-    <!-- Muted groups -->
-    <div class="muted-section">
-      <div class="muted-header">
-        <span class="config-label" style="margin:0">MUTED GROUPS</span>
-        <button class="muted-clear-btn" id="muted-clear-btn">Clear All</button>
-      </div>
-      <ul class="muted-list" id="muted-list">
-        <li class="muted-empty">No muted groups</li>
-      </ul>
-    </div>
-
-    <!-- Backup -->
-    <div class="config-section">
-      <label class="config-label">BACKUP</label>
-      <div class="rr-input-row">
-        <a class="rr-fetch-btn backup-btn" id="backup-download" href="/api/backup" download>Download backup</a>
-        <label class="rr-fetch-btn backup-btn" for="backup-file">Restore…</label>
-        <input id="backup-file" type="file" accept="application/json,.json" hidden />
-      </div>
-      <div class="config-hint" id="backup-auto">Saved systems, talkgroups, mute/lockout lists, analog presets and dongle setup.
-        Your RadioReference sign-in is not included.</div>
-      <div class="rr-status" id="backup-status"></div>
-    </div>
-
-    <!-- LAN mode sign-ins (shown only with LAN mode on) -->
-    <div class="config-section" id="lan-section" hidden>
-      <label class="config-label">LAN SIGN-INS</label>
-      <div class="rr-input-row">
-        <button class="rr-fetch-btn" id="lan-signout-all">Sign out everywhere</button>
-      </div>
-      <div class="config-hint">Ends every LAN sign-in, on every phone and browser (a lost phone, a shared password).
-        Tailscale access is not affected. The password stays the same.</div>
-    </div>
-
-    <!-- Radio unit names -->
-    <div class="config-section">
-      <label class="config-label">RADIO UNIT NAMES</label>
-      <div class="rr-input-row">
-        <input id="unit-rid" class="config-input" type="text" inputmode="numeric" placeholder="Unit ID, e.g. 1234567" />
-        <button class="rr-fetch-btn" id="unit-add">Name it</button>
-      </div>
-      <ul class="muted-list" id="units-list" style="margin-top:8px"></ul>
-    </div>
-
-    <!-- Alerts -->
-    <div class="config-section">
-      <label class="config-label">ALERTS (NTFY)</label>
-      <input id="alert-url" class="config-input" type="url" inputmode="url"
-        placeholder="https://ntfy.sh/your-secret-topic"
-        autocorrect="off" autocapitalize="off" spellcheck="false" />
-      <input id="alert-token" class="config-input" type="password" placeholder="Access token (optional)"
-        autocomplete="off" style="margin-top:8px" />
-      <label class="calls-toggle" style="margin-top:10px">
-        <input type="checkbox" id="alert-watchdog" checked /> Alert when the dongle needs a replug or the control channel is lost
-      </label>
-      <label class="calls-toggle" style="margin-top:6px">
-        <input type="checkbox" id="alert-emergency" checked /> Urgent alert for any P25 emergency call, watched or not
-      </label>
-      <div class="rr-input-row" style="margin-top:8px">
-        <button class="rr-fetch-btn alert-btn" id="alert-save">Save</button>
-        <button class="rr-fetch-btn alert-btn" id="alert-test">Send test</button>
-        <button class="rr-fetch-btn alert-btn" id="alert-token-clear" style="display:none">Clear token</button>
-      </div>
-      <div class="config-hint" id="alert-info">Install the ntfy app, subscribe to a hard-to-guess topic, and paste its address here.
-        Tap 🔔 on a talkgroup in Groups to be alerted when it goes active.</div>
-      <div class="rr-status" id="alert-status"></div>
-    </div>
-  </div>
-
   <!-- ── MONITOR page ─────────────────────────────────────────────────────── -->
   <main id="page-monitor" class="page active">
 
@@ -444,7 +284,6 @@
       <div class="calls-views" role="tablist">
         <button class="calls-view active" data-view="log" role="tab">Log</button>
         <button class="calls-view" data-view="activity" role="tab">Activity</button>
-        <button class="calls-view" data-view="incidents" role="tab" id="calls-incidents-tab" hidden>Incidents</button>
         <select id="calls-system" class="calls-select" aria-label="System" title="Which system's calls to show">
           <option value="@active">This system</option>
           <option value="">All systems</option>
@@ -458,14 +297,6 @@
         <div class="groups-meta" id="activity-meta"></div>
         <div class="groups-meta" id="activity-system"></div>
         <ul class="tg-list" id="activity-list"></ul>
-      </div>
-      <div class="calls-incidents" id="calls-incidents" hidden>
-        <div class="calls-views calls-range" id="incidents-range">
-          <button class="calls-view active" data-hours="24">Last 24 hours</button>
-          <button class="calls-view" data-hours="168">Last 7 days</button>
-        </div>
-        <div class="groups-meta" id="incidents-meta"></div>
-        <ul class="tg-list" id="incidents-list"></ul>
       </div>
       <div class="calls-log" id="calls-log">
       <div class="groups-search-wrap calls-toolbar">
@@ -499,20 +330,6 @@
         <li class="call-item-empty">Loading calls…</li>
       </ul>
       <button class="calls-more" id="calls-more" hidden>Load older calls</button>
-      </div>
-      <div class="calls-footer">
-        <label class="calls-toggle"><input type="checkbox" id="calls-save-audio" /> Save call audio</label>
-        <div class="config-hint" id="calls-usage"></div>
-        <label class="calls-toggle" style="margin-top:8px"><input type="checkbox" id="calls-transcribe" /> Transcribe calls (on this box)</label>
-        <div class="config-hint" id="calls-transcribe-note"></div>
-        <details class="calls-ai" id="calls-ai">
-          <summary>Claude summaries <span id="calls-ai-state" class="calls-ai-state"></span></summary>
-          <label class="calls-toggle" style="margin-top:8px"><input type="checkbox" id="calls-ai-on" /> Summarize calls and group them into incidents</label>
-          <div class="config-hint" id="calls-ai-note"></div>
-          <label class="calls-ai-cap">Monthly cap $ <input type="number" id="calls-ai-cap" min="0" max="1000" step="0.5" inputmode="decimal" /></label>
-          <div class="calls-ai-tg-head">Talkgroups sent to Claude <span class="config-hint">(default: priority 1–2)</span></div>
-          <ul class="calls-ai-tgs" id="calls-ai-tgs"></ul>
-        </details>
       </div>
       <audio id="calls-player" preload="none"></audio>
     </div>
@@ -706,6 +523,283 @@
     </div>
   </main>
 
+  <!-- ── INCIDENTS page (Claude groups calls into incidents) ──────────────── -->
+  <main id="page-incidents" class="page">
+    <div class="groups-page">
+      <div class="calls-views" role="tablist" id="inc-views">
+        <button class="calls-view active" data-iview="active" role="tab">Active <span class="view-count" id="inc-n-active"></span></button>
+        <button class="calls-view" data-iview="saved" role="tab">★ Saved <span class="view-count" id="inc-n-saved"></span></button>
+        <button class="calls-view" data-iview="dismissed" role="tab">Dismissed <span class="view-count" id="inc-n-dismissed"></span></button>
+      </div>
+      <div class="groups-search-wrap calls-toolbar">
+        <input id="inc-search" class="groups-search" type="search"
+          placeholder="Search incidents and what was said…"
+          autocorrect="off" autocapitalize="off" spellcheck="false" />
+      </div>
+      <div class="calls-toolbar calls-toolbar2">
+        <select id="inc-system" class="calls-select" aria-label="System">
+          <option value="@active">This system</option>
+          <option value="">All systems</option>
+        </select>
+        <select id="inc-range" class="calls-select" aria-label="When">
+          <option value="24">Last 24 hours</option>
+          <option value="168">Last 7 days</option>
+          <option value="720">Last 30 days</option>
+          <option value="0">Any time</option>
+        </select>
+      </div>
+      <div class="groups-meta" id="incidents-meta"></div>
+      <ul class="tg-list inc-list" id="incidents-list">
+        <li class="call-item-empty">Loading incidents…</li>
+      </ul>
+      <button class="calls-more" id="inc-more" hidden>Load more incidents</button>
+    </div>
+  </main>
+
+  <!-- ── SETTINGS page (the ⚙ button) ────────────────────────────────────── -->
+  <main id="page-settings" class="page settings-page">
+    <nav class="set-tabs" id="set-tabs" role="tablist" aria-label="Settings sections">
+      <button class="set-tab active" data-sec="system" role="tab">System</button>
+      <button class="set-tab" data-sec="calls" role="tab">Calls</button>
+      <button class="set-tab" data-sec="claude" role="tab">Claude</button>
+      <button class="set-tab" data-sec="alerts" role="tab">Alerts</button>
+      <button class="set-tab" data-sec="units" role="tab">Units &amp; mutes</button>
+      <button class="set-tab" data-sec="backup" role="tab">Backup</button>
+    </nav>
+    <div class="set-body">
+
+    <section class="set-sec active" data-sec="system">
+      <h2 class="set-title">Radio system</h2>
+    <!-- RadioReference account (Premium + app key) -->
+    <div class="config-section">
+      <label class="config-label">RADIOREFERENCE ACCOUNT</label>
+      <div id="rr-signed-in" class="rr-account" hidden>
+        <div class="rr-account-text">
+          <div id="rr-account-name" class="rr-account-name"></div>
+          <div id="rr-account-sub" class="rr-account-sub"></div>
+        </div>
+        <button class="muted-clear-btn" id="rr-signout-btn">Sign out</button>
+      </div>
+      <form id="rr-signin-form" class="rr-signin" autocomplete="on">
+        <input id="rr-user" class="config-input" type="text" placeholder="Username"
+          autocomplete="username" autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <input id="rr-pass" class="config-input" type="password" placeholder="Password"
+          autocomplete="current-password" />
+        <input id="rr-appkey" class="config-input" type="text" placeholder="API app key"
+          autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <button class="rr-fetch-btn rr-signin-btn" id="rr-signin-btn" type="submit">Sign in</button>
+        <div class="config-hint">Needs a RadioReference Premium account and an API app key
+          (request one at radioreference.com/account/api/apply). Saved only on this server.</div>
+      </form>
+      <div class="rr-status" id="rr-account-status"></div>
+    </div>
+
+    <div class="config-section">
+      <label class="config-label">IMPORT TRUNKED SYSTEM</label>
+      <div class="rr-input-row">
+        <input id="rr-url" class="config-input" type="text" inputmode="url"
+          placeholder="System ID or radioreference.com/db/sid/XXXX link"
+          autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <button class="rr-fetch-btn" id="rr-fetch-btn">Import</button>
+      </div>
+      <div class="rr-status" id="rr-status"></div>
+    </div>
+
+    <!-- Saved systems -->
+    <div class="config-section">
+      <div class="muted-header">
+        <span class="config-label" style="margin:0">SAVED SYSTEMS</span>
+        <button class="rr-fetch-btn ed-small" id="new-system-btn">+ New system</button>
+      </div>
+      <ul class="systems-list" id="systems-list">
+        <li class="muted-empty">No saved systems yet</li>
+      </ul>
+      <div class="save-status" id="save-status"></div>
+    </div>
+
+    <!-- Manual entry -->
+    <details class="manual-entry">
+      <summary class="config-label">ENTER A SYSTEM BY HAND</summary>
+
+      <div class="config-section">
+        <label class="config-label">System Name</label>
+        <input id="cfg-name" class="config-input" type="text" placeholder="My P25 System" />
+      </div>
+
+      <div class="config-section">
+        <label class="config-label">Control Channels (MHz, one per line)</label>
+        <textarea id="cfg-freqs" class="config-textarea" rows="4"
+          placeholder="851.0125&#10;851.5125&#10;852.0125"
+          autocorrect="off" spellcheck="false"></textarea>
+      </div>
+
+      <div class="config-row-3">
+        <div class="config-section">
+          <label class="config-label">NAC (hex)</label>
+          <input id="cfg-nac" class="config-input" type="text" placeholder="293" autocorrect="off" />
+        </div>
+        <div class="config-section">
+          <label class="config-label">WACN (hex)</label>
+          <input id="cfg-wacn" class="config-input" type="text" placeholder="BEE00" autocorrect="off" />
+        </div>
+        <div class="config-section">
+          <label class="config-label">SYS ID (hex)</label>
+          <input id="cfg-sysid" class="config-input" type="text" placeholder="1A3" autocorrect="off" />
+        </div>
+      </div>
+
+      <button class="save-btn" id="cfg-save-btn">Save and use</button>
+      <div class="save-status" id="manual-status"></div>
+    </details>
+
+    </section>
+
+    <section class="set-sec" data-sec="calls">
+      <h2 class="set-title">Calls</h2>
+      <div class="config-section">
+        <label class="config-label">RECORDING</label>
+        <label class="calls-toggle"><input type="checkbox" id="calls-save-audio" /> Save call audio</label>
+        <div class="config-hint" id="calls-usage"></div>
+      </div>
+      <div class="config-section">
+        <label class="config-label">HOW LONG TO KEEP</label>
+        <div class="set-row">
+          <label for="keep-days">Calls</label>
+          <select id="keep-days" class="calls-select set-select">
+            <option value="1">1 day</option><option value="3">3 days</option><option value="7">1 week</option>
+            <option value="14">2 weeks</option><option value="30">30 days</option><option value="60">60 days</option>
+            <option value="90">90 days</option><option value="180">6 months</option><option value="365">1 year</option>
+            <option value="0">No limit</option>
+          </select>
+        </div>
+        <div class="set-row">
+          <label for="keep-mb">Call audio, at most</label>
+          <select id="keep-mb" class="calls-select set-select">
+            <option value="500">500 MB</option><option value="1000">1 GB</option><option value="2000">2 GB</option>
+            <option value="5000">5 GB</option><option value="10000">10 GB</option><option value="20000">20 GB</option>
+            <option value="50000">50 GB</option><option value="100000">100 GB</option>
+          </select>
+        </div>
+        <div class="set-row">
+          <label for="inc-keep-days">Incidents</label>
+          <select id="inc-keep-days" class="calls-select set-select">
+            <option value="7">1 week</option><option value="30">30 days</option><option value="90">90 days</option>
+            <option value="180">6 months</option><option value="365">1 year</option><option value="0">Until I delete them</option>
+          </select>
+        </div>
+        <div class="config-hint">Older calls are deleted, then the oldest audio once the space limit is reached.
+          Starred calls and the calls of a saved incident are always kept. Incidents can outlast their calls:
+          the title and summary stay readable.</div>
+        <div class="rr-status" id="keep-status"></div>
+      </div>
+      <div class="config-section">
+        <label class="config-label">TRANSCRIPTS</label>
+        <label class="calls-toggle"><input type="checkbox" id="calls-transcribe" /> Transcribe calls (on this box)</label>
+        <div class="config-hint" id="calls-transcribe-note"></div>
+      </div>
+    </section>
+
+    <section class="set-sec" data-sec="claude">
+      <h2 class="set-title">Claude summaries <span id="calls-ai-state" class="calls-ai-state"></span></h2>
+      <div class="config-section">
+        <label class="calls-toggle"><input type="checkbox" id="calls-ai-on" /> Summarize calls and group them into incidents</label>
+        <div class="config-hint" id="calls-ai-note"></div>
+        <label class="calls-ai-cap">Monthly cap $ <input type="number" id="calls-ai-cap" min="0" max="1000" step="0.5" inputmode="decimal" /></label>
+      </div>
+      <div class="config-section">
+        <div class="muted-header">
+          <span class="config-label" style="margin:0">TALKGROUPS SENT TO CLAUDE</span>
+          <select id="ai-system" class="calls-select" aria-label="System"></select>
+        </div>
+        <input id="ai-tg-search" class="groups-search set-search" type="search" placeholder="Find a talkgroup…"
+          autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <div class="config-hint" id="ai-tg-count">Default: priority 1–2 talkgroups.</div>
+        <ul class="calls-ai-tgs" id="calls-ai-tgs"></ul>
+      </div>
+    </section>
+
+    <section class="set-sec" data-sec="alerts">
+      <h2 class="set-title">Alerts</h2>
+    <!-- Alerts -->
+    <div class="config-section">
+      <label class="config-label">ALERTS (NTFY)</label>
+      <input id="alert-url" class="config-input" type="url" inputmode="url"
+        placeholder="https://ntfy.sh/your-secret-topic"
+        autocorrect="off" autocapitalize="off" spellcheck="false" />
+      <input id="alert-token" class="config-input" type="password" placeholder="Access token (optional)"
+        autocomplete="off" style="margin-top:8px" />
+      <label class="calls-toggle" style="margin-top:10px">
+        <input type="checkbox" id="alert-watchdog" checked /> Alert when the dongle needs a replug or the control channel is lost
+      </label>
+      <label class="calls-toggle" style="margin-top:6px">
+        <input type="checkbox" id="alert-emergency" checked /> Urgent alert for any P25 emergency call, watched or not
+      </label>
+      <div class="rr-input-row" style="margin-top:8px">
+        <button class="rr-fetch-btn alert-btn" id="alert-save">Save</button>
+        <button class="rr-fetch-btn alert-btn" id="alert-test">Send test</button>
+        <button class="rr-fetch-btn alert-btn" id="alert-token-clear" style="display:none">Clear token</button>
+      </div>
+      <div class="config-hint" id="alert-info">Install the ntfy app, subscribe to a hard-to-guess topic, and paste its address here.
+        Tap 🔔 on a talkgroup in Groups to be alerted when it goes active.</div>
+      <div class="rr-status" id="alert-status"></div>
+    </div>
+    </section>
+
+    <section class="set-sec" data-sec="units">
+      <h2 class="set-title">Units &amp; mutes</h2>
+    <!-- Radio unit names -->
+    <div class="config-section">
+      <label class="config-label">RADIO UNIT NAMES</label>
+      <div class="rr-input-row">
+        <input id="unit-rid" class="config-input" type="text" inputmode="numeric" placeholder="Unit ID, e.g. 1234567" />
+        <button class="rr-fetch-btn" id="unit-add">Name it</button>
+      </div>
+      <ul class="muted-list" id="units-list" style="margin-top:8px"></ul>
+    </div>
+
+    <!-- Muted groups -->
+    <div class="muted-section">
+      <div class="muted-header">
+        <span class="config-label" style="margin:0">MUTED GROUPS</span>
+        <button class="muted-clear-btn" id="muted-clear-btn">Clear All</button>
+      </div>
+      <ul class="muted-list" id="muted-list">
+        <li class="muted-empty">No muted groups</li>
+      </ul>
+    </div>
+
+    </section>
+
+    <section class="set-sec" data-sec="backup">
+      <h2 class="set-title">Backup &amp; sign-ins</h2>
+    <!-- Backup -->
+    <div class="config-section">
+      <label class="config-label">BACKUP</label>
+      <div class="rr-input-row">
+        <a class="rr-fetch-btn backup-btn" id="backup-download" href="/api/backup" download>Download backup</a>
+        <label class="rr-fetch-btn backup-btn" for="backup-file">Restore…</label>
+        <input id="backup-file" type="file" accept="application/json,.json" hidden />
+      </div>
+      <div class="config-hint" id="backup-auto">Saved systems, talkgroups, mute/lockout lists, analog presets and dongle setup.
+        Your RadioReference sign-in is not included.</div>
+      <div class="rr-status" id="backup-status"></div>
+    </div>
+
+    <!-- LAN mode sign-ins (shown only with LAN mode on) -->
+    <div class="config-section" id="lan-section" hidden>
+      <label class="config-label">LAN SIGN-INS</label>
+      <div class="rr-input-row">
+        <button class="rr-fetch-btn" id="lan-signout-all">Sign out everywhere</button>
+      </div>
+      <div class="config-hint">Ends every LAN sign-in, on every phone and browser (a lost phone, a shared password).
+        Tailscale access is not affected. The password stays the same.</div>
+    </div>
+
+    </section>
+
+    </div>
+  </main>
+
   <!-- Bottom Nav -->
   <nav class="bottom-nav">
     <button class="nav-tab active" data-page="monitor">
@@ -719,6 +813,12 @@
         <circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>
       </svg>
       <span>Calls</span>
+    </button>
+    <button class="nav-tab" data-page="incidents" id="nav-incidents" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 22V4"/><path d="M4 4h12l-2 4 2 4H4"/>
+      </svg>
+      <span>Incidents</span>
     </button>
     <button class="nav-tab" data-page="groups">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -870,6 +970,8 @@
   <script src="receivers.js"></script>
   <script src="analog.js"></script>
   <script src="calls.js"></script>
+  <script src="incidents.js"></script>
+  <script src="settings.js"></script>
   <script src="learn.js"></script>
   <script src="editor.js"></script>
 </body>
