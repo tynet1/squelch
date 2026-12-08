@@ -26,3 +26,5 @@ config/squelch_units.tsv
 config/sdrtrunk.json
 config/sdrtrunk.tmp
 sdrtrunk/
+# Learn mode sweep CSVs (SQUELCH_DATA_DIR/learn)
+config/learn/
