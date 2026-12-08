@@ -8,7 +8,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Intel image: the arm64 macOS pool often has no capacity for free jobs.
+    runs-on: macos-15-intel
     timeout-minutes: 40
     defaults:
       run:
