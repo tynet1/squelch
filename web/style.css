@@ -1488,7 +1488,7 @@ select.calls-select {
   border: 1px solid var(--border); background: var(--surface2);
   color: var(--text); font: inherit; cursor: pointer; flex-shrink: 0;
 }
-.calls-footer { padding: 8px 16px 16px; border-top: 1px solid var(--border); flex-shrink: 0; }
+.calls-footer { padding: 8px 16px 16px; border-top: 1px solid var(--border); flex-shrink: 0; max-height: 55vh; overflow-y: auto; }
 .calls-toggle { display: flex; align-items: center; gap: 8px; font-size: 14px; margin-bottom: 4px; }
 .calls-toggle input { width: 18px; height: 18px; accent-color: var(--accent); }
 
@@ -1520,8 +1520,8 @@ select.calls-select {
 .calls-view.active { color: var(--accent); border-color: var(--accent); background: var(--accent-dim); }
 .calls-range { padding-top: 8px; padding-bottom: 8px; }
 .calls-range .calls-view { font-size: 12px; padding: 6px; }
-.calls-log, .calls-activity { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.calls-log[hidden], .calls-activity[hidden] { display: none; }
+.calls-log, .calls-activity, .calls-incidents { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.calls-log[hidden], .calls-activity[hidden], .calls-incidents[hidden] { display: none; }
 .act-row { align-items: flex-start; }
 .act-name { cursor: pointer; }
 .act-bars { display: flex; align-items: flex-end; gap: 2px; height: 28px; margin-top: 6px; }
@@ -1974,3 +1974,41 @@ select.ed-chip { -webkit-appearance: none; appearance: none; }
 @media (min-width: 1700px) {
   .ed-body { padding: 0 calc((100vw - 1700px) / 2); }
 }
+
+/* ── Claude summaries and incidents ───────────────────────────────────────── */
+.call-summary { flex-basis: 100%; font-size: 13px; color: var(--text); margin-top: 2px; }
+.call-incs { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.inc-chip {
+  font: inherit; font-size: 12px; padding: 3px 9px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--surface2); color: var(--text);
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.inc-chip.p-high, .inc-badge.p-high { border-color: #f87171; color: #fca5a5; }
+.inc-chip.is-closed { opacity: .6; }
+.inc-item { flex-direction: column; align-items: stretch; gap: 6px; }
+.inc-head { display: flex; gap: 10px; align-items: flex-start; }
+.inc-icon { font-size: 20px; line-height: 1.2; }
+.inc-main { flex: 1; min-width: 0; }
+.inc-title { font: inherit; font-weight: 600; font-size: 15px; background: none; border: 0; color: var(--text);
+  padding: 0; text-align: left; cursor: pointer; }
+.inc-bits { font-size: 12px; color: var(--text-dim); }
+.inc-badge { font-size: 11px; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border); margin-left: 4px; }
+.inc-summary { font-size: 13px; line-height: 1.4; }
+.inc-item.is-closed .inc-title { color: var(--text-dim); }
+.inc-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.inc-actions .calls-view { font-size: 12px; padding: 6px 10px; }
+.inc-calls { list-style: none; margin: 0; padding: 0; border-left: 2px solid var(--border); }
+.inc-call { display: flex; gap: 8px; align-items: flex-start; padding: 6px 0 6px 10px; }
+.inc-call .rel-info { flex: 1; min-width: 0; }
+.calls-ai { margin-top: 10px; font-size: 14px; }
+.calls-ai > summary { cursor: pointer; color: var(--text); }
+.calls-ai-state { font-size: 12px; color: var(--text-dim); margin-left: 6px; }
+.calls-ai-cap { display: flex; align-items: center; gap: 6px; margin: 8px 0; font-size: 14px; }
+.calls-ai-cap input { width: 90px; height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface2); color: var(--text); font: inherit; }
+.calls-ai-tg-head { margin-top: 6px; font-size: 13px; }
+.calls-ai-tgs { list-style: none; margin: 4px 0 0; padding: 0; max-height: 220px; overflow-y: auto; }
+.calls-ai-tgs li { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 13px; }
+.calls-ai-tgs input { width: 18px; height: 18px; accent-color: var(--accent); }
+.calls-ai-tgs .tg-def { color: var(--text-dim); font-size: 11px; }
+.calls-ai-tgs button { font: inherit; font-size: 11px; background: none; border: 0; color: var(--accent); cursor: pointer; }

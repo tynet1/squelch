@@ -25,3 +25,4 @@ config/backups/
 config/squelch_units.tsv
 # Learn mode sweep CSVs (SQUELCH_DATA_DIR/learn)
 config/learn/
+config/whisper-models/

@@ -434,6 +434,7 @@
       <div class="calls-views" role="tablist">
         <button class="calls-view active" data-view="log" role="tab">Log</button>
         <button class="calls-view" data-view="activity" role="tab">Activity</button>
+        <button class="calls-view" data-view="incidents" role="tab" id="calls-incidents-tab" hidden>Incidents</button>
         <select id="calls-system" class="calls-select" aria-label="System" title="Which system's calls to show">
           <option value="@active">This system</option>
           <option value="">All systems</option>
@@ -447,6 +448,14 @@
         <div class="groups-meta" id="activity-meta"></div>
         <div class="groups-meta" id="activity-system"></div>
         <ul class="tg-list" id="activity-list"></ul>
+      </div>
+      <div class="calls-incidents" id="calls-incidents" hidden>
+        <div class="calls-views calls-range" id="incidents-range">
+          <button class="calls-view active" data-hours="24">Last 24 hours</button>
+          <button class="calls-view" data-hours="168">Last 7 days</button>
+        </div>
+        <div class="groups-meta" id="incidents-meta"></div>
+        <ul class="tg-list" id="incidents-list"></ul>
       </div>
       <div class="calls-log" id="calls-log">
       <div class="groups-search-wrap calls-toolbar">
@@ -486,6 +495,14 @@
         <div class="config-hint" id="calls-usage"></div>
         <label class="calls-toggle" style="margin-top:8px"><input type="checkbox" id="calls-transcribe" /> Transcribe calls (on this box)</label>
         <div class="config-hint" id="calls-transcribe-note"></div>
+        <details class="calls-ai" id="calls-ai">
+          <summary>Claude summaries <span id="calls-ai-state" class="calls-ai-state"></span></summary>
+          <label class="calls-toggle" style="margin-top:8px"><input type="checkbox" id="calls-ai-on" /> Summarize calls and group them into incidents</label>
+          <div class="config-hint" id="calls-ai-note"></div>
+          <label class="calls-ai-cap">Monthly cap $ <input type="number" id="calls-ai-cap" min="0" max="1000" step="0.5" inputmode="decimal" /></label>
+          <div class="calls-ai-tg-head">Talkgroups sent to Claude <span class="config-hint">(default: priority 1–2)</span></div>
+          <ul class="calls-ai-tgs" id="calls-ai-tgs"></ul>
+        </details>
       </div>
       <audio id="calls-player" preload="none"></audio>
     </div>
