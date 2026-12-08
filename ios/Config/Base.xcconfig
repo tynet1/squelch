@@ -1,0 +1,8 @@
+// Shared build settings. Signing is per person: copy Local.xcconfig.example
+// to Local.xcconfig (git-ignored) and put your Apple team ID there, or pick
+// your team in Xcode under Signing & Capabilities.
+PRODUCT_BUNDLE_IDENTIFIER = com.tynet1.squelch
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+
+#include? "Local.xcconfig"

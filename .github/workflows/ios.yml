@@ -1,0 +1,51 @@
+name: iOS
+
+on:
+  push:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  pull_request:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen
+      - name: Pick a simulator
+        id: sim
+        run: |
+          xcodebuild -version
+          name=$(xcrun simctl list devices available -j | python3 -c '
+          import json,sys
+          d=json.load(sys.stdin)["devices"]
+          names=[x["name"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")]
+          print(sorted(names)[-1] if names else "")')
+          echo "Using $name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Build and test
+        run: |
+          set -o pipefail
+          xcodebuild test -project Squelch.xcodeproj -scheme Squelch \
+            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
+            -resultBundlePath build/Results.xcresult \
+            CODE_SIGNING_ALLOWED=NO | tail -200
+      - name: Export screenshots
+        if: always()
+        run: |
+          mkdir -p build/screens
+          xcrun xcresulttool export attachments --path build/Results.xcresult --output-path build/screens || true
+          ls -la build/screens || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-screenshots
+          path: ios/build/screens
+          if-no-files-found: ignore
