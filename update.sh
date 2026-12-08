@@ -174,6 +174,7 @@ else
     if [ "$NEW_SCHEMA" != "$OLD_SCHEMA" ] && [ -f "$DB.bak-v$OLD_SCHEMA" ]; then
         # The new code migrated the database; the old code refuses a newer one.
         echo -e "    sudo systemctl stop op25-web"
+        echo -e "    rm -f '$DB-wal' '$DB-shm'"
         echo -e "    cp '$DB.bak-v$OLD_SCHEMA' '$DB'"
     fi
     echo -e "    git checkout $OLD_HEAD && ./update.sh --no-pull${NC}"
