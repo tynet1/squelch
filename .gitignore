@@ -30,7 +30,3 @@ sdrtrunk/
 config/learn/
 # Whisper model cache (call transcripts)
 config/whisper-models/
-# SDRTrunk (sdrtrunk branch); ignored here too so switching branches leaves a clean tree
-config/sdrtrunk.json
-config/sdrtrunk.tmp
-sdrtrunk/
