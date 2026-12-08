@@ -94,7 +94,7 @@ Squelch's OP25s and web server listen on localhost ports. If another program on 
 
 Learn mode checks its port before a run and refuses to start if it's taken. A candidate whose check couldn't start OP25 is marked "not checked (OP25 error)" with the reason, not "not P25", and a run whose first three checks all fail to start stops with the reason.
 
-If an update adds a database change, the first start copies `config/squelch.db` to `config/squelch.db.bak-v<N>` before changing it. To go back to an older version after that, restore that copy too.
+If an update adds a database change, the first start copies `config/squelch.db` to `config/squelch.db.bak-v<N>` before changing it. To go back to an older version after that, restore that copy too (with op25-web stopped, deleting `squelch.db-wal` and `squelch.db-shm` first).
 
 ---
 
