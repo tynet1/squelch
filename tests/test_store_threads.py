@@ -35,7 +35,8 @@ def test_transaction_holds_out_other_threads(tmp_path):
     seen = []
     with s._db:
         s._db.execute("INSERT INTO settings(key, value) VALUES('a', '1')")
-        t = threading.Thread(target=lambda: seen.append(s.get_setting("a")))
+        t = threading.Thread(target=lambda: seen.append(
+            s._db.execute("SELECT value FROM settings WHERE key='a'").fetchone()[0]))
         t.start()
         t.join(0.2)
         assert t.is_alive()          # waits for the transaction to finish

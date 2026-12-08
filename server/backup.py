@@ -144,6 +144,7 @@ def restore(store, data: dict, files: Optional[dict[str, Path]] = None) -> dict:
                 raise BackupError(f"Could not restore the database: {e}")
         finally:
             db.isolation_level = level
+            store.reload_settings()
 
     for name, path in files.items():
         if name not in data.get("files", {}):
