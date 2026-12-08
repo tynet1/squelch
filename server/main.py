@@ -29,6 +29,7 @@ from . import analog
 from . import backup
 from .calls import CallLog, EXPORT_MAX, export_csv, export_rows, export_zip
 from .transcribe import Transcriber
+from .summarize import Summarizer
 from . import alerts
 from .security import RequestGuard
 from .signal_quality import SignalMeter
@@ -207,6 +208,15 @@ async def _broadcast(payload: str):
 notifier = alerts.Notifier(store)
 
 
+async def _summarized(ids: list[int]) -> None:
+    found = await asyncio.to_thread(store.summaries_for, ids)
+    await _broadcast(json.dumps({"type": "summaries", "calls": {str(k): v for k, v in found.items()}}))
+
+
+# Claude summaries + incidents from transcripts, opt-in (summarize.py)
+summarizer = Summarizer(store, notify=notifier.send, on_change=_summarized)
+
+
 async def _watchdog_changed(snapshot: dict):
     await _broadcast(json.dumps(snapshot))
     alerts.fire(notifier.watchdog(snapshot))
@@ -301,6 +311,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(backup.daily_loop(store)),
         asyncio.create_task(call_log.run()),
         asyncio.create_task(transcriber.run()),
+        asyncio.create_task(summarizer.run()),
     ]
     yield
     for task in tasks:
@@ -1765,23 +1776,32 @@ def _call_system(system: Optional[str]) -> Optional[str]:
 def _with_transcripts(rows: list[dict]) -> list[dict]:
     """Each call's transcript (text, and status: done/empty/error), or none yet."""
     found = store.transcripts_for([r["id"] for r in rows])
+    sums = store.summaries_for([r["id"] for r in rows])
     for r in rows:
         t = found.get(r["id"])
         r["transcript"] = t["text"] if t else None
         r["transcript_status"] = t["status"] if t else None
+        s = sums.get(r["id"]) or {}
+        r["summary"] = s.get("summary") or None
+        r["incidents"] = s.get("incidents") or []
     return rows
 
 
 @app.get("/api/calls")
 async def calls_list(tgid: Optional[int] = None, q: str = "", before: Optional[float] = None,
                      kept: bool = False, limit: int = 50, sort: CallSort = "newest",
-                     offset: int = 0, system: Optional[str] = None, said: str = ""):
-    """said: only calls whose transcript has these words ("a phrase", pre*)."""
+                     offset: int = 0, system: Optional[str] = None, said: str = "",
+                     incident: Optional[int] = None):
+    """said: only calls whose transcript has these words ("a phrase", pre*).
+    incident: only that incident's calls (any system)."""
     sys_name = _call_system(system)
-    rows = await asyncio.to_thread(lambda: _with_transcripts(store.list_calls(
-        tgid, q.strip()[:100], before, None, kept, limit, sort=sort, offset=offset, system=sys_name,
-        said=said.strip()[:200])))
-    return rows
+
+    def fetch():
+        ids = store.incident_call_ids(incident) if incident is not None else None
+        return _with_transcripts(store.list_calls(
+            tgid, q.strip()[:100], before, None, kept, limit, sort=sort, offset=offset,
+            system=None if ids is not None else sys_name, said=said.strip()[:200], ids=ids))
+    return await asyncio.to_thread(fetch)
 
 
 @app.get("/api/calls/talkgroups")
@@ -1904,6 +1924,111 @@ async def call_transcript(call_id: int):
     if t is None:
         raise HTTPException(404, "No transcript for this call yet")
     return t
+
+
+# ── Claude summaries and incidents (summarize.py) ──────────────────────────
+@app.get("/api/ai")
+async def ai_status():
+    """Is a key set (never the key itself), is it on, this month's spend."""
+    return await asyncio.to_thread(summarizer.status)
+
+
+class AiSettings(BaseModel):
+    enabled: Optional[bool] = None
+    cap_usd: Optional[float] = None
+
+
+@app.put("/api/ai")
+async def ai_update(body: AiSettings):
+    if body.cap_usd is not None:
+        if not 0 <= body.cap_usd <= 1000:
+            raise HTTPException(400, "The monthly cap must be between $0 and $1,000")
+        await asyncio.to_thread(summarizer.set_cap, body.cap_usd)
+    if body.enabled is not None:
+        if body.enabled and not summarizer.has_key():
+            raise HTTPException(409, "No API key: add ANTHROPIC_API_KEY=... to squelch.env, then "
+                                     "sudo systemctl restart op25-web")
+        await asyncio.to_thread(summarizer.set_enabled, body.enabled)
+    return await asyncio.to_thread(summarizer.status)
+
+
+@app.get("/api/ai/talkgroups")
+async def ai_talkgroups(system: Optional[str] = "@active"):
+    """Talkgroups heard, and whether their calls go to Claude."""
+    return await asyncio.to_thread(summarizer.talkgroups, _call_system(system))
+
+
+class AiTalkgroup(BaseModel):
+    system: str = ""
+    tgid: int
+    send: Optional[bool] = None     # None: back to the default (priority)
+
+
+@app.put("/api/ai/talkgroups")
+async def ai_talkgroup_set(body: AiTalkgroup):
+    await asyncio.to_thread(store.set_ai_talkgroup, body.system[:200], body.tgid, body.send)
+    summarizer.poke()
+    return {"ok": True}
+
+
+@app.get("/api/incidents")
+async def incidents_list(system: Optional[str] = "@active", hours: float = 24, status: str = ""):
+    since = time.time() - max(1.0, min(hours, 24 * 31)) * 3600
+    st = status if status in ("open", "closed") else None
+    return await asyncio.to_thread(store.list_incidents, _call_system(system), since, st, 200)
+
+
+def _incident_or_404(incident_id: int) -> dict:
+    inc = store.get_incident(incident_id)
+    if not inc:
+        raise HTTPException(404, "Incident not found")
+    return inc
+
+
+@app.get("/api/incidents/{incident_id}")
+async def incident_get(incident_id: int):
+    """An incident with its calls (oldest first), their transcripts and summaries."""
+    def build():
+        inc = _incident_or_404(incident_id)
+        ids = store.incident_call_ids(incident_id)
+        inc["calls"] = _with_transcripts(store.list_calls(ids=ids, sort="oldest", limit=500)) if ids else []
+        return inc
+    return await asyncio.to_thread(build)
+
+
+class IncidentUpdate(BaseModel):
+    title: Optional[str] = None
+    summary: Optional[str] = None
+    priority: Optional[Literal["low", "normal", "high"]] = None
+    status: Optional[Literal["open", "closed"]] = None
+
+
+@app.patch("/api/incidents/{incident_id}")
+async def incident_update(incident_id: int, body: IncidentUpdate):
+    _incident_or_404(incident_id)
+    title = body.title.strip()[:200] if body.title is not None else None
+    if title == "":
+        raise HTTPException(400, "A title can't be empty")
+    await asyncio.to_thread(store.update_incident, incident_id, title=title,
+                            summary=body.summary[:1000] if body.summary is not None else None,
+                            priority=body.priority, status=body.status)
+    return store.get_incident(incident_id)
+
+
+@app.delete("/api/incidents/{incident_id}/calls/{call_id}")
+async def incident_drop_call(incident_id: int, call_id: int):
+    """Take a call out of an incident (Claude put it in the wrong one)."""
+    if not await asyncio.to_thread(store.unlink_call, incident_id, call_id):
+        raise HTTPException(404, "That call isn't in this incident")
+    return {"ok": True}
+
+
+@app.delete("/api/incidents/{incident_id}")
+async def incident_delete(incident_id: int):
+    """Forget an incident (its calls stay)."""
+    if not await asyncio.to_thread(store.delete_incident, incident_id):
+        raise HTTPException(404, "Incident not found")
+    return {"ok": True}
 
 
 RELATED_WINDOW = 600     # seconds either side of a call for "related" calls
