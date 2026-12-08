@@ -365,6 +365,14 @@ def _v12_calls_system_index(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX calls_system_tgid ON calls(system, tgid, started, tag)")
 
 
+def _v13_incident_saved(db: sqlite3.Connection) -> None:
+    """Incidents can be saved (kept, with their calls, past any retention
+    limit) or dismissed (hidden from the list but kept, so they can be looked
+    at again or restored). dismissed is when, 0 = not dismissed."""
+    db.execute("ALTER TABLE incidents ADD COLUMN saved INTEGER NOT NULL DEFAULT 0")
+    db.execute("ALTER TABLE incidents ADD COLUMN dismissed REAL NOT NULL DEFAULT 0")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
@@ -378,6 +386,7 @@ MIGRATIONS = [
     (10, _v10_learned_site_nac),
     (11, _v11_summaries),
     (12, _v12_calls_system_index),
+    (13, _v13_incident_saved),
 ]
 
 
@@ -1108,21 +1117,27 @@ class Store:
     def call_audio_bytes(self) -> int:
         return self._db.execute("SELECT COALESCE(SUM(size),0) FROM calls WHERE file IS NOT NULL").fetchone()[0]
 
+    # Calls that belong to a saved incident are kept, like starred calls.
+    _UNKEPT = ("keep=0 AND id NOT IN (SELECT ic.call_id FROM incident_calls ic "
+               "JOIN incidents i ON i.id=ic.incident_id WHERE i.saved=1)")
+
     def prune_calls(self, older_than: float, keep_bytes: int) -> list[str]:
         """Forget unstarred calls started before older_than, then drop the audio
         of the oldest unstarred calls until the total is under keep_bytes.
-        Returns the audio files to delete."""
+        Calls in a saved incident count as starred. Returns the audio files
+        to delete."""
         files = []
+        unkept = self._UNKEPT
         with self._lock, self._db:
             for r in self._db.execute(
-                    "SELECT file FROM calls WHERE keep=0 AND started<? AND file IS NOT NULL", (older_than,)):
+                    f"SELECT file FROM calls WHERE {unkept} AND started<? AND file IS NOT NULL", (older_than,)):
                 files.append(r["file"])
-            self._db.execute("DELETE FROM calls WHERE keep=0 AND started<?", (older_than,))
+            self._db.execute(f"DELETE FROM calls WHERE {unkept} AND started<?", (older_than,))
             total = self._db.execute(
                 "SELECT COALESCE(SUM(size),0) FROM calls WHERE file IS NOT NULL").fetchone()[0]
             if total > keep_bytes:
                 for r in self._db.execute(
-                        "SELECT id, file, size FROM calls WHERE keep=0 AND file IS NOT NULL "
+                        f"SELECT id, file, size FROM calls WHERE {unkept} AND file IS NOT NULL "
                         "ORDER BY started").fetchall():
                     if total <= keep_bytes:
                         break
@@ -1290,7 +1305,7 @@ class Store:
                      "priority": r["priority"], "status": r["status"]})
         return out
 
-    INCIDENT_FIELDS = ("title", "summary", "kind", "priority", "status")
+    INCIDENT_FIELDS = ("title", "summary", "kind", "priority", "status", "saved", "dismissed")
 
     def add_incident(self, system: str, title: str, first: float, **fields) -> int:
         now = time.time()
@@ -1344,7 +1359,9 @@ class Store:
                     (system, f["title"][:200], f["summary"], f["kind"], f["priority"],
                      f["first"], f["first"], now, now)).lastrowid
             for iid, fields in updates:
-                cols = {k: v for k, v in fields.items() if k in self.INCIDENT_FIELDS and v is not None}
+                # Claude may change what an incident says, never whether you saved or dismissed it.
+                cols = {k: v for k, v in fields.items()
+                        if k in self.INCIDENT_FIELDS and k not in ("saved", "dismissed") and v is not None}
                 if cols:
                     self._db.execute(
                         f"UPDATE incidents SET {','.join(f'{k}=?' for k in cols)}, updated=? WHERE id=?",
@@ -1384,9 +1401,16 @@ class Store:
         row = self._db.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
         return dict(row) if row else None
 
+    INCIDENT_VIEWS = ("active", "saved", "dismissed", "all")
+
     def list_incidents(self, system: Optional[str] = None, since: Optional[float] = None,
-                       status: Optional[str] = None, limit: int = 100) -> list[dict]:
-        """Incidents, most recently active first, with their talkgroups and call count."""
+                       status: Optional[str] = None, limit: int = 100, *,
+                       view: str = "all", q: str = "", offset: int = 0) -> list[dict]:
+        """Incidents, most recently active first, with their talkgroups and call count.
+
+        view: active (not dismissed), saved, dismissed, or all.
+        q: words in the title or summary, a talkgroup name, or what was said
+           in one of its calls (transcript search, like the Calls tab's)."""
         where, args = [], []
         if system is not None:
             where.append("i.system=?"); args.append(system)
@@ -1394,18 +1418,48 @@ class Store:
             where.append("i.last>=?"); args.append(since)
         if status:
             where.append("i.status=?"); args.append(status)
+        if view == "active":
+            where.append("i.dismissed=0")
+        elif view == "saved":
+            where.append("i.saved=1")
+        elif view == "dismissed":
+            where.append("i.dismissed>0")
+        q = (q or "").strip()[:200]
+        if q:
+            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            ors = ["i.title LIKE ? ESCAPE '\\'", "i.summary LIKE ? ESCAPE '\\'",
+                   "i.id IN (SELECT ic2.incident_id FROM incident_calls ic2 JOIN calls c2 ON c2.id=ic2.call_id "
+                   "WHERE c2.tag LIKE ? ESCAPE '\\' OR CAST(c2.tgid AS TEXT)=?)"]
+            args += [like, like, like, q]
+            said_sql, said_val = self._said_filter(q)
+            if said_sql is not None:
+                ors.append("i.id IN (SELECT ic3.incident_id FROM incident_calls ic3 WHERE ic3.call_id IN "
+                           f"(SELECT id FROM calls WHERE {said_sql}))")
+                args.append(said_val)
+            where.append("(" + " OR ".join(ors) + ")")
         sql = ("""SELECT i.*, COUNT(c.id) AS calls,
                          GROUP_CONCAT(DISTINCT COALESCE(NULLIF(c.tag,''), 'TG ' || c.tgid)) AS talkgroups
                   FROM incidents i LEFT JOIN incident_calls ic ON ic.incident_id=i.id
                   LEFT JOIN calls c ON c.id=ic.call_id""" +
                (" WHERE " + " AND ".join(where) if where else "") +
-               " GROUP BY i.id ORDER BY i.last DESC LIMIT ?")
-        args.append(max(1, min(int(limit), 500)))
+               " GROUP BY i.id ORDER BY i.last DESC, i.id DESC LIMIT ? OFFSET ?")
+        args += [max(1, min(int(limit), 500)), max(0, int(offset))]
         with self._lock:
             rows = [dict(r) for r in self._db.execute(sql, args)]
         for r in rows:
             r["talkgroups"] = [t for t in (r["talkgroups"] or "").split(",") if t]
         return rows
+
+    def incident_counts(self, system: Optional[str] = None) -> dict:
+        """How many incidents each view holds (for the Incidents page's tabs)."""
+        sys_sql, args = (" WHERE system=?", [system]) if system is not None else ("", [])
+        with self._lock:
+            r = self._db.execute(
+                "SELECT COUNT(*) AS total, COALESCE(SUM(dismissed=0),0) AS active, "
+                "COALESCE(SUM(dismissed=0 AND status='open'),0) AS open, "
+                f"COALESCE(SUM(saved=1),0) AS saved, COALESCE(SUM(dismissed>0),0) AS dismissed FROM incidents{sys_sql}",
+                args).fetchone()
+        return dict(r)
 
     def incident_call_ids(self, incident_id: int) -> list[int]:
         with self._lock:
@@ -1418,11 +1472,14 @@ class Store:
             cur = self._db.execute("DELETE FROM incidents WHERE id=?", (incident_id,))
         return cur.rowcount > 0
 
-    def prune_incidents(self) -> int:
-        """Forget incidents whose calls have all been pruned."""
+    def prune_incidents(self, older_than: Optional[float]) -> int:
+        """Forget incidents (not saved ones) last active before older_than.
+        None keeps them all. An incident outlives its calls if incidents are
+        kept longer than calls: its title and summary stay readable."""
+        if older_than is None:
+            return 0
         with self._lock, self._db:
-            cur = self._db.execute(
-                "DELETE FROM incidents WHERE id NOT IN (SELECT DISTINCT incident_id FROM incident_calls)")
+            cur = self._db.execute("DELETE FROM incidents WHERE saved=0 AND last<?", (older_than,))
         return cur.rowcount
 
     def ai_talkgroup_choices(self) -> dict[tuple[str, int], bool]:
