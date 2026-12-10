@@ -373,6 +373,15 @@ def _v13_incident_saved(db: sqlite3.Connection) -> None:
     db.execute("ALTER TABLE incidents ADD COLUMN dismissed REAL NOT NULL DEFAULT 0")
 
 
+def _v14_incident_notes(db: sqlite3.Connection) -> None:
+    """Incidents board: your own notes on an incident, and which fields you
+    changed by hand (comma list: title,summary,priority,kind,status) so
+    Claude's later updates leave them alone."""
+    db.execute("ALTER TABLE incidents ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
+    db.execute("ALTER TABLE incidents ADD COLUMN edited TEXT NOT NULL DEFAULT ''")
+    db.execute("CREATE INDEX incident_calls_incident ON incident_calls(incident_id)")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
@@ -387,6 +396,7 @@ MIGRATIONS = [
     (11, _v11_summaries),
     (12, _v12_calls_system_index),
     (13, _v13_incident_saved),
+    (14, _v14_incident_notes),
 ]
 
 
@@ -1305,7 +1315,9 @@ class Store:
                      "priority": r["priority"], "status": r["status"]})
         return out
 
-    INCIDENT_FIELDS = ("title", "summary", "kind", "priority", "status", "saved", "dismissed")
+    INCIDENT_FIELDS = ("title", "summary", "kind", "priority", "status", "saved", "dismissed", "notes")
+    # Fields Claude writes that you can change by hand; once you do, Claude leaves them alone.
+    EDITABLE_FIELDS = ("title", "summary", "kind", "priority", "status")
 
     def add_incident(self, system: str, title: str, first: float, **fields) -> int:
         now = time.time()
@@ -1317,15 +1329,63 @@ class Store:
                 (system, title[:200], first, first, now, now, *cols.values()))
         return cur.lastrowid
 
-    def update_incident(self, incident_id: int, **fields) -> bool:
+    def update_incident(self, incident_id: int, *, by_user: bool = False, **fields) -> bool:
+        """by_user: you changed it by hand, so Claude won't change those fields back."""
         cols = {k: fields[k] for k in self.INCIDENT_FIELDS if fields.get(k) is not None}
         if not cols:
             return self.get_incident(incident_id) is not None
-        sets = ",".join(f"{k}=?" for k in cols)
         with self._lock, self._db:
+            if by_user and any(k in self.EDITABLE_FIELDS for k in cols):
+                row = self._db.execute("SELECT edited FROM incidents WHERE id=?", (incident_id,)).fetchone()
+                if row is not None:
+                    have = [f for f in row["edited"].split(",") if f]
+                    cols["edited"] = ",".join(have + [k for k in cols if k in self.EDITABLE_FIELDS and k not in have])
+            sets = ",".join(f"{k}=?" for k in cols)
             cur = self._db.execute(f"UPDATE incidents SET {sets}, updated=? WHERE id=?",
                                    (*cols.values(), time.time(), incident_id))
         return cur.rowcount > 0
+
+    def bulk_update_incidents(self, ids: list[int], **fields) -> int:
+        """Save, unsave, close, reopen, dismiss or restore several incidents at once."""
+        n = 0
+        for iid in dict.fromkeys(ids):
+            n += self.update_incident(iid, by_user=True, **fields)
+        return n
+
+    def delete_incidents(self, ids: list[int]) -> int:
+        ids = list(dict.fromkeys(int(i) for i in ids))
+        if not ids:
+            return 0
+        with self._lock, self._db:
+            cur = self._db.execute(f"DELETE FROM incidents WHERE id IN ({','.join('?' * len(ids))})", ids)
+        return cur.rowcount
+
+    def merge_incidents(self, into: int, others: list[int]) -> bool:
+        """Move the calls of the other incidents into one, then forget the others.
+        The kept incident stays saved if any of them was saved."""
+        others = [i for i in dict.fromkeys(others) if i != into]
+        with self._lock, self._db:
+            if not self._db.execute("SELECT 1 FROM incidents WHERE id=?", (into,)).fetchone():
+                return False
+            if not others:
+                return True
+            q = ",".join("?" * len(others))
+            self._db.execute(f"INSERT OR IGNORE INTO incident_calls(incident_id, call_id) "
+                             f"SELECT ?, call_id FROM incident_calls WHERE incident_id IN ({q})", (into, *others))
+            saved = self._db.execute(f"SELECT MAX(saved) FROM incidents WHERE id IN ({q})", others).fetchone()[0]
+            notes = [r[0] for r in self._db.execute(
+                f"SELECT notes FROM incidents WHERE id IN ({q}) AND notes!='' ORDER BY first", others)]
+            self._db.execute(f"DELETE FROM incidents WHERE id IN ({q})", others)
+            self._db.execute(
+                """UPDATE incidents SET saved=MAX(saved, ?),
+                     notes=TRIM(notes || ? ),
+                     first=COALESCE((SELECT MIN(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
+                                     WHERE ic.incident_id=incidents.id), first),
+                     last=COALESCE((SELECT MAX(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
+                                    WHERE ic.incident_id=incidents.id), last),
+                     updated=? WHERE id=?""",
+                (saved or 0, "".join("\n\n" + n for n in notes), time.time(), into))
+        return True
 
     def link_calls(self, incident_id: int, call_ids: list[int]) -> None:
         with self._lock, self._db:
@@ -1360,8 +1420,11 @@ class Store:
                      f["first"], f["first"], now, now)).lastrowid
             for iid, fields in updates:
                 # Claude may change what an incident says, never whether you saved or dismissed it.
+                # Nor anything you changed by hand.
+                row = self._db.execute("SELECT edited FROM incidents WHERE id=?", (iid,)).fetchone()
+                mine = set((row["edited"] if row else "").split(","))
                 cols = {k: v for k, v in fields.items()
-                        if k in self.INCIDENT_FIELDS and k not in ("saved", "dismissed") and v is not None}
+                        if k in self.EDITABLE_FIELDS and k not in mine and v is not None}
                 if cols:
                     self._db.execute(
                         f"UPDATE incidents SET {','.join(f'{k}=?' for k in cols)}, updated=? WHERE id=?",
@@ -1391,6 +1454,18 @@ class Store:
                     (r["call_id"], r["status"], (r.get("summary") or "")[:500],
                      (r.get("detail") or "")[:500], model, now))
 
+    def move_call(self, from_id: int, call_id: int, to_id: int) -> bool:
+        if from_id == to_id:
+            return False
+        with self._lock:
+            ok = (self._db.execute("SELECT 1 FROM incident_calls WHERE incident_id=? AND call_id=?",
+                                   (from_id, call_id)).fetchone()
+                  and self._db.execute("SELECT 1 FROM incidents WHERE id=?", (to_id,)).fetchone())
+        if not ok:
+            return False
+        self.link_calls(to_id, [call_id])
+        return self.unlink_call(from_id, call_id)
+
     def unlink_call(self, incident_id: int, call_id: int) -> bool:
         with self._lock, self._db:
             cur = self._db.execute("DELETE FROM incident_calls WHERE incident_id=? AND call_id=?",
@@ -1401,16 +1476,14 @@ class Store:
         row = self._db.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
         return dict(row) if row else None
 
-    INCIDENT_VIEWS = ("active", "saved", "dismissed", "all")
+    # Board columns: open (live, saved or not), saved (closed and kept),
+    # closed (closed, not saved) and dismissed (the archive). active is
+    # everything not dismissed; all is everything.
+    INCIDENT_VIEWS = ("open", "saved", "closed", "dismissed", "active", "all")
+    BOARD_VIEWS = ("open", "saved", "closed", "dismissed")
 
-    def list_incidents(self, system: Optional[str] = None, since: Optional[float] = None,
-                       status: Optional[str] = None, limit: int = 100, *,
-                       view: str = "all", q: str = "", offset: int = 0) -> list[dict]:
-        """Incidents, most recently active first, with their talkgroups and call count.
-
-        view: active (not dismissed), saved, dismissed, or all.
-        q: words in the title or summary, a talkgroup name, or what was said
-           in one of its calls (transcript search, like the Calls tab's)."""
+    def _incident_where(self, system, since, status, view, q, kind=None, priority=None,
+                        tgid=None) -> tuple[list[str], list]:
         where, args = [], []
         if system is not None:
             where.append("i.system=?"); args.append(system)
@@ -1418,31 +1491,59 @@ class Store:
             where.append("i.last>=?"); args.append(since)
         if status:
             where.append("i.status=?"); args.append(status)
-        if view == "active":
-            where.append("i.dismissed=0")
-        elif view == "saved":
-            where.append("i.saved=1")
-        elif view == "dismissed":
-            where.append("i.dismissed>0")
+        if kind:
+            where.append("i.kind=?"); args.append(kind)
+        if priority:
+            where.append("i.priority=?"); args.append(priority)
+        if tgid is not None:
+            where.append("i.id IN (SELECT ic4.incident_id FROM incident_calls ic4 JOIN calls c4 "
+                         "ON c4.id=ic4.call_id WHERE c4.tgid=?)"); args.append(int(tgid))
+        where += {
+            "active": ["i.dismissed=0"],
+            "open": ["i.dismissed=0", "i.status='open'"],
+            "saved": ["i.dismissed=0", "i.status='closed'", "i.saved=1"],
+            "closed": ["i.dismissed=0", "i.status='closed'", "i.saved=0"],
+            "dismissed": ["i.dismissed>0"],
+        }.get(view, [])
         q = (q or "").strip()[:200]
         if q:
             like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            ors = ["i.title LIKE ? ESCAPE '\\'", "i.summary LIKE ? ESCAPE '\\'",
+            ors = ["i.title LIKE ? ESCAPE '\\'", "i.summary LIKE ? ESCAPE '\\'", "i.notes LIKE ? ESCAPE '\\'",
                    "i.id IN (SELECT ic2.incident_id FROM incident_calls ic2 JOIN calls c2 ON c2.id=ic2.call_id "
                    "WHERE c2.tag LIKE ? ESCAPE '\\' OR CAST(c2.tgid AS TEXT)=?)"]
-            args += [like, like, like, q]
+            args += [like, like, like, like, q]
             said_sql, said_val = self._said_filter(q)
             if said_sql is not None:
                 ors.append("i.id IN (SELECT ic3.incident_id FROM incident_calls ic3 WHERE ic3.call_id IN "
                            f"(SELECT id FROM calls WHERE {said_sql}))")
                 args.append(said_val)
             where.append("(" + " OR ".join(ors) + ")")
+        return where, args
+
+    def list_incidents(self, system: Optional[str] = None, since: Optional[float] = None,
+                       status: Optional[str] = None, limit: int = 100, *,
+                       view: str = "all", q: str = "", offset: int = 0, kind: Optional[str] = None,
+                       priority: Optional[str] = None, tgid: Optional[int] = None,
+                       sort: str = "recent") -> list[dict]:
+        """Incidents with their talkgroups and call count.
+
+        view: a board column (open, saved, closed, dismissed), active (not
+           dismissed) or all.
+        q: words in the title, summary or notes, a talkgroup name, or what
+           was said in one of its calls (transcript search, like the Calls tab's).
+        sort: recent (last call first), priority (high first, then recent)
+           or calls (most calls first)."""
+        where, args = self._incident_where(system, since, status, view, q, kind, priority, tgid)
+        order = {
+            "priority": "CASE i.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, i.last DESC",
+            "calls": "calls DESC, i.last DESC",
+        }.get(sort, "i.last DESC")
         sql = ("""SELECT i.*, COUNT(c.id) AS calls,
                          GROUP_CONCAT(DISTINCT COALESCE(NULLIF(c.tag,''), 'TG ' || c.tgid)) AS talkgroups
                   FROM incidents i LEFT JOIN incident_calls ic ON ic.incident_id=i.id
                   LEFT JOIN calls c ON c.id=ic.call_id""" +
                (" WHERE " + " AND ".join(where) if where else "") +
-               " GROUP BY i.id ORDER BY i.last DESC, i.id DESC LIMIT ? OFFSET ?")
+               f" GROUP BY i.id ORDER BY {order}, i.id DESC LIMIT ? OFFSET ?")
         args += [max(1, min(int(limit), 500)), max(0, int(offset))]
         with self._lock:
             rows = [dict(r) for r in self._db.execute(sql, args)]
@@ -1450,16 +1551,43 @@ class Store:
             r["talkgroups"] = [t for t in (r["talkgroups"] or "").split(",") if t]
         return rows
 
-    def incident_counts(self, system: Optional[str] = None) -> dict:
-        """How many incidents each view holds (for the Incidents page's tabs)."""
-        sys_sql, args = (" WHERE system=?", [system]) if system is not None else ("", [])
+    def incident_counts(self, system: Optional[str] = None, *, since: Optional[float] = None,
+                        q: str = "", kind: Optional[str] = None, priority: Optional[str] = None,
+                        tgid: Optional[int] = None, new_since: Optional[float] = None) -> dict:
+        """How many incidents each board column holds, with the same filters
+        as the list. since applies to closed and dismissed only (open ones are
+        live, saved ones are kept on purpose). total and active ignore filters;
+        new counts those (not dismissed) made after new_since."""
+        out = {}
         with self._lock:
+            sys_sql, sargs = (" WHERE system=?", [system]) if system is not None else ("", [])
             r = self._db.execute(
-                "SELECT COUNT(*) AS total, COALESCE(SUM(dismissed=0),0) AS active, "
-                "COALESCE(SUM(dismissed=0 AND status='open'),0) AS open, "
-                f"COALESCE(SUM(saved=1),0) AS saved, COALESCE(SUM(dismissed>0),0) AS dismissed FROM incidents{sys_sql}",
-                args).fetchone()
-        return dict(r)
+                f"SELECT COUNT(*) AS total, COALESCE(SUM(dismissed=0),0) AS active FROM incidents{sys_sql}",
+                sargs).fetchone()
+            out.update(dict(r))
+            if new_since is not None:
+                out["new"] = self._db.execute(
+                    f"SELECT COUNT(*) FROM incidents WHERE dismissed=0 AND created>?{sys_sql.replace(' WHERE', ' AND')}",
+                    [new_since, *sargs]).fetchone()[0]
+            for v in self.BOARD_VIEWS:
+                where, args = self._incident_where(system, since if v in ("closed", "dismissed") else None,
+                                                   None, v, q, kind, priority, tgid)
+                out[v] = self._db.execute("SELECT COUNT(*) FROM incidents i WHERE " + " AND ".join(where),
+                                          args).fetchone()[0]
+        return out
+
+    def incident_facets(self, system: Optional[str] = None) -> dict:
+        """Kinds and talkgroups that incidents (not dismissed) have, for the board's filters."""
+        sys_sql, args = (" AND i.system=?", [system]) if system is not None else ("", [])
+        with self._lock:
+            kinds = [dict(r) for r in self._db.execute(
+                f"SELECT kind, COUNT(*) AS n FROM incidents i WHERE dismissed=0{sys_sql} GROUP BY kind ORDER BY n DESC",
+                args)]
+            tgs = [dict(r) for r in self._db.execute(
+                f"""SELECT c.tgid, MAX(c.tag) AS tag, COUNT(DISTINCT i.id) AS n FROM incidents i
+                    JOIN incident_calls ic ON ic.incident_id=i.id JOIN calls c ON c.id=ic.call_id
+                    WHERE i.dismissed=0{sys_sql} GROUP BY c.tgid ORDER BY n DESC, c.tgid LIMIT 200""", args)]
+        return {"kinds": kinds, "talkgroups": tgs}
 
     def incident_call_ids(self, incident_id: int) -> list[int]:
         with self._lock:

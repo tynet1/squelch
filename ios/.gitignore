@@ -1,0 +1,8 @@
+Config/Local.xcconfig
+build/
+DerivedData/
+*.xcresult
+xcuserdata/
+*.xcuserstate
+Squelch.xcodeproj/
+Squelch/Info.plist
