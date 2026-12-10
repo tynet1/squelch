@@ -18,7 +18,7 @@ secrets_env.scrub()          # before anything starts a child process
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .recorder import Recorder
 from .receivers import router as receivers_router, regenerate_op25_config
@@ -2038,24 +2038,109 @@ async def ai_talkgroup_set(body: AiTalkgroup):
     return {"ok": True}
 
 
+def _since(hours: float) -> Optional[float]:
+    return time.time() - min(hours, 24 * 3650) * 3600 if hours > 0 else None
+
+
 @app.get("/api/incidents")
 async def incidents_list(system: Optional[str] = "@active", hours: float = 24, status: str = "",
-                         view: str = "active", q: str = "", limit: int = 100, offset: int = 0):
-    """Incidents, most recent first. hours=0: any time. view: active (not
-    dismissed), saved, dismissed or all. q searches titles, summaries,
-    talkgroups and what was said in their calls."""
-    since = time.time() - min(hours, 24 * 3650) * 3600 if hours > 0 else None
+                         view: str = "active", q: str = "", limit: int = 100, offset: int = 0,
+                         kind: str = "", priority: str = "", tgid: Optional[int] = None,
+                         sort: str = "recent"):
+    """Incidents. hours=0: any time. view: a board column (open, saved,
+    closed, dismissed), active (not dismissed) or all. q searches titles,
+    summaries, notes, talkgroups and what was said in their calls. sort:
+    recent, priority or calls."""
     st = status if status in ("open", "closed") else None
     v = view if view in store.INCIDENT_VIEWS else "active"
     sys_name = _call_system(system) if system else None      # "" = every system
     return await asyncio.to_thread(lambda: store.list_incidents(
-        sys_name, since, st, limit, view=v, q=q, offset=offset))
+        sys_name, _since(hours), st, limit, view=v, q=q, offset=offset,
+        kind=kind or None, priority=priority if priority in ("low", "normal", "high") else None,
+        tgid=tgid, sort=sort))
 
 
 @app.get("/api/incidents/counts")
-async def incidents_counts(system: Optional[str] = "@active"):
-    """How many incidents are active, open, saved and dismissed."""
-    return await asyncio.to_thread(store.incident_counts, _call_system(system) if system else None)
+async def incidents_counts(system: Optional[str] = "@active", hours: float = 0, q: str = "",
+                           kind: str = "", priority: str = "", tgid: Optional[int] = None,
+                           new_since: Optional[float] = None):
+    """How many incidents each board column holds, filtered like the list
+    (hours limits the closed and dismissed columns only). new_since: also
+    count incidents made after that time (the tab's badge)."""
+    sys_name = _call_system(system) if system else None
+    return await asyncio.to_thread(lambda: store.incident_counts(
+        sys_name, since=_since(hours), q=q, kind=kind or None,
+        priority=priority if priority in ("low", "normal", "high") else None, tgid=tgid,
+        new_since=new_since))
+
+
+@app.get("/api/incidents/facets")
+async def incidents_facets(system: Optional[str] = "@active"):
+    """Kinds and talkgroups in use, for the board's filter menus."""
+    return await asyncio.to_thread(store.incident_facets, _call_system(system) if system else None)
+
+
+class IncidentFilter(BaseModel):
+    view: Literal["open", "saved", "closed", "dismissed"]
+    system: Optional[str] = "@active"
+    hours: float = 0
+    q: str = ""
+    kind: str = ""
+    priority: str = ""
+    tgid: Optional[int] = None
+
+
+class IncidentBulk(BaseModel):
+    ids: list[int] = Field(default_factory=list, max_length=500)
+    filter: Optional[IncidentFilter] = None      # instead of ids: every incident a board column shows
+    action: Literal["save", "unsave", "close", "reopen", "dismiss", "restore", "delete"]
+
+
+@app.post("/api/incidents/bulk")
+async def incidents_bulk(body: IncidentBulk):
+    """One action on several incidents (the board's Select mode, Archive all)."""
+    def ids() -> list[int]:
+        if not body.filter:
+            return body.ids
+        f = body.filter
+        out, offset = [], 0
+        while True:
+            rows = store.list_incidents(
+                _call_system(f.system) if f.system else None,
+                _since(f.hours) if f.view in ("closed", "dismissed") else None, None, 500,
+                view=f.view, q=f.q, offset=offset, kind=f.kind or None,
+                priority=f.priority if f.priority in ("low", "normal", "high") else None, tgid=f.tgid)
+            out += [r["id"] for r in rows]
+            if len(rows) < 500:
+                return out
+            offset += 500
+    if not body.ids and not body.filter:
+        raise HTTPException(422, "Which incidents?")
+    fields = {
+        "save": {"saved": 1}, "unsave": {"saved": 0},
+        "close": {"status": "closed"}, "reopen": {"status": "open"},
+        "dismiss": {"dismissed": time.time()}, "restore": {"dismissed": 0},
+    }.get(body.action)
+
+    def run() -> int:
+        chosen = ids()
+        if body.action == "delete":
+            return store.delete_incidents(chosen)
+        return store.bulk_update_incidents(chosen, **fields)
+    return {"ok": True, "changed": await asyncio.to_thread(run)}
+
+
+class IncidentMerge(BaseModel):
+    into: int
+    ids: list[int] = Field(..., min_length=1, max_length=100)
+
+
+@app.post("/api/incidents/merge")
+async def incidents_merge(body: IncidentMerge):
+    """Fold other incidents (Claude split one event in two) into one."""
+    if not await asyncio.to_thread(store.merge_incidents, body.into, body.ids):
+        raise HTTPException(404, "Incident not found")
+    return store.get_incident(body.into)
 
 
 def _incident_or_404(incident_id: int) -> dict:
@@ -2080,7 +2165,10 @@ class IncidentUpdate(BaseModel):
     title: Optional[str] = None
     summary: Optional[str] = None
     priority: Optional[Literal["low", "normal", "high"]] = None
+    kind: Optional[Literal["fire", "medical", "police", "traffic", "rescue", "hazmat",
+                           "weather", "service", "other"]] = None
     status: Optional[Literal["open", "closed"]] = None
+    notes: Optional[str] = None          # yours; never sent to Claude
     saved: Optional[bool] = None        # keep it, and its calls, past retention
     dismissed: Optional[bool] = None    # hide it from the list (kept, can be restored)
 
@@ -2092,11 +2180,13 @@ async def incident_update(incident_id: int, body: IncidentUpdate):
     if title == "":
         raise HTTPException(400, "A title can't be empty")
     dismissed = None if body.dismissed is None else (time.time() if body.dismissed else 0)
-    await asyncio.to_thread(store.update_incident, incident_id, title=title,
+    await asyncio.to_thread(lambda: store.update_incident(
+                            incident_id, by_user=True, title=title,
                             summary=body.summary[:1000] if body.summary is not None else None,
-                            priority=body.priority, status=body.status,
+                            priority=body.priority, kind=body.kind, status=body.status,
+                            notes=body.notes[:4000] if body.notes is not None else None,
                             saved=None if body.saved is None else int(body.saved),
-                            dismissed=dismissed)
+                            dismissed=dismissed))
     return store.get_incident(incident_id)
 
 
@@ -2105,6 +2195,18 @@ async def incident_drop_call(incident_id: int, call_id: int):
     """Take a call out of an incident (Claude put it in the wrong one)."""
     if not await asyncio.to_thread(store.unlink_call, incident_id, call_id):
         raise HTTPException(404, "That call isn't in this incident")
+    return {"ok": True}
+
+
+class CallMove(BaseModel):
+    to: int
+
+
+@app.post("/api/incidents/{incident_id}/calls/{call_id}/move")
+async def incident_move_call(incident_id: int, call_id: int, body: CallMove):
+    """Move a call to another incident (Claude put it in the wrong one)."""
+    if not await asyncio.to_thread(store.move_call, incident_id, call_id, body.to):
+        raise HTTPException(404, "That call or incident isn't there")
     return {"ok": True}
 
 
