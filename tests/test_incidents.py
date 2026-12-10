@@ -34,15 +34,78 @@ def test_views_saved_and_dismissed(store):
     store.update_incident(b, dismissed=now)
     ids = lambda **kw: [i["id"] for i in store.list_incidents(**kw)]
     assert ids(view="active") == [a, c]
+    assert ids(view="open") == [a, c]              # live ones stay in Open, saved or not
+    assert ids(view="saved") == []
+    store.update_incident(a, status="closed")
+    store.update_incident(c, status="closed")
+    assert ids(view="open") == []
     assert ids(view="saved") == [a]
+    assert ids(view="closed") == [c]
     assert ids(view="dismissed") == [b]
     assert ids(view="all") == [b, a, c]
     assert ids(view="active", since=now - 86400) == [a]
     store.update_incident(b, dismissed=0)                   # restore
     assert ids(view="dismissed") == []
     counts = store.incident_counts()
-    assert counts == {"total": 3, "active": 3, "open": 3, "saved": 1, "dismissed": 0}
+    assert counts == {"total": 3, "active": 3, "open": 1, "saved": 1, "closed": 1, "dismissed": 0}
+    assert store.incident_counts(since=now - 86400)["closed"] == 0      # c is 3 days old
     assert store.incident_counts("Elsewhere")["total"] == 0
+
+
+def test_filters_sort_and_facets(store):
+    now = time.time()
+    f1 = add_call(store, now - 300, tgid=100, tag="FD Dispatch")
+    f2 = add_call(store, now - 200, tgid=100, tag="FD Dispatch")
+    p1 = add_call(store, now - 100, tgid=250, tag="PD Tac 2")
+    fire = incident(store, "Fire", now - 300, [f1, f2], kind="fire", priority="normal")
+    chase = incident(store, "Pursuit", now - 100, [p1], kind="police", priority="high")
+    low = incident(store, "Pothole", now - 50, kind="service", priority="low")
+    ids = lambda **kw: [i["id"] for i in store.list_incidents(view="open", **kw)]
+    assert ids(kind="fire") == [fire]
+    assert ids(priority="high") == [chase]
+    assert ids(tgid=100) == [fire]
+    assert ids(sort="priority") == [chase, fire, low]
+    assert ids(sort="calls")[0] == fire
+    assert store.incident_counts(kind="fire")["open"] == 1
+    assert store.incident_counts(new_since=0)["new"] == 3
+    assert store.incident_counts("Elsewhere", new_since=0)["new"] == 0
+    facets = store.incident_facets()
+    assert {k["kind"] for k in facets["kinds"]} == {"fire", "police", "service"}
+    assert [t["tgid"] for t in facets["talkgroups"]] == [100, 250]
+
+
+def test_user_edits_win_over_claude(store):
+    now = time.time()
+    iid = incident(store, "Fire", now, summary="Engine on scene", priority="normal")
+    store.update_incident(iid, by_user=True, title="House fire, Elm St", priority="high", notes="mine")
+    assert store.get_incident(iid)["edited"] == "title,priority"
+    store.save_ai_batch("County", {}, [(iid, {"title": "Fire knocked down", "summary": "Overhaul",
+                                             "priority": "low", "status": "closed"})], [], [], "m")
+    inc = store.get_incident(iid)
+    assert (inc["title"], inc["priority"], inc["summary"], inc["status"]) == \
+        ("House fire, Elm St", "high", "Overhaul", "closed")
+    assert inc["notes"] == "mine"
+
+
+def test_bulk_merge_and_move(store):
+    now = time.time()
+    c1, c2, c3 = (add_call(store, now - t) for t in (300, 200, 100))
+    a = incident(store, "Fire A", now - 300, [c1])
+    b = incident(store, "Fire B", now - 200, [c2], notes="from b")
+    c = incident(store, "Other", now - 100, [c3])
+    store.update_incident(b, saved=1)
+    assert store.bulk_update_incidents([a, c, a], status="closed") == 2
+    assert store.get_incident(c)["status"] == "closed"
+    assert store.merge_incidents(a, [b, a])
+    assert store.get_incident(b) is None
+    inc = store.get_incident(a)
+    assert inc["saved"] == 1 and "from b" in inc["notes"]
+    assert store.incident_call_ids(a) == [c1, c2]
+    assert inc["last"] == store.get_call(c2)["started"] if hasattr(store, "get_call") else True
+    assert store.move_call(a, c2, c)
+    assert store.incident_call_ids(a) == [c1] and store.incident_call_ids(c) == [c2, c3]
+    assert not store.move_call(a, c2, c)                    # not in a any more
+    assert store.delete_incidents([a, c, 999]) == 2
 
 
 def test_search(store):
@@ -137,6 +200,10 @@ def test_api(tmp_path, monkeypatch):
             assert get() == [fire]                               # last 24 hours, active
             assert get(hours=0) == [fire, old]                   # any time
             assert c.patch(f"/api/incidents/{old}", json={"saved": True}).json()["saved"] == 1
+            assert get(view="open", hours=0) == [fire, old]
+            r = c.patch(f"/api/incidents/{old}", json={"status": "closed", "kind": "fire", "notes": "n"}).json()
+            assert (r["status"], r["kind"], r["notes"], r["edited"]) == ("closed", "fire", "n", "kind,status")
+            assert c.patch(f"/api/incidents/{old}", json={"kind": "nope"}).status_code == 422
             assert get(view="saved", hours=0) == [old]
             r = c.patch(f"/api/incidents/{fire}", json={"dismissed": True}).json()
             assert r["dismissed"] > 0
@@ -146,6 +213,25 @@ def test_api(tmp_path, monkeypatch):
             counts = c.get("/api/incidents/counts", params={"system": ""}).json()
             assert (counts["active"], counts["saved"], counts["dismissed"]) == (1, 1, 1)
             assert c.patch(f"/api/incidents/{fire}", json={"dismissed": False}).json()["dismissed"] == 0
+            assert get(view="open", kind="fire", hours=0) == []
+            assert c.get("/api/incidents/facets", params={"system": ""}).json()["talkgroups"][0]["tgid"] == 100
+
+            third = incident(st, "Fire, again", now - 50, system="")
+            r = c.post("/api/incidents/bulk", json={"ids": [fire, third], "action": "close"}).json()
+            assert r["changed"] == 2 and st.get_incident(third)["status"] == "closed"
+            assert c.post("/api/incidents/bulk", json={"ids": [], "action": "close"}).status_code == 422
+            r = c.post("/api/incidents/bulk", json={"filter": {"view": "closed", "system": ""}, "action": "dismiss"})
+            assert r.json()["changed"] == 2 and get(view="closed", hours=0) == []      # fire, third (old is saved)
+            c.post("/api/incidents/bulk", json={"ids": [fire, third], "action": "restore"})
+            assert c.post("/api/incidents/bulk", json={"ids": [fire], "action": "explode"}).status_code == 422
+            assert c.post("/api/incidents/merge", json={"into": fire, "ids": [third]}).json()["id"] == fire
+            assert st.get_incident(third) is None
+            assert c.post("/api/incidents/merge", json={"into": 999, "ids": [fire]}).status_code == 404
+            spare = incident(st, "Spare", now - 40, system="")
+            assert c.post(f"/api/incidents/{fire}/calls/{a}/move", json={"to": spare}).json()["ok"]
+            assert st.incident_call_ids(spare) == [a]
+            assert c.post(f"/api/incidents/{fire}/calls/{a}/move", json={"to": spare}).status_code == 404
+            assert c.post("/api/incidents/bulk", json={"ids": [spare], "action": "delete"}).json()["changed"] == 1
 
             s = c.get("/api/calls/settings").json()
             assert s["keep_days"] == 30 and s["incidents_keep_days"] == 90

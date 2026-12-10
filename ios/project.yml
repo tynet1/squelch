@@ -1,0 +1,90 @@
+# XcodeGen spec for the Squelch iOS app. Run `xcodegen` in ios/ to make
+# Squelch.xcodeproj (git-ignored) and Squelch/Info.plist; edit this file,
+# not the generated project.
+name: Squelch
+options:
+  bundleIdPrefix: com.tynet1
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  Squelch:
+    type: application
+    platform: iOS
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    sources:
+      - path: Squelch
+    settings:
+      base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    info:
+      path: Squelch/Info.plist
+      properties:
+        CFBundleDisplayName: Squelch
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIBackgroundModes: [audio]
+        UIUserInterfaceStyle: Dark
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # LAN mode: the go box's own Wi-Fi, plain http to an IP or .local name.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: Squelch connects to your scanner box on the local network when you use LAN mode.
+  SquelchTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [SquelchTests]
+    dependencies:
+      - target: Squelch
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.tynet1.squelch.tests
+  SquelchUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [SquelchUITests]
+    dependencies:
+      - target: Squelch
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.tynet1.squelch.uitests
+        TEST_TARGET_NAME: Squelch
+schemes:
+  Squelch:
+    build:
+      targets:
+        Squelch: all
+        SquelchTests: [test]
+        SquelchUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - SquelchTests
+        - SquelchUITests

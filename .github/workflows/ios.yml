@@ -1,0 +1,68 @@
+name: iOS
+
+on:
+  push:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  pull_request:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+
+jobs:
+  build:
+    # Intel image: the arm64 macOS pool often has no capacity for free jobs.
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen
+      - name: Pick a simulator
+        id: sim
+        run: |
+          xcodebuild -version
+          name=$(xcrun simctl list devices available -j | python3 -c '
+          import json,sys
+          d=json.load(sys.stdin)["devices"]
+          import re
+          names=[x["name"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")]
+          def rank(n):
+              m=re.search(r"iPhone (\d+)", n)
+              return (int(m.group(1)) if m else 0, "Pro" in n, "Max" not in n, n)
+          print(max(names, key=rank) if names else "")')
+          echo "Using $name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Build and test
+        run: |
+          set -o pipefail
+          xcodebuild test -project Squelch.xcodeproj -scheme Squelch \
+            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
+            -resultBundlePath build/Results.xcresult \
+            CODE_SIGNING_ALLOWED=NO | tail -200
+      - name: Export screenshots
+        if: always()
+        run: |
+          mkdir -p build/screens
+          xcrun xcresulttool export attachments --path build/Results.xcresult --output-path build/screens || true
+          ls -la build/screens || true
+      # Artifacts aren't always downloadable from where the code is written,
+      # so the screenshots also go into the log as small base64 JPEGs.
+      - name: Screenshots in the log
+        if: always()
+        run: |
+          for f in build/screens/*.png; do
+            [ -e "$f" ] || continue
+            sips -s format jpeg -s formatOptions 70 -Z 900 "$f" --out /tmp/shot.jpg >/dev/null
+            echo "SHOT-BEGIN $(basename "$f")"
+            base64 -i /tmp/shot.jpg | fold -w 4000
+            echo "SHOT-END"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-screenshots
+          path: ios/build/screens
+          if-no-files-found: ignore

@@ -1,0 +1,7 @@
+// Copy to Local.xcconfig (git-ignored). Your Team ID is in Xcode >
+// Settings > Accounts (select your Apple ID, the "Personal Team" row), or at
+// developer.apple.com > Membership once you join the program.
+DEVELOPMENT_TEAM = ABCDE12345
+// A free Apple ID needs a bundle ID nobody else has used. Change this if
+// Xcode says com.tynet1.squelch is taken.
+// PRODUCT_BUNDLE_IDENTIFIER = com.tynet1.squelch

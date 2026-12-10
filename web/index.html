@@ -587,34 +587,71 @@
 
   <!-- ── INCIDENTS page (Claude groups calls into incidents) ──────────────── -->
   <main id="page-incidents" class="page">
-    <div class="groups-page">
-      <div class="calls-views" role="tablist" id="inc-views">
-        <button class="calls-view active" data-iview="active" role="tab">Active <span class="view-count" id="inc-n-active"></span></button>
-        <button class="calls-view" data-iview="saved" role="tab">★ Saved <span class="view-count" id="inc-n-saved"></span></button>
-        <button class="calls-view" data-iview="dismissed" role="tab">Dismissed <span class="view-count" id="inc-n-dismissed"></span></button>
-      </div>
-      <div class="groups-search-wrap calls-toolbar">
+    <div class="inc-page">
+      <div class="inc-toolbar">
         <input id="inc-search" class="groups-search" type="search"
-          placeholder="Search incidents and what was said…"
+          placeholder="Search incidents, notes and what was said…"
           autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <button class="inc-fbtn" id="inc-select" aria-pressed="false">Select</button>
       </div>
-      <div class="calls-toolbar calls-toolbar2">
-        <select id="inc-system" class="calls-select" aria-label="System">
+      <div class="inc-filters" id="inc-filters">
+        <select id="inc-system" class="inc-fsel" aria-label="System">
           <option value="@active">This system</option>
           <option value="">All systems</option>
         </select>
-        <select id="inc-range" class="calls-select" aria-label="When">
-          <option value="24">Last 24 hours</option>
-          <option value="168">Last 7 days</option>
-          <option value="720">Last 30 days</option>
-          <option value="0">Any time</option>
+        <button class="inc-fbtn" id="inc-high" aria-pressed="false">High only</button>
+        <select id="inc-kind" class="inc-fsel" aria-label="Kind"><option value="">All kinds</option></select>
+        <select id="inc-tg" class="inc-fsel" aria-label="Talkgroup"><option value="">All talkgroups</option></select>
+        <select id="inc-range" class="inc-fsel" aria-label="How far back closed and archived incidents go">
+          <option value="24">Closed: 24 hours</option>
+          <option value="168">Closed: 7 days</option>
+          <option value="720">Closed: 30 days</option>
+          <option value="0">Closed: any time</option>
         </select>
+        <select id="inc-sort" class="inc-fsel" aria-label="Sort">
+          <option value="recent">Latest first</option>
+          <option value="priority">Priority first</option>
+          <option value="calls">Most calls</option>
+        </select>
+        <button class="inc-fbtn inc-clear" id="inc-clear" hidden>Clear filters</button>
       </div>
-      <div class="groups-meta" id="incidents-meta"></div>
-      <ul class="tg-list inc-list" id="incidents-list">
-        <li class="call-item-empty">Loading incidents…</li>
-      </ul>
-      <button class="calls-more" id="inc-more" hidden>Load more incidents</button>
+      <div class="inc-tabs" id="inc-tabs" role="tablist">
+        <button role="tab" data-col="open">Open <span class="view-count" id="inc-t-open"></span></button>
+        <button role="tab" data-col="saved">★ Saved <span class="view-count" id="inc-t-saved"></span></button>
+        <button role="tab" data-col="closed">Closed <span class="view-count" id="inc-t-closed"></span></button>
+        <button role="tab" data-col="dismissed">Archive <span class="view-count" id="inc-t-dismissed"></span></button>
+      </div>
+      <div class="inc-board" id="inc-board" data-tab="open">
+        <section class="inc-col" data-col="open" aria-label="Open">
+          <div class="inc-col-head"><span class="inc-col-title">Open <span class="inc-col-n" id="inc-n-open"></span></span></div>
+          <ul class="inc-cards" id="inc-cards-open"></ul>
+          <button class="calls-more inc-more" data-more="open" hidden>Load more</button>
+        </section>
+        <section class="inc-col" data-col="saved" aria-label="★ Saved">
+          <div class="inc-col-head"><span class="inc-col-title">★ Saved <span class="inc-col-n" id="inc-n-saved"></span></span></div>
+          <ul class="inc-cards" id="inc-cards-saved"></ul>
+          <button class="calls-more inc-more" data-more="saved" hidden>Load more</button>
+        </section>
+        <section class="inc-col" data-col="closed" aria-label="Closed">
+          <div class="inc-col-head"><span class="inc-col-title">Closed <span class="inc-col-n" id="inc-n-closed"></span></span><span class="inc-col-acts"><button class="inc-link" data-colact="archive-all">Archive all</button><button class="inc-link inc-wide-only" data-colact="show-archive">Archive <span id="inc-n-arch2"></span> ›</button></span></div>
+          <ul class="inc-cards" id="inc-cards-closed"></ul>
+          <button class="calls-more inc-more" data-more="closed" hidden>Load more</button>
+        </section>
+        <section class="inc-col" data-col="dismissed" aria-label="Archive">
+          <div class="inc-col-head"><span class="inc-col-title">Archive <span class="inc-col-n" id="inc-n-dismissed"></span></span><span class="inc-col-acts"><button class="inc-link inc-wide-only" data-colact="hide-archive">‹ Closed</button></span></div>
+          <ul class="inc-cards" id="inc-cards-dismissed"></ul>
+          <button class="calls-more inc-more" data-more="dismissed" hidden>Load more</button>
+        </section>
+      </div>
+      <div class="inc-empty" id="inc-empty" hidden></div>
+      <div class="inc-bulk" id="inc-bulk" hidden>
+        <span class="inc-bulk-n" id="inc-bulk-n"></span>
+        <span class="inc-bulk-acts" id="inc-bulk-acts"></span>
+      </div>
+    </div>
+    <div class="inc-sheet" id="inc-sheet" hidden>
+      <div class="inc-sheet-back" data-act="close-sheet"></div>
+      <aside class="inc-sheet-panel" id="inc-sheet-panel" role="dialog" aria-modal="true" aria-label="Incident"></aside>
     </div>
   </main>
 
@@ -881,6 +918,7 @@
         <path d="M4 22V4"/><path d="M4 4h12l-2 4 2 4H4"/>
       </svg>
       <span>Incidents</span>
+      <span class="nav-badge" id="nav-inc-badge" hidden></span>
     </button>
     <button class="nav-tab" data-page="groups">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
