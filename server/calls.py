@@ -84,11 +84,14 @@ class CallLog:
                  keep_bytes: int = KEEP_BYTES, incidents_keep_days: float = INCIDENTS_KEEP_DAYS,
                  min_free: int = MIN_FREE,
                  tail: float = TAIL, max_call: float = MAX_CALL,
-                 disk_free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free):
+                 disk_free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
+                 protect_above: Callable[[], Optional[int]] = lambda: None):
         """call_info(since_monotonic) returns the current call's details from a
         status taken after since_monotonic ({tgid, tag, system, src, freq}),
-        or None if there is no such status yet."""
+        or None if there is no such status yet. protect_above() (a node) is
+        the highest call id Central has; calls above it are kept."""
         self.store = store
+        self.protect_above = protect_above
         self.hub = hub
         self.dir = directory
         self.call_info = call_info
@@ -268,7 +271,7 @@ class CallLog:
         now = time.time()
         days = self.keep_days
         cutoff = now - days * 86400 if days != 0 else 0.0     # 0 = no age limit
-        files = self.store.prune_calls(cutoff, self.keep_bytes)
+        files = self.store.prune_calls(cutoff, self.keep_bytes, self.protect_above())
         inc_days = self.incidents_keep_days
         try:
             self.store.prune_incidents(now - inc_days * 86400 if inc_days > 0 else None)
@@ -286,10 +289,14 @@ class CallLog:
                     p.unlink(missing_ok=True)
                 except OSError:
                     pass
-        # Remove day folders left empty.
+        # Remove day folders left empty (this box's, and each node's).
         try:
-            for day in self.dir.iterdir():
-                if day.is_dir() and not any(day.iterdir()):
+            folders = [d for d in self.dir.iterdir() if d.is_dir() and d.name != "nodes"]
+            nodes_dir = self.dir / "nodes"
+            if nodes_dir.is_dir():
+                folders += [d for n in nodes_dir.iterdir() if n.is_dir() for d in n.iterdir() if d.is_dir()]
+            for day in folders:
+                if not any(day.iterdir()):
                     day.rmdir()
         except OSError:
             pass

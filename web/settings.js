@@ -39,6 +39,7 @@
     tabs.find(t => t.dataset.sec === sec)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     if (sec === 'calls') { loadCalls(); loadTranscribe(); }
     if (sec === 'claude') { loadAi(); loadAiSystems().then(loadAiTalkgroups); }
+    if (sec === 'nodes') loadNodes();
   }
   window.showSettingsSection = showSection;
   tabs.forEach(t => t.addEventListener('click', () => showSection(t.dataset.sec)));
@@ -245,6 +246,160 @@
     try { await api('PUT', '/api/ai', { cap_usd: v }); } catch (e) { ai.note.textContent = e.message; }
     loadAi();
   });
+
+
+  // ── Nodes: Central (nodes paired here) or this node's link to Central ──
+  const nd = {
+    title: $('nodes-title'), central: $('nodes-central'), list: $('node-list'), add: $('node-add'),
+    code: $('node-code'), codeValue: $('node-code-value'), codeHelp: $('node-code-help'), codeCmd: $('node-code-cmd'),
+    status: $('nodes-status'),
+    uplink: $('nodes-uplink'), upState: $('uplink-state'), upForm: $('uplink-form'),
+    upCentral: $('uplink-central'), upCode: $('uplink-code'), upName: $('uplink-name'),
+    upPaired: $('uplink-paired-actions'), upUnpair: $('uplink-unpair'), upStatus: $('uplink-status'),
+  };
+  window.nodeNames = new Map();
+  let codeTimer = null;
+
+  const ago = t => {
+    if (!t) return 'never';
+    const s = Math.max(0, Date.now() / 1000 - t);
+    if (s < 90) return 'just now';
+    if (s < 3600) return `${Math.round(s / 60)} min ago`;
+    if (s < 86400 * 2) return `${Math.round(s / 3600)} h ago`;
+    return `${Math.round(s / 86400)} days ago`;
+  };
+
+  function nodeHtml(n) {
+    const state = n.revoked ? '<span class="node-dot off"></span>Removed'
+      : n.online ? '<span class="node-dot on"></span>Online'
+      : `<span class="node-dot"></span>Offline · last seen ${esc(ago(n.last_seen))}`;
+    const bits = [
+      `${n.calls.toLocaleString()} call${n.calls === 1 ? '' : 's'} here`,
+      n.backlog ? `${n.backlog.toLocaleString()} waiting to send` : '',
+      n.clock_offset != null && Math.abs(n.clock_offset) > 5 ? `clock off by ${Math.round(n.clock_offset)} s` : '',
+      n.version ? `v${esc(n.version)}` : '',
+    ].filter(Boolean).join(' · ');
+    return `<li class="node-row ${n.revoked ? 'is-revoked' : ''}" data-id="${esc(n.id)}">
+      <div class="node-main">
+        <div class="node-name">${esc(n.name)}</div>
+        <div class="node-sub">${state}</div>
+        <div class="node-sub">${bits}</div>
+      </div>
+      <div class="node-actions">
+        ${n.revoked ? '<button class="muted-clear-btn" data-act="restore">Restore</button>'
+          : '<button class="muted-clear-btn" data-act="rename">Rename</button><button class="muted-clear-btn" data-act="remove">Remove</button>'}
+      </div>
+    </li>`;
+  }
+
+  async function loadNodes() {
+    let d;
+    try { d = await api('GET', '/api/nodes'); } catch (_) { return; }
+    window.nodeNames = new Map(d.nodes.map(n => [n.id, n.name]));
+    const isNode = d.role === 'node';
+    nd.central.hidden = isNode;
+    nd.uplink.hidden = !isNode;
+    nd.title.textContent = isNode ? 'Central' : 'Nodes';
+    if (isNode) return loadUplink();
+    nd.list.innerHTML = d.nodes.length ? d.nodes.map(nodeHtml).join('')
+      : '<li class="call-item-empty">No nodes yet. Press Add node, then enter the code on the node.</li>';
+  }
+
+  async function loadUplink() {
+    let u;
+    try { u = await api('GET', '/api/uplink'); } catch (_) { return; }
+    nd.upForm.hidden = u.paired;
+    nd.upPaired.hidden = !u.paired;
+    if (!u.paired) {
+      nd.upState.innerHTML = '<div class="config-hint">Not paired yet. On Central, open Settings → Nodes → Add node, then enter its address and the code here.</div>';
+      if (!nd.upName.value) nd.upName.value = '';
+      return;
+    }
+    const state = u.refused ? '<span class="node-dot off"></span>Central refused this node. Pair it again.'
+      : u.online ? '<span class="node-dot on"></span>Connected'
+      : `<span class="node-dot"></span>Can't reach Central${u.last_error ? `: ${esc(u.last_error)}` : ''}. Calls are kept here until it's back.`;
+    nd.upState.innerHTML = `
+      <div class="node-name">${esc(u.name || 'This node')} → ${esc(u.central_url)}</div>
+      <div class="node-sub">${state}</div>
+      <div class="node-sub">${u.backlog ? `${u.backlog.toLocaleString()} call${u.backlog === 1 ? '' : 's'} waiting to send` : 'Every call is on Central'}
+        · last sent ${esc(ago(u.last_upload))}</div>`;
+  }
+
+  nd.add.addEventListener('click', async () => {
+    nd.status.textContent = '';
+    let c;
+    try { c = await api('POST', '/api/nodes/pairing-code'); }
+    catch (e) { nd.status.textContent = e.message; nd.status.className = 'rr-status error'; return; }
+    nd.code.hidden = false;
+    nd.codeValue.textContent = c.code;
+    nd.codeCmd.textContent = `./venv/bin/python -m server.uplink pair ${location.origin} ${c.code} --name "Car"`;
+    const until = Date.now() + c.ttl * 1000;
+    clearInterval(codeTimer);
+    const tick = () => {
+      const left = Math.round((until - Date.now()) / 1000);
+      if (left <= 0) {
+        clearInterval(codeTimer);
+        nd.codeHelp.textContent = 'This code has expired. Press Add node for a new one.';
+        nd.codeValue.classList.add('expired');
+        return;
+      }
+      nd.codeValue.classList.remove('expired');
+      nd.codeHelp.textContent = `On the node, open Settings → Central and enter ${location.origin} and this code, `
+        + `or run the command below in its Squelch folder. Works once, for ${Math.ceil(left / 60)} more min.`;
+    };
+    tick();
+    codeTimer = setInterval(() => { tick(); loadNodes(); }, 5000);
+  });
+
+  nd.list.addEventListener('click', async e => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const li = btn.closest('li');
+    const id = li.dataset.id;
+    const name = li.querySelector('.node-name').textContent;
+    try {
+      if (btn.dataset.act === 'rename') {
+        const v = prompt('Name for this node', name);
+        if (!v || !v.trim() || v.trim() === name) return;
+        await api('PUT', `/api/nodes/${encodeURIComponent(id)}`, { name: v.trim() });
+      } else if (btn.dataset.act === 'remove') {
+        if (!confirm(`Remove ${name}? It can't send calls any more until it pairs again. Its calls stay here.`)) return;
+        await api('PUT', `/api/nodes/${encodeURIComponent(id)}`, { revoked: true });
+      } else if (btn.dataset.act === 'restore') {
+        await api('PUT', `/api/nodes/${encodeURIComponent(id)}`, { revoked: false });
+      }
+    } catch (err) { nd.status.textContent = err.message; nd.status.className = 'rr-status error'; }
+    loadNodes();
+  });
+
+  nd.upForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    nd.upStatus.textContent = 'Pairing…';
+    nd.upStatus.className = 'rr-status';
+    try {
+      await api('POST', '/api/uplink/pair', {
+        central_url: nd.upCentral.value.trim(), code: nd.upCode.value.trim(), name: nd.upName.value.trim(),
+      });
+      nd.upStatus.textContent = 'Paired. Calls on this box are on their way to Central.';
+      nd.upStatus.className = 'rr-status success';
+      nd.upCode.value = '';
+    } catch (err) { nd.upStatus.textContent = err.message; nd.upStatus.className = 'rr-status error'; }
+    loadUplink();
+  });
+
+  nd.upUnpair.addEventListener('click', async () => {
+    if (!confirm('Unpair from Central? Calls stop going up until you pair again. Central keeps what it has.')) return;
+    await api('POST', '/api/uplink/unpair').catch(() => {});
+    nd.upStatus.textContent = '';
+    loadUplink();
+  });
+
+  // Keep the list fresh while it's on screen.
+  setInterval(() => {
+    if (section === 'nodes' && !document.hidden && $('page-settings').classList.contains('active')) loadNodes();
+  }, 15000);
+  // Node names for the Calls tab.
+  loadNodes();
 
   // The Incidents tab shows once Claude is on or has made incidents.
   loadAi();

@@ -2848,3 +2848,24 @@ select.ed-chip { -webkit-appearance: none; appearance: none; }
 @media (min-width: 1000px) {
   .tg-list.inc-list .inc-item { align-self: start; }
 }
+
+/* ── Settings → Nodes ── */
+.node-list { list-style: none; margin: 10px 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.node-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border);
+  border-radius: 10px; background: var(--surface); }
+.node-row.is-revoked { opacity: 0.6; }
+.node-main { flex: 1; min-width: 0; }
+.node-name { font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
+.node-sub { font-size: 13px; color: var(--text-dim); margin-top: 2px; overflow-wrap: anywhere; }
+.node-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.node-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--text-dim);
+  margin-right: 6px; vertical-align: 1px; }
+.node-dot.on { background: var(--accent); }
+.node-dot.off { background: var(--danger); }
+.node-code { margin-top: 10px; }
+.node-code-value { font: 700 28px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 3px; color: var(--accent); }
+.node-code-value.expired { color: var(--text-dim); text-decoration: line-through; }
+.node-cmd { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; padding: 8px 10px; margin: 8px 0 0;
+  border-radius: 8px; background: var(--surface); border: 1px solid var(--border); user-select: all; }
+.node-uplink { margin: 6px 0 10px; }
+.call-node { color: var(--accent); font-weight: 600; }
