@@ -549,6 +549,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(transcriber.run()),
         asyncio.create_task(summarizer.run()),
         asyncio.create_task(uplink.run()),
+        asyncio.create_task(uplink.control()),
     ]
     yield
     for task in tasks:
@@ -574,7 +575,40 @@ app.include_router(receivers_router)
 app.include_router(analog.router)
 app.include_router(sdrtrunk.router)
 # Squelch Central: nodes pair here and upload their calls (nodes.py)
-app.include_router(nodes.make_router(store, RECORDINGS_DIR / "calls", on_call=_node_call_stored))
+async def _node_live(msg: dict) -> None:
+    """A node's control channel opened, closed or reported what's playing:
+    Monitor follows it when you listen to that node."""
+    await _broadcast(json.dumps(msg, default=str))
+
+node_router = nodes.make_router(store, RECORDINGS_DIR / "calls", on_call=_node_call_stored, on_live=_node_live)
+app.include_router(node_router)
+
+
+# Node role: what this box tells Central over the control channel, and the
+# Monitor controls Central passes on when someone listens to this node.
+def _node_state() -> dict:
+    snap = watchdog.snapshot()
+    return {"status": _last_status,
+            "watchdog": {k: snap.get(k) for k in ("state", "message", "seconds_since_decode")}}
+
+
+async def _node_command(cmd: str, tgid: int) -> None:
+    actions = {
+        "hold": lambda: _command("hold", tgid),
+        "skip": lambda: _command("skip"),
+        "lockout": lockout_call,
+        "scan": resume_scan,
+        "restart": lambda: restart_service("op25"),
+    }
+    if cmd not in actions:
+        raise RuntimeError(f"unknown command {cmd!r}")
+    try:
+        await actions[cmd]()
+    except HTTPException as e:
+        raise RuntimeError(e.detail) from None
+
+uplink.state_fn = _node_state
+uplink.command_fn = _node_command
 
 
 def _status_tgid(status: dict) -> Optional[int]:
@@ -648,6 +682,8 @@ async def _poll_status():
                     sent_at = last_poll = time.monotonic()
                     status = await _get_status(client, timeout=2.0)
                     _last_status = status
+                    if uplink.enabled:
+                        uplink.status_changed(status)
                     if await asyncio.to_thread(_confirm_running, status):
                         await _broadcast(_lists_message())
 

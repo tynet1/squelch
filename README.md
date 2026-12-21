@@ -432,7 +432,7 @@ Any Squelch can be **Central**: other Squelch boxes (a car, a remote site) pair 
 
 ```
 SQUELCH_ROLE=node
-SQUELCH_NODE_URL=https://<this node>.<tailnet>.ts.net    # optional, shown on Central
+SQUELCH_NODE_URL=https://<this node>.<tailnet>.ts.net    # needed to listen to it live from Central
 ```
 
 restart (`sudo systemctl restart op25-web`), then either open the node's Settings → Central and enter Central's address and the code, or run, in the node's Squelch folder:
@@ -448,6 +448,8 @@ What happens next:
 - On Central, node calls show up in the Calls tab with the node's name, get transcribed like local calls, and follow Central's retention settings. Their audio lives under `recordings/calls/nodes/<node id>/`.
 - Settings → Nodes on Central shows each node: online or last seen, calls received, calls still waiting on the node. **Remove** refuses the node immediately (its calls stay); it has to pair again to reconnect.
 - The node's ID and secret are in `config/node.json` (mode 0600), not in the database, so a backup or restore never copies one node's identity to another box. `python -m server.uplink status` / `unpair` show or forget it.
+
+**Listening to a node live.** While a node can reach Central, it keeps a live link open (a WebSocket from the node, so it works from a car on cellular). Central's Monitor then shows a **Listening to** picker: choose the node and Monitor shows what it's playing, HOLD / SKIP / LOCKOUT / SCAN go to that node, and the audio plays **straight from the node** (`SQUELCH_NODE_URL` + `/stream`), not through Central. Your phone needs to reach the node over Tailscale; if the node has `SQUELCH_ALLOWED_USERS` set, your login must be on its list too, and a node in LAN mode (password) can't be listened to this way. Calls, search and incidents still come from Central. The iPhone app has the same picker on Monitor. Settings → Nodes shows which nodes are connected and what they're playing; **New key** gives a connected node a new secret (the old one stops working once the node has saved the new one).
 
 **One call, heard twice.** When two boxes hear the same call (this box and a node, or two nodes on the same system: same system name, same talkgroup, starts within 2 seconds), the Calls tab shows it once. Calls from two different radios (both boxes know the source ID and they differ), or whose times don't overlap, stay separate. The copy shown and transcribed is the one with audio, then the better decode quality (from the signal meter), then the longer one. The row says who heard it ("Car + This box"); tap that to compare and play each copy. If a better copy arrives later, its recording moves onto the same row, so the row's transcript, summary, incidents and star stay where they are. The other copies' audio is dropped after 7 days (`SQUELCH_COPY_KEEP_DAYS`). Deleting a call deletes every copy.
 

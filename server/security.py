@@ -66,7 +66,7 @@ LOCAL_SERVICE_PATHS = frozenset({"/api/sdrtrunk/call-upload"})
 # pairing code or their node secret. The Tailscale user list and the LAN
 # password don't apply to them: a node's machine may not carry a user login
 # (a tagged device), and the node secret is stronger than either.
-NODE_PATHS = frozenset({"/api/nodes/pair", "/api/nodes/heartbeat", "/api/nodes/calls"})
+NODE_PATHS = frozenset({"/api/nodes/pair", "/api/nodes/heartbeat", "/api/nodes/calls", "/api/nodes/ws"})
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
