@@ -106,3 +106,105 @@ def test_second_start_is_refused(tmp_path):
             await r.start()
         await r.stop()
     asyncio.run(go())
+
+
+class FrozenClock:
+    """datetime stand-in whose now() never moves: every start is in the same second."""
+    @staticmethod
+    def now():
+        from datetime import datetime
+        return datetime(2026, 12, 21, 9, 30, 0)
+
+
+def test_two_starts_in_one_second_get_two_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(rec_mod, "datetime", FrozenClock)
+
+    async def go():
+        hub, r = make(tmp_path, skip_silence=False)
+        first = await r.start()
+        hub.push(b"first")
+        await asyncio.sleep(0.1)
+        await r.stop()
+        second = await r.start()
+        hub.push(b"second")
+        await asyncio.sleep(0.1)
+        await r.stop()
+        return first, second
+    first, second = asyncio.run(go())
+    assert first != second
+    assert (tmp_path / first).read_bytes() == b"first"
+    assert (tmp_path / second).read_bytes() == b"second"
+
+
+def test_file_that_cannot_be_created_refuses_the_start(tmp_path, monkeypatch):
+    def broken(*a, **kw):
+        raise PermissionError("read-only file system")
+    monkeypatch.setattr(rec_mod, "open", broken, raising=False)
+
+    async def go():
+        hub, r = make(tmp_path)
+        with pytest.raises(OSError):
+            await r.start()
+        assert not r.active
+        assert r.status()["recording"] is False
+        assert hub.queues == []
+        monkeypatch.undo()
+        name = await r.start()                  # storage is back: a fresh start works
+        assert r.status()["recording_file"] == name
+        await r.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("fails", ["write", "flush"])
+def test_storage_error_while_recording_clears_the_state(tmp_path, monkeypatch, fails):
+    class BrokenFile:
+        def __init__(self, real):
+            self.real = real
+
+        def write(self, data):
+            if fails == "write":
+                raise OSError("I/O error")
+            return self.real.write(data)
+
+        def flush(self):
+            if fails == "flush":
+                raise OSError("No space left on device")
+            return self.real.flush()
+
+        def close(self):
+            self.real.close()
+
+    real_reserve = rec_mod._reserve
+    monkeypatch.setattr(rec_mod, "_reserve",
+                        lambda d, w: (lambda p, f: (p, BrokenFile(f)))(*real_reserve(d, w)))
+
+    async def go():
+        hub, r = make(tmp_path, skip_silence=False)
+        await r.start()
+        hub.push(b"x" * 100)
+        for _ in range(50):
+            await asyncio.sleep(0.02)
+            if not r.active:
+                break
+        st = r.status()
+        assert not r.active and st["recording"] is False
+        assert "could not write" in st["recording_stopped"]
+        assert hub.queues == []
+        monkeypatch.setattr(rec_mod, "_reserve", real_reserve)
+        name = await r.start()
+        hub.push(b"ok")
+        await asyncio.sleep(0.1)
+        await r.stop()
+        assert (tmp_path / name).read_bytes() == b"ok"
+    asyncio.run(go())
+
+
+def test_stop_right_after_start_leaves_no_listener(tmp_path):
+    async def go():
+        hub, r = make(tmp_path)
+        await r.start()
+        await r.stop()                          # no yield in between: the task never ran
+        assert hub.queues == []
+        assert r._res is None
+        assert not r.active
+    asyncio.run(go())
