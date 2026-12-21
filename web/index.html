@@ -664,6 +664,7 @@
       <button class="set-tab" data-sec="alerts" role="tab">Alerts</button>
       <button class="set-tab" data-sec="units" role="tab">Units &amp; mutes</button>
       <button class="set-tab" data-sec="backup" role="tab">Backup</button>
+      <button class="set-tab" data-sec="nodes" role="tab">Nodes</button>
     </nav>
     <div class="set-body">
 
@@ -894,6 +895,46 @@
         Tailscale access is not affected. The password stays the same.</div>
     </div>
 
+    </section>
+
+    <section class="set-sec" data-sec="nodes">
+      <h2 class="set-title" id="nodes-title">Nodes</h2>
+
+    <!-- Central: remote nodes paired with this box -->
+    <div class="config-section" id="nodes-central">
+      <label class="config-label">REMOTE NODES</label>
+      <div class="config-hint">Other Squelch boxes (a car, a remote site) can send their calls here, so every
+        call ends up in one history. Nothing changes on this box until a node pairs.</div>
+      <ul class="node-list" id="node-list"></ul>
+      <div class="rr-input-row">
+        <button class="rr-fetch-btn" id="node-add">Add node</button>
+      </div>
+      <div class="node-code" id="node-code" hidden>
+        <div class="node-code-value" id="node-code-value"></div>
+        <div class="config-hint" id="node-code-help"></div>
+        <pre class="node-cmd" id="node-code-cmd"></pre>
+      </div>
+      <div class="rr-status" id="nodes-status"></div>
+    </div>
+
+    <!-- Node: this box's link to Central -->
+    <div class="config-section" id="nodes-uplink" hidden>
+      <label class="config-label">CENTRAL</label>
+      <div class="node-uplink" id="uplink-state"></div>
+      <form id="uplink-form" class="rr-signin" autocomplete="off">
+        <input id="uplink-central" class="config-input" type="text" inputmode="url"
+          placeholder="Central's address, e.g. https://gobox.tail1234.ts.net"
+          autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <input id="uplink-code" class="config-input" type="text" placeholder="Pairing code (Central: Settings → Nodes → Add node)"
+          autocorrect="off" autocapitalize="characters" spellcheck="false" />
+        <input id="uplink-name" class="config-input" type="text" placeholder="Name for this node, e.g. Car" maxlength="60" />
+        <button class="rr-fetch-btn rr-signin-btn" type="submit">Pair with Central</button>
+      </form>
+      <div class="rr-input-row" id="uplink-paired-actions" hidden>
+        <button class="muted-clear-btn" id="uplink-unpair">Unpair</button>
+      </div>
+      <div class="rr-status" id="uplink-status"></div>
+    </div>
     </section>
 
     </div>

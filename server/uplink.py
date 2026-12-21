@@ -1,0 +1,357 @@
+"""
+Node side of Squelch Central (SQUELCH_ROLE=node): send this box's calls to
+Central, and keep them until Central has them.
+
+The node keeps recording whether or not Central can be reached. The calls
+table is the outbox: `uplink_cursor` (a setting) is the highest call id
+Central has confirmed, everything above it is still to send. Uploads go in
+batches, oldest first, and are safe to resend (Central keys them by node and
+call id). While a node is in node role, the call log never forgets a call
+Central doesn't have yet (store.prune_calls protect_above).
+
+Pairing (once):
+    python -m server.uplink pair https://<central>.ts.net ABCD-1234 [--name Car]
+or the node's Settings page. The node ID and secret go in
+config/node.json (mode 0600), kept out of squelch.db so a database backup or
+restore never copies a node's identity to another box.
+
+Settings (squelch.env):
+  SQUELCH_ROLE=node       turn this on
+  SQUELCH_NODE_URL        this node's own address, e.g. https://car.tail1234.ts.net
+                          (shown on Central; live listening uses it later)
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import socket
+import sys
+import time
+from pathlib import Path
+from typing import Callable, Optional
+from urllib.parse import urlsplit
+
+import httpx
+
+from .nodes import PROTO, ROLE
+
+log = logging.getLogger("squelch.uplink")
+
+BATCH = 20                  # calls per upload
+HEARTBEAT_EVERY = 30.0      # seconds, when there's nothing to send
+IDLE_WAIT = 5.0             # seconds between checks for new calls
+BACKOFF_MAX = 300.0         # seconds, longest wait after failures
+TIMEOUT = 60.0
+CURSOR_KEY = "uplink_cursor"
+NODE_KEY = "uplink_node_id"     # node ID the cursor belongs to
+VERSION = os.getenv("SQUELCH_VERSION", "")
+
+
+def node_url_from_env() -> str:
+    return os.getenv("SQUELCH_NODE_URL", "").strip()
+
+
+def check_central_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("Central's address must start with https:// (for example https://gobox.tail1234.ts.net)")
+    if parts.path or parts.query:
+        raise ValueError("Give only Central's address, without a path")
+    return url
+
+
+class Identity:
+    """config/node.json: which Central this node belongs to and its secret."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.data: dict = {}
+        self.load()
+
+    def load(self) -> None:
+        try:
+            d = json.loads(self.path.read_text())
+            self.data = d if isinstance(d, dict) and d.get("node_id") and d.get("secret") else {}
+        except (OSError, ValueError):
+            self.data = {}
+
+    @property
+    def paired(self) -> bool:
+        return bool(self.data)
+
+    def save(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+        tmp.replace(self.path)
+        self.data = data
+
+    def forget(self) -> None:
+        self.path.unlink(missing_ok=True)
+        self.data = {}
+
+    def headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.data['secret']}", "X-Squelch-Node": self.data["node_id"]}
+
+
+def capabilities() -> dict:
+    return {"p25": True, "analog": True, "dmr": False, "gps": False}
+
+
+async def pair(identity: Identity, central: str, code: str, name: str, url: str = "",
+               client: Optional[httpx.AsyncClient] = None) -> dict:
+    """Trade a pairing code for a node ID and secret, and save them."""
+    central = check_central_url(central)
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=30)
+    try:
+        r = await client.post(f"{central}/api/nodes/pair", json={
+            "code": code, "name": name, "url": url, "version": VERSION,
+            "caps": capabilities(), "proto": PROTO})
+    except httpx.HTTPError as e:
+        raise RuntimeError(f"Couldn't reach Central at {central}: {e}") from e
+    finally:
+        if own:
+            await client.aclose()
+    if r.status_code != 200:
+        try:
+            detail = r.json().get("detail")
+        except ValueError:
+            detail = None
+        raise RuntimeError(detail or f"Central said {r.status_code}")
+    d = r.json()
+    identity.save({"central_url": central, "node_id": d["node_id"], "secret": d["secret"],
+                   "name": name, "paired_at": time.time()})
+    return identity.data
+
+
+class Uplink:
+    def __init__(self, store, path_of: Callable[[dict], Optional[Path]], identity: Identity, *,
+                 enabled: bool = ROLE == "node", node_url: str = "",
+                 client_factory: Callable[[], httpx.AsyncClient] = lambda: httpx.AsyncClient(timeout=TIMEOUT),
+                 clock: Callable[[], float] = time.time):
+        self.store = store
+        self.path_of = path_of
+        self.identity = identity
+        self.enabled = enabled
+        self.node_url = node_url or node_url_from_env()
+        self.client_factory = client_factory
+        self.clock = clock
+        self._wake = asyncio.Event()
+        self.last_sync: Optional[float] = None       # last time Central answered
+        self.last_upload: Optional[float] = None     # last time calls went up
+        self.last_error = ""
+        self.failures = 0
+        self.refused = False                         # Central rejected our secret
+
+    # ── state ──
+    @property
+    def cursor(self) -> int:
+        try:
+            return int(self.store.get_setting(CURSOR_KEY) or 0)
+        except ValueError:
+            return 0
+
+    def set_cursor(self, value: int) -> None:
+        self.store.set_setting(CURSOR_KEY, str(int(value)))
+
+    def protect_above(self) -> Optional[int]:
+        """For the call log's pruning: on a node, calls above the cursor are kept."""
+        return self.cursor if self.enabled else None
+
+    def backlog(self) -> int:
+        return self.store.count_calls_after(self.cursor)
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def status(self) -> dict:
+        d = self.identity.data
+        return {
+            "role": "node" if self.enabled else ROLE, "paired": self.identity.paired,
+            "central_url": d.get("central_url", ""), "node_id": d.get("node_id", ""),
+            "name": d.get("name", ""), "node_url": self.node_url,
+            "backlog": self.backlog() if self.enabled else 0,
+            "last_sync": self.last_sync, "last_upload": self.last_upload,
+            "online": bool(self.last_sync and not self.failures and not self.refused),
+            "refused": self.refused, "last_error": self.last_error,
+        }
+
+    def refresh_identity(self) -> None:
+        """Pick up node.json (paired from the command line while running).
+        A new node ID means a new Central, or a fresh pairing: it has none of
+        our calls yet, so send everything still on this box."""
+        self.identity.load()
+        nid = self.identity.data.get("node_id", "")
+        if nid and nid != (self.store.get_setting(NODE_KEY) or ""):
+            self.set_cursor(0)
+            self.store.set_setting(NODE_KEY, nid)
+            self.refused = False
+            self.failures = 0
+            self.last_error = ""
+
+    async def pair(self, central: str, code: str, name: str) -> dict:
+        async with self.client_factory() as client:
+            data = await pair(self.identity, central, code, name, self.node_url, client=client)
+        self.refresh_identity()
+        self.wake()
+        return data
+
+    def unpair(self) -> None:
+        self.identity.forget()
+        self.refused = False
+        self.last_error = ""
+
+    # ── loop ──
+    async def run(self) -> None:
+        if not self.enabled:
+            return
+        last_beat = 0.0
+        while True:
+            wait = IDLE_WAIT
+            self.refresh_identity()
+            if self.identity.paired and not self.refused:
+                try:
+                    async with self.client_factory() as client:
+                        sent = await self.push_once(client)
+                        if not sent and self.clock() - last_beat >= HEARTBEAT_EVERY:
+                            await self.heartbeat(client)
+                        if sent:
+                            last_beat = self.clock()
+                    self.failures = 0
+                    if sent >= BATCH:
+                        wait = 0.2          # more waiting: keep going
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    self.failures += 1
+                    self.last_error = _describe(e)
+                    wait = min(BACKOFF_MAX, IDLE_WAIT * 2 ** min(self.failures, 6))
+                    log.info("uplink: %s (retry in %.0f s)", self.last_error, wait)
+            self._wake.clear()
+            try:
+                await asyncio.wait_for(self._wake.wait(), wait)
+            except asyncio.TimeoutError:
+                pass
+
+    def _url(self, path: str) -> str:
+        return self.identity.data["central_url"] + path
+
+    def _check(self, r: httpx.Response) -> dict:
+        if r.status_code in (401, 403):
+            self.refused = True
+            try:
+                self.last_error = r.json().get("detail") or "Central refused this node"
+            except ValueError:
+                self.last_error = "Central refused this node"
+            raise _Refused(self.last_error)
+        r.raise_for_status()
+        self.last_sync = self.clock()
+        self.last_error = ""
+        return r.json()
+
+    async def heartbeat(self, client: httpx.AsyncClient) -> dict:
+        r = await client.post(self._url("/api/nodes/heartbeat"), headers=self.identity.headers(), json={
+            "now": self.clock(), "backlog": self.backlog(), "version": VERSION, "url": self.node_url})
+        return self._check(r)
+
+    async def push_once(self, client: httpx.AsyncClient) -> int:
+        """Send one batch of calls. Returns how many went (0: nothing to send)."""
+        cursor = self.cursor
+        rows = self.store.calls_after(cursor, BATCH)
+        if not rows:
+            return 0
+        meta, files = [], {}
+        for i, row in enumerate(rows):
+            item = {k: row.get(k) for k in ("started", "duration", "tgid", "tag", "system", "src",
+                                            "freq", "muted", "emergency")}
+            item["node_call_id"] = row["id"]
+            p = self.path_of(row)
+            if p is not None:
+                try:
+                    data = p.read_bytes()
+                except OSError:
+                    data = b""
+                if data:
+                    key = f"a{i}"
+                    files[key] = (p.name, data, "audio/mpeg")
+                    item["audio"] = key
+            meta.append(item)
+        payload = {"calls": meta, "backlog": max(0, self.backlog() - len(rows)),
+                   "now": self.clock(), "version": VERSION}
+        r = await client.post(self._url("/api/nodes/calls"), headers=self.identity.headers(),
+                              data={"meta": json.dumps(payload)}, files=files or None)
+        d = self._check(r)
+        done = set(d.get("acked") or []) | {x.get("id") for x in d.get("rejected") or []}
+        for x in d.get("rejected") or []:
+            log.warning("Central rejected call %s: %s", x.get("id"), x.get("reason"))
+        # Move the cursor past every call Central answered for, in order.
+        new_cursor = cursor
+        for row in rows:
+            if row["id"] not in done:
+                break
+            new_cursor = row["id"]
+        if new_cursor == cursor:
+            raise RuntimeError("Central didn't take any of the calls sent")
+        self.set_cursor(new_cursor)
+        self.last_upload = self.clock()
+        return len([r for r in rows if r["id"] <= new_cursor])
+
+
+class _Refused(RuntimeError):
+    pass
+
+
+def _describe(e: Exception) -> str:
+    if isinstance(e, httpx.ConnectError):
+        return "Can't reach Central (no network, or Central is down)"
+    if isinstance(e, httpx.TimeoutException):
+        return "Central didn't answer in time"
+    if isinstance(e, httpx.HTTPStatusError):
+        return f"Central said {e.response.status_code}"
+    return str(e) or e.__class__.__name__
+
+
+# ── command line ──────────────────────────────────────────────────────────────
+def main(argv: Optional[list[str]] = None) -> int:
+    from .paths import CONFIG_DIR
+    ap = argparse.ArgumentParser(prog="python -m server.uplink", description="Pair this node with Squelch Central")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("pair", help="pair with Central using a code from Settings > Nodes")
+    p.add_argument("central", help="Central's address, e.g. https://gobox.tail1234.ts.net")
+    p.add_argument("code", help="pairing code, e.g. ABCD-1234")
+    p.add_argument("--name", default=socket.gethostname(), help="name shown on Central (default: hostname)")
+    sub.add_parser("status", help="show which Central this node is paired with")
+    sub.add_parser("unpair", help="forget Central (Central keeps the calls it has)")
+    a = ap.parse_args(argv)
+    ident = Identity(CONFIG_DIR / "node.json")
+    if a.cmd == "pair":
+        try:
+            d = asyncio.run(pair(ident, a.central, a.code, a.name, node_url_from_env()))
+        except (RuntimeError, ValueError) as e:
+            print(f"Pairing failed: {e}", file=sys.stderr)
+            return 1
+        print(f"Paired with {d['central_url']} as \"{d['name']}\" (node {d['node_id']}).")
+        print("Squelch picks this up within a few seconds and sends every call still on this box.")
+        return 0
+    if a.cmd == "status":
+        if not ident.paired:
+            print("Not paired.")
+        else:
+            print(f"Paired with {ident.data['central_url']} as \"{ident.data.get('name', '')}\" "
+                  f"(node {ident.data['node_id']}).")
+        return 0
+    ident.forget()
+    print("Forgot Central. Pair again to reconnect.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

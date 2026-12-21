@@ -62,6 +62,11 @@ DEFAULT_HOSTS = ("localhost", "127.0.0.1", "::1", "*.ts.net")
 # so there is no Tailscale-User-Login to check. They carry their own key
 # (SDRTrunk's call uploads: server/sdrtrunk.py). Only loopback peers get this.
 LOCAL_SERVICE_PATHS = frozenset({"/api/sdrtrunk/call-upload"})
+# Called by Squelch nodes (server/nodes.py), which prove themselves with a
+# pairing code or their node secret. The Tailscale user list and the LAN
+# password don't apply to them: a node's machine may not carry a user login
+# (a tagged device), and the node secret is stronger than either.
+NODE_PATHS = frozenset({"/api/nodes/pair", "/api/nodes/heartbeat", "/api/nodes/calls"})
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -371,7 +376,7 @@ class RequestGuard:
             reason = self._check(scope, headers, host, lan_peer)
         if reason is None and self.lan.enabled and path in LAN_OPEN_PATHS and scope["type"] == "http":
             return await self._lan_page(scope, receive, send, headers, lan_peer)
-        if reason is None and lan_peer and path not in LAN_PUBLIC_FILES:
+        if reason is None and lan_peer and path not in LAN_PUBLIC_FILES and path not in NODE_PATHS:
             reason = self._lan_auth(scope, headers)
         if reason is None:
             return await self.app(scope, receive, send)
@@ -418,7 +423,8 @@ class RequestGuard:
 
         # The Tailscale allowlist is about tailnet users; LAN peers sign in instead.
         local_service = not lan_peer and scope.get("path", "") in LOCAL_SERVICE_PATHS
-        if self.users and not lan_peer and not local_service:
+        if (self.users and not lan_peer and not local_service
+                and scope.get("path", "") not in NODE_PATHS):
             login = headers.get("tailscale-user-login", "").strip().lower()
             if login not in self.users:
                 return 403, "Not an allowed Tailscale user"
