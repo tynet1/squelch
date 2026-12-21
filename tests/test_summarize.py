@@ -385,3 +385,30 @@ def test_rename_carries_the_call_log(env):
     env.store.edit_system(sid, {"name": "County P25"})
     assert env.store.get_call(cid)["system"] == "County P25"
     assert env.store.ai_talkgroup_choices() == {("County P25", 100): True}
+
+
+def test_retry_halves_stop_at_the_cap(env):
+    """Review round 5, 09: the first half of a retry reaches the cap, so the
+    second half is never sent."""
+    on(env)
+    env.store.set_ai_talkgroup("County", 100, True)
+    ids = [call(env, 900 - i) for i in range(4)]
+    env.s.set_cap(0.0035)
+    bad = NS(content=[NS(type="text", text='{"calls": [')], stop_reason="max_tokens",
+             usage=NS(input_tokens=1000, output_tokens=1000))       # $0.0006
+    ok = NS(content=[NS(type="text", text=json.dumps(answer([])))], stop_reason="end_turn",
+            usage=NS(input_tokens=10000, output_tokens=4000))       # $0.003: reaches the cap
+
+    async def create(**kw):
+        env.api.requests.append(kw)
+        return bad if len(env.api.requests) == 1 else ok
+    env.api.create = create
+    step(env)
+    assert len(env.api.requests) == 2
+    assert env.s.over_cap()
+    rows = env.store._db.execute(
+        f"SELECT call_id, status, detail FROM call_summaries WHERE call_id IN ({','.join('?' * 4)})",
+        ids).fetchall()
+    late = {r["call_id"]: (r["status"], r["detail"]) for r in rows}
+    assert late[ids[2]] == ("skipped", "over the monthly cap")
+    assert late[ids[3]] == ("skipped", "over the monthly cap")

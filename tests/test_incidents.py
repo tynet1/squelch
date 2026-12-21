@@ -188,6 +188,9 @@ def test_api(tmp_path, monkeypatch):
     importlib.reload(paths)
     import server.main as main
     main = importlib.reload(main)
+    # The summarizer's loop closes incidents quiet for hours; left running it
+    # races this test and sometimes closes "old" before the first check.
+    monkeypatch.setattr(main.summarizer, "_close_stale", lambda: None)
     try:
         with TestClient(main.app) as c:
             st = main.store
