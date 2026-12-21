@@ -382,6 +382,43 @@ def _v14_incident_notes(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX incident_calls_incident ON incident_calls(incident_id)")
 
 
+def _v15_nodes(db: sqlite3.Connection) -> None:
+    """Squelch Central and remote nodes (server/nodes.py, server/uplink.py).
+
+      nodes           remote Squelch boxes paired with this one. Only a hash
+                      of each node's secret is kept. revoked nodes are refused
+                      but stay listed, so their calls keep a name.
+      pairing_codes   one-time codes from Settings > Nodes > Add node
+      calls.node_id   which box heard the call: 'local' is this one
+      calls.node_call_id  the call's id on that node; with node_id it makes
+                      uploads safe to retry (a resent call is never stored twice)"""
+    db.execute("""
+        CREATE TABLE nodes (
+            id            TEXT PRIMARY KEY,
+            name          TEXT NOT NULL,
+            url           TEXT NOT NULL DEFAULT '',
+            secret_hash   TEXT NOT NULL,
+            version       TEXT NOT NULL DEFAULT '',
+            caps          TEXT NOT NULL DEFAULT '{}',
+            paired_at     REAL NOT NULL,
+            last_seen     REAL,
+            backlog       INTEGER NOT NULL DEFAULT 0,
+            clock_offset  REAL,
+            revoked       INTEGER NOT NULL DEFAULT 0
+        )""")
+    db.execute("""
+        CREATE TABLE pairing_codes (
+            code_hash   TEXT PRIMARY KEY,
+            created_at  REAL NOT NULL,
+            expires_at  REAL NOT NULL,
+            used_at     REAL
+        )""")
+    db.execute("ALTER TABLE calls ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'")
+    db.execute("ALTER TABLE calls ADD COLUMN node_call_id INTEGER")
+    db.execute("CREATE UNIQUE INDEX calls_node_call ON calls(node_id, node_call_id) "
+               "WHERE node_call_id IS NOT NULL")
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
@@ -397,6 +434,7 @@ MIGRATIONS = [
     (12, _v12_calls_system_index),
     (13, _v13_incident_saved),
     (14, _v14_incident_notes),
+    (15, _v15_nodes),
 ]
 
 
@@ -1013,7 +1051,7 @@ class Store:
 
     # ── call log ──────────────────────────────────────────────────────────────
     CALL_FIELDS = ("started", "duration", "tgid", "tag", "system", "src", "freq", "muted", "file", "size",
-                   "emergency")
+                   "emergency", "node_id", "node_call_id")
 
     def add_call(self, **call) -> int:
         cols = [k for k in self.CALL_FIELDS if k in call]
@@ -1131,24 +1169,33 @@ class Store:
     _UNKEPT = ("keep=0 AND id NOT IN (SELECT ic.call_id FROM incident_calls ic "
                "JOIN incidents i ON i.id=ic.incident_id WHERE i.saved=1)")
 
-    def prune_calls(self, older_than: float, keep_bytes: int) -> list[str]:
+    def prune_calls(self, older_than: float, keep_bytes: int,
+                    protect_above: Optional[int] = None) -> list[str]:
         """Forget unstarred calls started before older_than, then drop the audio
         of the oldest unstarred calls until the total is under keep_bytes.
         Calls in a saved incident count as starred. Returns the audio files
-        to delete."""
+        to delete.
+
+        protect_above (a node): calls with a higher id haven't reached Central
+        yet. They are never forgotten for age, and their audio goes only once
+        every uploaded call's audio is gone and the total is still too big."""
         files = []
         unkept = self._UNKEPT
+        guard, gargs = (" AND id<=?", (protect_above,)) if protect_above is not None else ("", ())
         with self._lock, self._db:
             for r in self._db.execute(
-                    f"SELECT file FROM calls WHERE {unkept} AND started<? AND file IS NOT NULL", (older_than,)):
+                    f"SELECT file FROM calls WHERE {unkept} AND started<?{guard} AND file IS NOT NULL",
+                    (older_than, *gargs)):
                 files.append(r["file"])
-            self._db.execute(f"DELETE FROM calls WHERE {unkept} AND started<?", (older_than,))
+            self._db.execute(f"DELETE FROM calls WHERE {unkept} AND started<?{guard}", (older_than, *gargs))
             total = self._db.execute(
                 "SELECT COALESCE(SUM(size),0) FROM calls WHERE file IS NOT NULL").fetchone()[0]
             if total > keep_bytes:
+                order, oargs = (("(id>?), started", (protect_above,)) if protect_above is not None
+                                else ("started", ()))
                 for r in self._db.execute(
                         f"SELECT id, file, size FROM calls WHERE {unkept} AND file IS NOT NULL "
-                        "ORDER BY started").fetchall():
+                        f"ORDER BY {order}", oargs).fetchall():
                     if total <= keep_bytes:
                         break
                     files.append(r["file"])
@@ -1166,6 +1213,90 @@ class Store:
                           COUNT(*) AS calls, SUM(duration) AS seconds
                    FROM calls WHERE started>=?{sys_sql} GROUP BY tgid, bucket""",
                 (since, bucket, since, *args))]
+
+    # ── nodes (Central side) ──────────────────────────────────────────────────
+    def add_pairing_code(self, code_hash: str, now: float, expires_at: float) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM pairing_codes WHERE expires_at<?", (now - 86400,))
+            self._db.execute("INSERT INTO pairing_codes(code_hash, created_at, expires_at) VALUES(?,?,?)",
+                             (code_hash, now, expires_at))
+
+    def use_pairing_code(self, code_hash: str, now: float) -> bool:
+        """Spend a pairing code. False if it's unknown, used or expired."""
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE pairing_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL AND expires_at>=?",
+                (now, code_hash, now))
+        return cur.rowcount == 1
+
+    def add_node(self, node_id: str, name: str, url: str, secret_hash: str, version: str,
+                 caps: str, now: float) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO nodes(id, name, url, secret_hash, version, caps, paired_at, last_seen) "
+                "VALUES(?,?,?,?,?,?,?,?)", (node_id, name, url, secret_hash, version, caps, now, now))
+
+    def get_node(self, node_id: str) -> Optional[dict]:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_nodes(self) -> list[dict]:
+        """Every paired node with how many of its calls are here and its newest call."""
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                """SELECT n.*,
+                          (SELECT COUNT(*) FROM calls c WHERE c.node_id=n.id) AS calls,
+                          (SELECT MAX(started) FROM calls c WHERE c.node_id=n.id) AS last_call
+                   FROM nodes n ORDER BY n.revoked, n.name COLLATE NOCASE""")]
+
+    def node_seen(self, node_id: str, now: float, **fields) -> None:
+        """Record a request from a node: last_seen plus any of backlog,
+        version, url, clock_offset."""
+        allowed = {k: v for k, v in fields.items()
+                   if k in ("backlog", "version", "url", "clock_offset") and v is not None}
+        sets = ", ".join(["last_seen=?"] + [f"{k}=?" for k in allowed])
+        with self._lock, self._db:
+            self._db.execute(f"UPDATE nodes SET {sets} WHERE id=?", (now, *allowed.values(), node_id))
+
+    def update_node(self, node_id: str, *, name: Optional[str] = None,
+                    revoked: Optional[bool] = None) -> bool:
+        sets, args = [], []
+        if name is not None:
+            sets.append("name=?"); args.append(name)
+        if revoked is not None:
+            sets.append("revoked=?"); args.append(1 if revoked else 0)
+        if not sets:
+            return self.get_node(node_id) is not None
+        with self._lock, self._db:
+            cur = self._db.execute(f"UPDATE nodes SET {', '.join(sets)} WHERE id=?", (*args, node_id))
+        return cur.rowcount > 0
+
+    def node_call_exists(self, node_id: str, node_call_id: int) -> bool:
+        with self._lock:
+            return self._db.execute("SELECT 1 FROM calls WHERE node_id=? AND node_call_id=?",
+                                    (node_id, node_call_id)).fetchone() is not None
+
+    def add_node_call(self, **call) -> Optional[int]:
+        """Store a call uploaded by a node. None if it was already here."""
+        cols = [k for k in self.CALL_FIELDS if k in call]
+        with self._lock, self._db:
+            cur = self._db.execute(
+                f"INSERT OR IGNORE INTO calls({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                tuple(call[k] for k in cols))
+        return cur.lastrowid if cur.rowcount == 1 else None
+
+    # ── uplink (node side) ────────────────────────────────────────────────────
+    def calls_after(self, call_id: int, limit: int = 20) -> list[dict]:
+        """This box's own calls with an id above call_id, oldest first."""
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                "SELECT * FROM calls WHERE node_id='local' AND id>? ORDER BY id LIMIT ?", (call_id, limit))]
+
+    def count_calls_after(self, call_id: int) -> int:
+        with self._lock:
+            return self._db.execute("SELECT COUNT(*) FROM calls WHERE node_id='local' AND id>?",
+                                    (call_id,)).fetchone()[0]
 
     # ── transcripts ───────────────────────────────────────────────────────────
     def has_fts(self) -> bool:
