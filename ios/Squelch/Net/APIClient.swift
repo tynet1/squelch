@@ -11,25 +11,62 @@ struct ServerProfile: Equatable {
     var lanPassword: String = ""
 
     private static let urlKey = "server.url"
-    private static let keychainAccount = "lan-password"
+    /// Before passwords were kept per server: one password for whatever
+    /// server was saved. Moved to that server's own entry on first load.
+    private static let legacyAccount = "lan-password"
+
+    /// scheme://host:port. A LAN password belongs to one origin and is never
+    /// sent to another.
+    var origin: String { Self.origin(of: url) }
+
+    static func origin(of url: URL) -> String {
+        let scheme = url.scheme?.lowercased() ?? ""
+        let host = url.host?.lowercased() ?? ""
+        let port = url.port.map { ":\($0)" } ?? ""
+        return "\(scheme)://\(host)\(port)"
+    }
+
+    private static func passwordAccount(_ url: URL) -> String { "lan-password " + origin(of: url) }
 
     static func load() -> ServerProfile? {
         guard let s = UserDefaults.standard.string(forKey: urlKey), let url = URL(string: s) else { return nil }
-        return ServerProfile(url: url, lanPassword: Keychain.read(keychainAccount) ?? "")
+        if Keychain.read(passwordAccount(url)) == nil, let legacy = Keychain.read(legacyAccount) {
+            Keychain.write(passwordAccount(url), legacy)     // it was saved with this server
+            Keychain.delete(legacyAccount)
+        }
+        return ServerProfile(url: url, lanPassword: savedPassword(for: url))
+    }
+
+    /// The LAN password kept for this server, or "".
+    static func savedPassword(for url: URL) -> String {
+        Keychain.read(passwordAccount(url)) ?? ""
     }
 
     func save() {
         UserDefaults.standard.set(url.absoluteString, forKey: Self.urlKey)
         if lanPassword.isEmpty {
-            Keychain.delete(Self.keychainAccount)
+            Keychain.delete(Self.passwordAccount(url))
         } else {
-            Keychain.write(Self.keychainAccount, lanPassword)
+            Keychain.write(Self.passwordAccount(url), lanPassword)
         }
     }
 
     static func forget() {
+        if let s = UserDefaults.standard.string(forKey: urlKey), let url = URL(string: s) {
+            Keychain.delete(passwordAccount(url))
+        }
         UserDefaults.standard.removeObject(forKey: urlKey)
-        Keychain.delete(keychainAccount)
+        Keychain.delete(legacyAccount)
+    }
+
+    /// The password to try against `url`: what was typed, unless the field
+    /// still holds a password filled in for a different server, which is
+    /// never sent anywhere else.
+    static func credential(typed: String, filledIn: (origin: String, password: String)?, for url: URL) -> String {
+        if let f = filledIn, !f.password.isEmpty, typed == f.password, f.origin != origin(of: url) {
+            return ""
+        }
+        return typed
     }
 
     /// Accepts "gobox.tail1234.ts.net", "https://gobox...", "192.168.4.1:8888".
@@ -123,11 +160,18 @@ struct APIClient {
     func skip() async throws { try await post("/api/skip") }
     func lockout() async throws { try await post("/api/lockout") }
 
-    func calls(before: Double? = nil, query: String = "", limit: Int = 50) async throws -> [Call] {
+    /// query: talkgroup name or number, or unit. said: words in the
+    /// transcript ("a phrase", pre*). Both together narrow the results.
+    func calls(before: Double? = nil, query: String = "", said: String = "", limit: Int = 50) async throws -> [Call] {
+        try await get("/api/calls", query: Self.callsQuery(before: before, query: query, said: said, limit: limit))
+    }
+
+    static func callsQuery(before: Double? = nil, query: String = "", said: String = "", limit: Int = 50) -> [URLQueryItem] {
         var q = [URLQueryItem(name: "limit", value: String(limit))]
         if let before { q.append(URLQueryItem(name: "before", value: String(before))) }
         if !query.isEmpty { q.append(URLQueryItem(name: "q", value: query)) }
-        return try await get("/api/calls", query: q)
+        if !said.isEmpty { q.append(URLQueryItem(name: "said", value: said)) }
+        return q
     }
 
     func setKeep(callID: Int, keep: Bool) async throws {

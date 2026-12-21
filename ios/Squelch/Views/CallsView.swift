@@ -1,65 +1,51 @@
 import SwiftUI
 
-/// The call log: newest first, search, pull to refresh, load more, replay.
-struct CallsView: View {
-    @Environment(AppState.self) private var app
-    @State private var calls: [Call] = []
-    @State private var query = ""
-    @State private var loading = false
-    @State private var reachedEnd = false
-    @State private var error: String?
-
-    var body: some View {
-        List {
-            if let error {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(Theme.danger)
-                    .listRowBackground(Theme.surface)
-            }
-            ForEach(calls) { call in
-                CallRow(call: call)
-                    .listRowBackground(Theme.surface)
-                    .onAppear { if call.id == calls.last?.id { Task { await loadMore() } } }
-            }
-            if loading {
-                HStack { Spacer(); ProgressView(); Spacer() }.listRowBackground(Color.clear)
-            } else if calls.isEmpty && error == nil {
-                Text(query.isEmpty ? "No calls logged yet." : "No calls match “\(query)”.")
-                    .foregroundStyle(Theme.textDim)
-                    .listRowBackground(Color.clear)
-            }
-        }
-        .scrollContentBackground(.hidden)
-        .background(Theme.bg.ignoresSafeArea())
-        .navigationTitle("Calls")
-        .searchable(text: $query, prompt: "Talkgroup, unit or words said")
-        .onSubmit(of: .search) { Task { await reload() } }
-        .onChange(of: query) { _, q in if q.isEmpty { Task { await reload() } } }
-        .refreshable { await reload() }
-        .task { if calls.isEmpty { await reload() } }
+/// The call log's list and search, apart from the view so it can be tested.
+/// Every search or refresh gets a new generation: an answer that arrives
+/// after a newer search started (slow network, typing fast) is dropped, so
+/// only the latest query's results and pages are ever shown.
+@MainActor
+@Observable
+final class CallsModel {
+    enum Scope: String, CaseIterable, Identifiable {
+        case who, said
+        var id: String { rawValue }
+        var label: String { self == .who ? "Talkgroup or unit" : "Words said" }
     }
 
-    private func reload() async {
+    typealias Fetcher = @MainActor (_ before: Double?, _ query: String, _ said: String) async throws -> [Call]
+
+    static let pageSize = 50
+
+    private(set) var calls: [Call] = []
+    private(set) var loading = false
+    private(set) var reachedEnd = false
+    private(set) var error: String?
+    var query = ""
+    var scope: Scope = .who
+
+    @ObservationIgnored var fetcher: Fetcher = { _, _, _ in [] }
+    @ObservationIgnored private var generation = 0
+
+    func reload() async {
+        generation += 1
         reachedEnd = false
-        await fetch(before: nil)
+        await fetch(before: nil, generation: generation)
     }
 
-    private func loadMore() async {
+    func loadMore() async {
         guard !loading, !reachedEnd, let last = calls.last else { return }
-        await fetch(before: last.started)
+        await fetch(before: last.started, generation: generation)
     }
 
-    private func fetch(before: Double?) async {
-        if app.demo {
-            calls = app.recentCalls
-            reachedEnd = true
-            return
-        }
-        guard let api = app.api else { return }
+    private func fetch(before: Double?, generation gen: Int) async {
+        let text = query.trimmingCharacters(in: .whitespaces)
+        let (q, said) = scope == .said ? ("", text) : (text, "")
         loading = true
-        defer { loading = false }
+        defer { if gen == generation { loading = false } }
         do {
-            let page = try await api.calls(before: before, query: query.trimmingCharacters(in: .whitespaces))
+            let page = try await fetcher(before, q, said)
+            guard gen == generation else { return }      // a newer search owns the list
             error = nil
             if before == nil {
                 calls = page
@@ -67,9 +53,65 @@ struct CallsView: View {
                 let seen = Set(calls.map(\.id))
                 calls += page.filter { !seen.contains($0.id) }
             }
-            if page.count < 50 { reachedEnd = true }
+            if page.count < Self.pageSize { reachedEnd = true }
         } catch {
+            guard gen == generation else { return }
             self.error = error.localizedDescription
+        }
+    }
+}
+
+/// The call log: newest first, search (talkgroup/unit or words said), pull to
+/// refresh, load more, replay.
+struct CallsView: View {
+    @Environment(AppState.self) private var app
+    @State private var model = CallsModel()
+
+    var body: some View {
+        @Bindable var model = model
+        List {
+            if let error = model.error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Theme.danger)
+                    .listRowBackground(Theme.surface)
+            }
+            if let failure = app.replay.failure {
+                Label(failure, systemImage: "speaker.slash.fill")
+                    .foregroundStyle(Theme.textDim)
+                    .listRowBackground(Theme.surface)
+            }
+            ForEach(model.calls) { call in
+                CallRow(call: call)
+                    .listRowBackground(Theme.surface)
+                    .onAppear { if call.id == model.calls.last?.id { Task { await model.loadMore() } } }
+            }
+            if model.loading {
+                HStack { Spacer(); ProgressView(); Spacer() }.listRowBackground(Color.clear)
+            } else if model.calls.isEmpty && model.error == nil {
+                Text(model.query.isEmpty ? "No calls logged yet." : "No calls match “\(model.query)”.")
+                    .foregroundStyle(Theme.textDim)
+                    .listRowBackground(Color.clear)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Theme.bg.ignoresSafeArea())
+        .navigationTitle("Calls")
+        .searchable(text: $model.query, prompt: model.scope == .said ? "Words said" : "Talkgroup or unit")
+        .searchScopes($model.scope) {
+            ForEach(CallsModel.Scope.allCases) { Text($0.label).tag($0) }
+        }
+        .onSubmit(of: .search) { Task { await model.reload() } }
+        .onChange(of: model.query) { _, q in if q.isEmpty { Task { await model.reload() } } }
+        .onChange(of: model.scope) { _, _ in if !model.query.isEmpty { Task { await model.reload() } } }
+        .onChange(of: app.profile?.url) { _, _ in Task { await model.reload() } }
+        .refreshable { await model.reload() }
+        .task {
+            model.fetcher = { [app] before, q, said in
+                if app.demo { return app.recentCalls }
+                guard let api = app.api else { return [] }
+                return try await api.calls(before: before, query: q, said: said)
+            }
+            if model.calls.isEmpty { await model.reload() }
         }
     }
 }

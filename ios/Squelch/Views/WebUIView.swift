@@ -10,7 +10,10 @@ struct WebUIView: View {
     var body: some View {
         Group {
             if let url = app.profile?.url, !app.demo {
+                // .id: another server gets a fresh WKWebView, so nothing of
+                // the old one (page, back/forward history) carries over.
                 WebView(url: url, reloadToken: reloadToken)
+                    .id(url)
                     .ignoresSafeArea(edges: .bottom)
             } else {
                 ContentUnavailableView("Web UI", systemImage: "safari",
@@ -45,15 +48,23 @@ private struct WebView: UIViewRepresentable {
         view.allowsBackForwardNavigationGestures = true
         view.load(URLRequest(url: url))
         context.coordinator.token = reloadToken
+        context.coordinator.origin = ServerProfile.origin(of: url)
         return view
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {
-        if context.coordinator.token != reloadToken {
+        if context.coordinator.origin != ServerProfile.origin(of: url) {
+            // Belt and braces for .id: never stay on another server's page.
+            context.coordinator.origin = ServerProfile.origin(of: url)
+            view.load(URLRequest(url: url))
+        } else if context.coordinator.token != reloadToken {
             context.coordinator.token = reloadToken
             view.reload()
         }
     }
 
-    final class Coordinator { var token = 0 }
+    final class Coordinator {
+        var token = 0
+        var origin = ""
+    }
 }
