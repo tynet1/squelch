@@ -187,6 +187,8 @@
     const bits = [c.tgid ? `TG ${c.tgid}` : '', byTime() ? fmtDur(c.duration) : '', c.muted ? 'muted' : '']
       .filter(Boolean).join(' · ');
     const sos = c.emergency ? '<span class="call-emergency">EMERGENCY</span> · ' : '';
+    const from = c.node_id && c.node_id !== 'local'
+      ? `<span class="call-node" title="Heard by a remote node">${esc(window.nodeNames?.get(c.node_id) || 'Node')}</span> · ` : '';
     const unitBtn = c.src ? ` · <button class="call-unit" data-act="unit" title="Name this unit">${esc(unit)}</button>` : '';
     // Sorted by length: the length leads, and each row carries its own date.
     const time = byTime()
@@ -197,7 +199,7 @@
       ${time}
       <span class="call-info">
         <button class="call-tg" data-act="filter" title="Show only this talkgroup">${esc(name)}</button>
-        <span class="call-bits">${sos}${esc(bits)}${unitBtn}</span>
+        <span class="call-bits">${sos}${from}${esc(bits)}${unitBtn}</span>
       </span>
       <span class="tg-actions">
         ${playBtn(c)}

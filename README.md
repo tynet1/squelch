@@ -400,6 +400,35 @@ A clean, busy P25 Phase 1 control channel decodes roughly 30–40 messages a sec
 
 With one dongle, OP25 leaves the control channel during every voice call, so the meter dims and holds its last reading until the call ends. With the mock: `scripts/mock_op25.py --signal wander` (or `curl 'http://127.0.0.1:8080/_mock/signal?rate=8'`).
 
+## Central and remote nodes
+
+Any Squelch can be **Central**: other Squelch boxes (a car, a remote site) pair with it and send it their calls, so every call ends up in one history, transcribed and searchable in one place. Nothing changes on a standalone box until the first node pairs.
+
+**On Central:** Settings → Nodes → **Add node** shows a one-time pairing code (good for 15 minutes).
+
+**On the node:** in `squelch.env` set
+
+```
+SQUELCH_ROLE=node
+SQUELCH_NODE_URL=https://<this node>.<tailnet>.ts.net    # optional, shown on Central
+```
+
+restart (`sudo systemctl restart op25-web`), then either open the node's Settings → Central and enter Central's address and the code, or run, in the node's Squelch folder:
+
+```bash
+./venv/bin/python -m server.uplink pair https://<central>.<tailnet>.ts.net ABCD-1234 --name "Car"
+```
+
+What happens next:
+
+- The node keeps recording whether or not it can reach Central. Calls go up in batches, oldest first, as soon as there's a link, and a batch that's resent after a dropped link is never stored twice.
+- The node never deletes a call Central doesn't have yet (its keep-days and size limits apply only to calls already sent).
+- On Central, node calls show up in the Calls tab with the node's name, get transcribed like local calls, and follow Central's retention settings. Their audio lives under `recordings/calls/nodes/<node id>/`.
+- Settings → Nodes on Central shows each node: online or last seen, calls received, calls still waiting on the node. **Remove** refuses the node immediately (its calls stay); it has to pair again to reconnect.
+- The node's ID and secret are in `config/node.json` (mode 0600), not in the database, so a backup or restore never copies one node's identity to another box. `python -m server.uplink status` / `unpair` show or forget it.
+
+Node requests go through `tailscale serve` like everything else and authenticate with the node's secret, so they work with `SQUELCH_ALLOWED_USERS` set (a node's machine may be a tagged device with no user login).
+
 ## Security
 
 Squelch has no passwords unless you turn on [LAN mode](#go-box-lan-mode). Instead:

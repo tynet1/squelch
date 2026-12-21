@@ -39,6 +39,8 @@ from .security import RequestGuard
 from .signal_quality import SignalMeter
 from .learner import Learner
 from . import learn_mode, learn_engine, tracker
+from . import nodes
+from .uplink import Identity, Uplink
 
 from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, WEB_DIR
 
@@ -115,11 +117,22 @@ def _call_info(since: float) -> Optional[dict]:
 
 async def _call_logged(row: dict) -> None:
     transcriber.on_call(row)
+    uplink.wake()
+    await _broadcast(json.dumps({"type": "call", **row}))
+
+
+async def _node_call_stored(row: dict) -> None:
+    """A call uploaded by a remote node (nodes.py): transcribe it and show it
+    in the Calls tab like one heard here."""
+    transcriber.on_call(row)
     await _broadcast(json.dumps({"type": "call", **row}))
 
 
 # Call log: every call, with its audio, cut from the shared stream (calls.py)
-call_log = CallLog(store, audio_hub, RECORDINGS_DIR / "calls", _call_info, _call_logged)
+call_log = CallLog(store, audio_hub, RECORDINGS_DIR / "calls", _call_info, _call_logged,
+                   protect_above=lambda: uplink.protect_above())
+# Node role (SQUELCH_ROLE=node): send calls to Central (uplink.py)
+uplink = Uplink(store, call_log.path_of, Identity(CONFIG_DIR / "node.json"))
 # Transcripts of saved calls, made on this box by Whisper (transcribe.py)
 async def _transcribed(call_id: int, status: str, text: str) -> None:
     await _broadcast(json.dumps({"type": "transcript", "id": call_id, "status": status, "text": text}))
@@ -410,6 +423,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(call_log.run()),
         asyncio.create_task(transcriber.run()),
         asyncio.create_task(summarizer.run()),
+        asyncio.create_task(uplink.run()),
     ]
     yield
     for task in tasks:
@@ -430,6 +444,8 @@ app = FastAPI(title="Squelch", lifespan=lifespan)
 app.add_middleware(RequestGuard)
 app.include_router(receivers_router)
 app.include_router(analog.router)
+# Squelch Central: nodes pair here and upload their calls (nodes.py)
+app.include_router(nodes.make_router(store, RECORDINGS_DIR / "calls", on_call=_node_call_stored))
 
 
 def _status_tgid(status: dict) -> Optional[int]:
@@ -2352,4 +2368,35 @@ async def call_delete(call_id: int):
 
 
 # ── Static web UI (must be last) ──────────────────────────────────────────────
+# ── Node role: this box's link to Central (uplink.py) ─────────────────────────
+class _UplinkPair(BaseModel):
+    central_url: str = Field(min_length=8, max_length=300)
+    code: str = Field(min_length=4, max_length=20)
+    name: str = Field(min_length=1, max_length=60)
+
+
+@app.get("/api/uplink")
+def uplink_status():
+    return uplink.status()
+
+
+@app.post("/api/uplink/pair")
+async def uplink_pair(body: _UplinkPair):
+    if not uplink.enabled:
+        raise HTTPException(409, "This box isn't a node. Set SQUELCH_ROLE=node in squelch.env first.")
+    try:
+        await uplink.pair(body.central_url, body.code.strip(), body.name.strip())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+    return uplink.status()
+
+
+@app.post("/api/uplink/unpair")
+def uplink_unpair():
+    uplink.unpair()
+    return uplink.status()
+
+
 app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="static")
