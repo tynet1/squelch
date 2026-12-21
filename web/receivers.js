@@ -142,7 +142,11 @@
         status.className = 'save-status error';
         return;
       }
-      await fetch('/api/services/op25/restart', { method: 'POST' });
+      const rr = await fetch('/api/services/op25/restart', { method: 'POST' });
+      if (!rr.ok) {
+        const d = await rr.json().catch(() => ({}));
+        throw new Error(`Saved, but ${d.detail || 'the OP25 restart failed'}`);
+      }
       status.textContent = 'Saved. OP25 restarting…';
       status.className = 'save-status success';
       setTimeout(refreshReceivers, 4000);

@@ -142,8 +142,65 @@ learner = Learner(store)
 
 
 def _active_system_id() -> Optional[int]:
+    """The saved system chosen in Settings: what OP25's files are written
+    for. It may not be running yet (see _running_system_id)."""
     sys_id = store.get_setting(ACTIVE_SYSTEM)
     return int(sys_id) if sys_id and sys_id.isdigit() else None
+
+
+# The saved system the running decoder is actually on. Choosing a system
+# rewrites OP25's files, but OP25 only loads them when it (re)starts: until it
+# reports the new system, the old one's lockouts and talkgroups still apply,
+# and nothing tells OP25 to "reload" the new files into the old system.
+RUNNING_SYSTEM = "running_system_id"
+_op25_went_down = False     # since the change: OP25 restarted or was down
+
+
+def _running_system_id() -> Optional[int]:
+    sys_id = store.get_setting(RUNNING_SYSTEM)
+    if sys_id is None:
+        return _active_system_id()
+    return int(sys_id) if sys_id.isdigit() else None
+
+
+def _system_pending() -> bool:
+    """A different system was chosen and OP25 hasn't confirmed it yet."""
+    return _active_system_id() != _running_system_id()
+
+
+def _confirm_running(status: Optional[dict]) -> bool:
+    """Called with every OP25 status. Marks the chosen system as running once
+    OP25 has been down or restarted since the change and now reports that
+    system's name. True when the running system changed."""
+    global _op25_went_down
+    if not _system_pending():
+        _op25_went_down = False
+        return False
+    if not isinstance(status, dict):
+        _op25_went_down = True
+        return False
+    active = _active_system_id()
+    system = store.get_system(active) if active is not None else None
+    want = (_sanitize_tsv(system["name"]) or "Squelch") if system else None
+    if not _op25_went_down or not want or (status.get("rx_sys") or "") != want:
+        return False
+    _set_running(active)
+    return True
+
+
+def _chose_system(system_id: int) -> None:
+    """A system was chosen (its files are written). With no saved system
+    running before, there are no old rules to keep: it counts at once."""
+    store.set_setting(ACTIVE_SYSTEM, str(system_id))
+    if _running_system_id() is None:
+        _set_running(system_id)
+
+
+def _set_running(system_id: Optional[int]) -> None:
+    global _op25_went_down
+    store.set_setting(RUNNING_SYSTEM, "" if system_id is None else str(system_id))
+    _op25_went_down = False
+    _refresh_locked()
 
 
 # ── Lockouts: one list, two homes ────────────────────────────────────────────
@@ -153,7 +210,8 @@ def _active_system_id() -> Optional[int]:
 # Everything that asks "is this locked out?" goes through these.
 
 def _active_locked() -> dict[int, str]:
-    sys_id = _active_system_id()
+    """Locked talkgroups of the system OP25 is running (not a pending one)."""
+    sys_id = _running_system_id()
     return store.locked_talkgroups(sys_id) if sys_id is not None else {}
 
 
@@ -339,6 +397,9 @@ watchdog = Watchdog(Actions(fetch_status=_fetch_op25_status, try_fallback=_try_f
 async def lifespan(app: FastAPI):
     global _poll_now
     _poll_now = asyncio.Event()
+    if store.get_setting(RUNNING_SYSTEM) is None:
+        # First start with this tracking: OP25 is on whatever it was given.
+        _set_running(_active_system_id())
     await asyncio.to_thread(_refresh_locked)
     await analog.recover_after_crash()
     await learn.recover_after_crash()
@@ -391,7 +452,15 @@ def _voice_msgqid() -> int:
         return 0
 
 
+class SystemChangePending(RuntimeError):
+    pass
+
+
 async def _op25_command(client: httpx.AsyncClient, command: str, arg1: int = 0) -> None:
+    if command == "reload" and _system_pending():
+        # The files on disk are the new system's: loading them into the
+        # running one would mix the two. OP25 reads them when it restarts.
+        raise SystemChangePending("OP25 restart needed to switch systems")
     await op25_client.post_commands(
         client, OP25_URL, [{"command": command, "arg1": arg1, "arg2": _voice_msgqid()}], timeout=5.0)
 
@@ -434,6 +503,8 @@ async def _poll_status():
                     sent_at = last_poll = time.monotonic()
                     status = await _get_status(client, timeout=2.0)
                     _last_status = status
+                    if await asyncio.to_thread(_confirm_running, status):
+                        await _broadcast(_lists_message())
 
                     if isinstance(status, dict):
                         prev_tgid, _last_tgid = _last_tgid, _status_tgid(status)
@@ -454,7 +525,7 @@ async def _poll_status():
                             # the saved system: don't tie what it hears to that.
                             await asyncio.to_thread(
                                 learner.observe, _last_update, None,
-                                None if learn.active else _active_system_id(),
+                                None if learn.active else _running_system_id(),
                                 "learn" if learn.active else "passive", rate)
 
                     if ws_clients:
@@ -653,7 +724,7 @@ async def get_lists():
 @app.put("/api/lists/{kind}/{tgid}")
 async def list_add(kind: str, tgid: int, entry: ListEntry):
     _check_kind(kind)
-    sys_id = _active_system_id()
+    sys_id = _running_system_id()
     if kind == "lockout" and sys_id is not None and store.get_talkgroup(sys_id, tgid):
         # A talkgroup of the system in use: lock it out there (system editor).
         store.edit_talkgroup(sys_id, tgid, {"lockout": 1})
@@ -687,7 +758,7 @@ async def list_remove(kind: str, tgid: int):
     _check_kind(kind)
     tg_lists.remove(kind, tgid)
     if kind == "lockout":
-        sys_id = _active_system_id()
+        sys_id = _running_system_id()
         if sys_id is not None:
             store.bulk_talkgroups(sys_id, [tgid], lockout=False)
         await _undo_op25_lockouts()
@@ -699,7 +770,7 @@ async def list_clear(kind: str):
     _check_kind(kind)
     tg_lists.clear(kind)
     if kind == "lockout":
-        sys_id = _active_system_id()
+        sys_id = _running_system_id()
         if sys_id is not None:
             store.bulk_talkgroups(sys_id, list(store.locked_talkgroups(sys_id)), lockout=False)
         await _undo_op25_lockouts()
@@ -1190,10 +1261,12 @@ async def activate_system(system_id: int, body: Activate):
     if not Store.control_channels(site):
         raise HTTPException(400, "This site has no control channels listed")
     path = write_op25_config(system, site)
-    store.set_setting(ACTIVE_SYSTEM, str(system_id))
+    _chose_system(system_id)
     store.set_setting(ACTIVE_SITE, str(site["id"]))
-    await _broadcast(_lists_message())     # the in-use system's lockouts changed
-    return {"ok": True, "path": str(path), "system_id": system_id, "site_id": site["id"]}
+    _refresh_locked()
+    await _broadcast(_lists_message())
+    return {"ok": True, "path": str(path), "system_id": system_id, "site_id": site["id"],
+            "restart_needed": _system_pending()}
 
 
 # ── Learn mode ───────────────────────────────────────────────────────────────
@@ -1521,7 +1594,7 @@ async def save_config(cfg: TrunkConfig):
     system_id = store.save_manual_system(name, freqs, clean(cfg.nac), clean(cfg.wacn), clean(cfg.sysid))
     system = store.get_system(system_id)
     path = write_op25_config(system, system["sites"][0])
-    store.set_setting(ACTIVE_SYSTEM, str(system_id))
+    _chose_system(system_id)
     store.set_setting(ACTIVE_SITE, str(system["sites"][0]["id"]))
     return {"ok": True, "path": str(path), "system_id": system_id}
 
@@ -1571,6 +1644,9 @@ async def get_services():
 
 @app.post("/api/services/{name}/restart")
 async def restart_service(name: str):
+    """Restart a service. A failed restart is an error response (502), not a
+    success with ok=false, so no client mistakes it for one."""
+    global _op25_went_down
     if name not in _KNOWN_SERVICES:
         raise HTTPException(400, "Unknown service")
     loop = asyncio.get_running_loop()
@@ -1582,9 +1658,15 @@ async def restart_service(name: str):
                 capture_output=True, text=True, timeout=15,
             ),
         )
-        return {"ok": result.returncode == 0, "output": result.stderr.strip()}
     except Exception as e:
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, f"Could not restart {name}: {e}")
+    output = (result.stderr or result.stdout or "").strip()
+    if result.returncode != 0:
+        raise HTTPException(502, f"Restarting {name} failed (exit {result.returncode})"
+                                 + (f": {output[:300]}" if output else ""))
+    if name == "op25":
+        _op25_went_down = True      # OP25 loaded its files again: a pending system can be confirmed
+    return {"ok": True, "output": output}
 
 
 # ── Watchdog ──────────────────────────────────────────────────────────────────

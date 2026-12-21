@@ -1483,9 +1483,24 @@ document.querySelectorAll('.restart-btn').forEach(btn => {
     btn.classList.add('restarting');
     btn.textContent = '…';
 
-    await apiPost(`/api/services/${svc}/restart`);
+    let failed = null;
+    try {
+      await api('POST', `/api/services/${svc}/restart`);
+    } catch (e) {
+      // Restarting op25-web can cut its own answer off: that's expected.
+      if (!(svc === 'op25-web' && e instanceof TypeError)) failed = e.message;
+    }
 
-    if (svc === 'op25-web') {
+    if (failed) {
+      btn.textContent = 'Failed';
+      btn.title = failed;
+      setTimeout(() => {
+        btn.disabled = false;
+        btn.classList.remove('restarting');
+        btn.textContent = 'Restart';
+        refreshStatus();
+      }, 4000);
+    } else if (svc === 'op25-web') {
       // Restarting our own server — reload after delay
       btn.textContent = 'Reconnecting';
       setTimeout(() => location.reload(), 4000);
