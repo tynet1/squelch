@@ -45,6 +45,9 @@ from .paths import CONFIG_DIR, DATA_DIR, LISTS_FILE, RECORDINGS_DIR, UNITS_TSV, 
 OP25_URL       = os.getenv("OP25_URL", f"http://127.0.0.1:{op25_config.HTTP_PORT}")
 
 store      = Store(DATA_DIR / "squelch.db")
+# A restore cut short by a crash: finish it or undo it before anything reads
+# lists.json, sdr.json or analog.json.
+backup.recover_restore(store)
 rr_creds   = CredentialStore(DATA_DIR / "rr_account.json")
 rr_client  = RRClient()
 
@@ -1698,6 +1701,7 @@ async def backup_restore(request: Request):
     try:
         counts = await asyncio.to_thread(backup.restore, store, data)
     except backup.BackupError as e:
+        tg_lists.reload()           # files were put back: keep memory in step
         raise HTTPException(400, str(e))
     tg_lists.reload()
     _units_changed()
