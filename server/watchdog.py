@@ -247,6 +247,19 @@ async def systemctl(action: str, unit: str = "op25") -> tuple[bool, str]:
     return await loop.run_in_executor(None, _run, cmd)
 
 
+def service_generation(unit: str = "op25") -> Optional[str]:
+    """systemd's id for the unit's current run: it changes every time the
+    service starts (restart, crash and respawn, reboot). None when systemd
+    can't say (a dev box, the service not running)."""
+    try:
+        r = subprocess.run(["systemctl", "show", "-p", "InvocationID", "--value", unit],
+                           capture_output=True, text=True, timeout=3)
+    except Exception:
+        return None
+    out = (r.stdout or "").strip() if r.returncode == 0 else ""
+    return out if len(out) >= 16 and out.isalnum() else None
+
+
 async def service_state(unit: str = "op25") -> str:
     loop = asyncio.get_running_loop()
     try:

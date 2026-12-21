@@ -421,3 +421,27 @@ def test_system_filter_api(tmp_path, monkeypatch):
             assert c.get("/api/calls/export?system=Nowhere&format=csv").status_code == 404
     finally:
         importlib.reload(paths)
+
+
+def test_settings_refuse_an_archive_past_the_keep_limit(tmp_path, monkeypatch):
+    import importlib
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("SQUELCH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("SQUELCH_RECORDINGS_DIR", str(tmp_path / "rec"))
+    import server.paths as paths
+    importlib.reload(paths)
+    import server.main as main
+    main = importlib.reload(main)
+    try:
+        with TestClient(main.app) as c:
+            main.call_log.archive_dir = tmp_path
+            assert c.put("/api/calls/settings", json={"keep_days": 30, "archive_days": 7}).status_code == 200
+            r = c.put("/api/calls/settings", json={"archive_days": 30})
+            assert r.status_code == 400 and "never reach the archive" in r.json()["detail"]
+            assert c.put("/api/calls/settings", json={"keep_days": 5}).status_code == 400
+            assert c.put("/api/calls/settings", json={"archive_days": 29}).status_code == 200
+            assert c.put("/api/calls/settings", json={"keep_days": 0}).status_code == 200   # no age limit
+            main.call_log.archive_dir = None
+            assert c.put("/api/calls/settings", json={"keep_days": 5}).status_code == 200   # archive off
+    finally:
+        importlib.reload(paths)

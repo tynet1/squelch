@@ -252,3 +252,53 @@ def test_api(tmp_path, monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(paths)
+
+
+# ── review round 6, 11/12: moving a call between incidents ──
+def test_move_to_a_missing_incident_keeps_the_call_where_it_was(store):
+    c = add_call(store, 100.0)
+    a = incident(store, "A", 100.0, [c])
+    b = incident(store, "B", 100.0)
+    store.delete_incidents([b])
+    assert not store.move_call(a, c, b)
+    assert store.incident_call_ids(a) == [c]
+
+
+def test_failed_move_changes_nothing(store):
+    import sqlite3
+    c = add_call(store, 100.0)
+    a = incident(store, "A", 100.0, [c])
+    b = incident(store, "B", 100.0)
+    # The unlink fails after the link went in: both must roll back.
+    store._db.execute("CREATE TEMP TRIGGER no_unlink BEFORE DELETE ON incident_calls "
+                      "BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END")
+    with pytest.raises(sqlite3.DatabaseError):
+        store.move_call(a, c, b)
+    store._db.execute("DROP TRIGGER no_unlink")
+    assert store.incident_call_ids(a) == [c] and store.incident_call_ids(b) == []
+
+
+def test_move_updates_both_time_ranges(store):
+    c100, c200 = add_call(store, 100.0), add_call(store, 200.0)
+    a = incident(store, "A", 100.0, [c100, c200])
+    b = incident(store, "B", 500.0, [add_call(store, 500.0)])
+    assert (store.get_incident(a)["first"], store.get_incident(a)["last"]) == (100.0, 200.0)
+    assert store.move_call(a, c200, b)
+    assert (store.get_incident(a)["first"], store.get_incident(a)["last"]) == (100.0, 100.0)
+    assert (store.get_incident(b)["first"], store.get_incident(b)["last"]) == (200.0, 500.0)
+
+
+def test_emptied_incident_keeps_its_time_range(store):
+    c = add_call(store, 100.0)
+    a = incident(store, "A", 100.0, [c])
+    b = incident(store, "B", 300.0, [add_call(store, 300.0)])
+    assert store.move_call(a, c, b)
+    inc = store.get_incident(a)
+    assert store.incident_call_ids(a) == [] and (inc["first"], inc["last"]) == (100.0, 100.0)
+
+
+def test_removing_a_call_shrinks_the_range(store):
+    c100, c200 = add_call(store, 100.0), add_call(store, 200.0)
+    a = incident(store, "A", 100.0, [c100, c200])
+    assert store.unlink_call(a, c200)
+    assert store.get_incident(a)["last"] == 100.0

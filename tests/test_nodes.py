@@ -151,7 +151,7 @@ def test_calls_reach_central_with_audio(node, central):
     a = node.call(tgid=100, audio=b"first")
     b = node.call(tgid=200, audio=None)
     assert node.push() == 2
-    assert node.uplink.cursor == b
+    assert node.uplink.backlog() == 0
     rows = sorted(central.stored, key=lambda r: r["node_call_id"])
     assert [(r["node_call_id"], r["tgid"], r["system"]) for r in rows] == [(a, 100, "County"), (b, 200, "County")]
     nid = node.uplink.identity.data["node_id"]
@@ -168,7 +168,7 @@ def test_resent_calls_are_not_stored_twice(node, central):
     node.call()
     node.call()
     node.push()
-    node.uplink.set_cursor(0)                    # as if the reply was lost
+    node.store.mark_all_unsent()                 # as if the reply was lost
     assert node.push() == 2
     assert central.http.get("/api/nodes").json()["nodes"][0]["calls"] == 2
     assert len(central.stored) == 2
@@ -189,7 +189,7 @@ def test_bad_call_is_skipped_not_retried_forever(node, central):
     bad = node.store.add_call(started=5.0, duration=1.0, tgid=1)       # 1970: refused
     good = node.call()
     assert node.push() == 2
-    assert node.uplink.cursor == good
+    assert node.uplink.backlog() == 0
     assert [r["node_call_id"] for r in central.stored] == [good]
     assert bad < good
 
@@ -207,7 +207,7 @@ def test_store_and_forward_when_central_is_down(node, central):
             await node.uplink.push_once(c)
     with pytest.raises(httpx.ConnectError):
         asyncio.run(go())
-    assert node.uplink.cursor == 0 and node.uplink.backlog() == 1
+    assert node.uplink.backlog() == 1
     assert node.push() == 1                      # link is back
 
 
@@ -255,7 +255,8 @@ def test_prune_keeps_calls_central_does_not_have(tmp_path):
     old = time.time() - 40 * 86400
     sent = s.add_call(started=old, duration=1, tgid=1, file="a.mp3", size=100)
     unsent = s.add_call(started=old, duration=1, tgid=1, file="b.mp3", size=100)
-    files = s.prune_calls(time.time() - 30 * 86400, 10**9, protect_above=sent)
+    s.mark_sent(sent, s.get_call(sent)["uid"], True)
+    files = s.prune_calls(time.time() - 30 * 86400, 10**9, protect_unsent=True)
     assert files == ["a.mp3"]
     assert s.get_call(sent) is None and s.get_call(unsent) is not None
 
@@ -264,19 +265,17 @@ def test_prune_drops_uploaded_audio_first(tmp_path):
     s = Store(tmp_path / "s.db")
     now = time.time()
     unsent_old = s.add_call(started=now - 100, duration=1, tgid=1, file="u.mp3", size=100)
-    s.add_call(started=now - 50, duration=1, tgid=1, file="s.mp3", size=100)
-    # Pretend the newer call went up first: protect only ids above the second.
-    s._db.execute("UPDATE calls SET id=99 WHERE file='u.mp3'")
-    files = s.prune_calls(0, 150, protect_above=98)
+    sent_new = s.add_call(started=now - 50, duration=1, tgid=1, file="s.mp3", size=100)
+    s.mark_sent(sent_new, s.get_call(sent_new)["uid"], True)
+    files = s.prune_calls(0, 150, protect_unsent=True)
     assert files == ["s.mp3"]
-    assert s.get_call(99)["file"] == "u.mp3"
-    assert unsent_old  # (id was moved)
+    assert s.get_call(unsent_old)["file"] == "u.mp3"
 
 
 def test_uplink_off_outside_node_role(tmp_path):
     s = Store(tmp_path / "s.db")
     u = Uplink(s, lambda r: None, Identity(tmp_path / "node.json"), enabled=False)
-    assert u.protect_above() is None
+    assert u.protect_unsent() is False
     asyncio.run(u.run())                          # returns at once
 
 
@@ -284,11 +283,14 @@ def test_identity_file_picked_up_while_running(node, central, tmp_path):
     """Pairing from the command line writes node.json; the loop notices."""
     other = Identity(tmp_path / "node.json")
     from server.uplink import pair
+    node.pair()                                   # an earlier pairing, with a sent call
+    node.call()
+    node.push()
+    assert node.uplink.backlog() == 0
     asyncio.run(pair(other, "http://central", central.code(), "CLI", client=central.client()))
-    node.uplink.set_cursor(7)
     node.uplink.refresh_identity()
     assert node.uplink.identity.data["name"] == "CLI"
-    assert node.uplink.cursor == 0
+    assert node.uplink.backlog() == 1             # new node ID: send everything again
 
 
 def test_run_loop_sends_new_calls(node, central):

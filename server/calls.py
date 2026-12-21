@@ -20,7 +20,8 @@ Settings (squelch.env):
   SQUELCH_INCIDENTS_KEEP_DAYS=90 forget incidents older than this (0 = never)
   SQUELCH_ARCHIVE_DIR            move older call audio here (a second disk, a
                                  NAS share); unset = no archive
-  SQUELCH_ARCHIVE_DAYS=30        ...once a call is this old
+  SQUELCH_ARCHIVE_DAYS=7         ...once a call is this old (must be less than
+                                 the keep-days limit, or calls are deleted first)
   SQUELCH_COPY_KEEP_DAYS=7       Central: drop the audio of the worse copy of a
                                  call heard by two boxes after this long
 These are only the defaults: Settings > Calls changes all of them but the
@@ -66,7 +67,8 @@ KEEP_DAYS_SETTING = "calls_keep_days"
 KEEP_MB_SETTING = "calls_keep_mb"
 INC_DAYS_SETTING = "incidents_keep_days"
 ARCHIVE_DIR = Path(os.getenv("SQUELCH_ARCHIVE_DIR", "").strip()) if os.getenv("SQUELCH_ARCHIVE_DIR", "").strip() else None
-ARCHIVE_DAYS = _env_num("SQUELCH_ARCHIVE_DAYS", 30)
+ARCHIVE_DAYS = _env_num("SQUELCH_ARCHIVE_DAYS", 7)
+AUDIO_LOST_SETTING = "calls_audio_lost"   # calls logged without audio because the disk was full
 ARCHIVE_DAYS_SETTING = "calls_archive_days"
 COPY_KEEP_DAYS = _env_num("SQUELCH_COPY_KEEP_DAYS", 7)
 ARCHIVE_BATCH = 500        # calls moved per prune pass
@@ -97,15 +99,15 @@ class CallLog:
                  min_free: int = MIN_FREE,
                  tail: float = TAIL, max_call: float = MAX_CALL,
                  disk_free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
-                 protect_above: Callable[[], Optional[int]] = lambda: None,
+                 protect_unsent: Callable[[], bool] = lambda: False,
                  archive_dir: Optional[Path] = ARCHIVE_DIR, archive_days: float = ARCHIVE_DAYS,
                  copy_keep_days: float = COPY_KEEP_DAYS):
         """call_info(since_monotonic) returns the current call's details from a
         status taken after since_monotonic ({tgid, tag, system, src, freq}),
-        or None if there is no such status yet. protect_above() (a node) is
-        the highest call id Central has; calls above it are kept."""
+        or None if there is no such status yet. protect_unsent() is True on
+        a node: calls Central doesn't have yet are kept."""
         self.store = store
-        self.protect_above = protect_above
+        self.protect_unsent = protect_unsent
         self.archive_dir = archive_dir
         self._archive_days = archive_days
         self.copy_keep_days = copy_keep_days
@@ -276,6 +278,7 @@ class CallLog:
             except OSError as e:
                 self.last_error = f"could not save call audio: {e}"
                 log.warning("call log: %s", self.last_error)
+                self._count_lost()
         row["id"] = await asyncio.to_thread(lambda: self.store.add_call(**row))
         if self.on_call:
             try:
@@ -308,7 +311,7 @@ class CallLog:
         now = time.time()
         days = self.keep_days
         cutoff = now - days * 86400 if days != 0 else 0.0     # 0 = no age limit
-        files = self.store.prune_calls(cutoff, self.keep_bytes, self.protect_above())
+        files = self.store.prune_calls(cutoff, self.keep_bytes, self.protect_unsent())
         if self.copy_keep_days > 0:
             try:
                 files += self.store.drop_copy_audio(now - self.copy_keep_days * 86400)
@@ -348,6 +351,23 @@ class CallLog:
         except OSError:
             pass
         return len(files)
+
+    def _count_lost(self) -> None:
+        try:
+            n = int(self.store.get_setting(AUDIO_LOST_SETTING) or 0)
+        except ValueError:
+            n = 0
+        self.store.set_setting(AUDIO_LOST_SETTING, str(n + 1))
+
+    def archive_warning(self) -> Optional[str]:
+        """Archive on, but calls are deleted before they're old enough to move."""
+        if self.archive_dir is None or self.archive_days <= 0:
+            return None
+        keep = self.keep_days
+        if keep and self.archive_days >= keep:
+            return (f"Calls are deleted after {keep:g} days, before they're {self.archive_days:g} days old "
+                    "and would move to the archive. Archive sooner or keep calls longer.")
+        return None
 
     def archive(self, now: float) -> int:
         """Move audio older than archive_days to the archive folder. Copies,
@@ -427,6 +447,8 @@ class CallLog:
             "archive_dir": str(self.archive_dir) if self.archive_dir else None,
             "archive_days": self.archive_days,
             "archive_error": self.archive_error,
+            "archive_warning": self.archive_warning(),
+            "audio_lost": int(self.store.get_setting(AUDIO_LOST_SETTING) or 0),
             "last_error": self.last_error,
         }
 

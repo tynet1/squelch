@@ -289,11 +289,15 @@ def recover_restore(store) -> Optional[str]:
             log.error("restore: could not undo an interrupted restore; see %s", journal)
             return None
         outcome = "rolled back"
+    # Journal (and the rollback copies) first, mark last: this can be cut
+    # short too, and run again at the next start. A journal with no mark
+    # means "roll the files back", so the mark of a committed restore must
+    # outlive the journal; a mark with no journal is harmless.
+    _discard(entries, journal)
     with store._lock:
         with store._db:
             store._db.execute("DELETE FROM settings WHERE key=?", (JOURNAL_KEY,))
     store.reload_settings()
-    _discard(entries, journal)
     log.warning("restore: an interrupted restore was found and %s", outcome)
     return outcome
 

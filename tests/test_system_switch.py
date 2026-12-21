@@ -83,16 +83,50 @@ def test_pending_system_keeps_the_running_systems_rules(app, sent, monkeypatch, 
     assert [e["tgid"] for e in app.get("/api/lists").json()["lockout"]] == [100]
 
 
-def test_same_name_needs_op25_to_go_down_first(app, sent):
+def test_same_name_needs_op25_to_start_again(app, sent, monkeypatch):
     main = app.main
     a = make_system(app, "Same")
     b = make_system(app, "Same", locked=(100,))
     app.post(f"/api/systems/{a}/activate", json={})
     app.post(f"/api/systems/{b}/activate", json={})
     assert not main._confirm_running({"rx_sys": "Same"})    # could still be the old one
-    main._confirm_running(None)                               # OP25 went away (restart)
+    main._confirm_running(None)                               # a missed poll proves nothing
+    assert not main._confirm_running({"rx_sys": "Same"})
+    assert main._system_pending() and main._running_system_id() == a
+    assert restart(app, monkeypatch, 0).status_code == 200
     assert main._confirm_running({"rx_sys": "Same"})
     assert main._running_system_id() == b
+
+
+def test_systemd_run_id_change_proves_a_restart(app, sent, monkeypatch):
+    """OP25 restarted by the watchdog, systemd or a reboot: its InvocationID changes."""
+    from server import watchdog
+    main = app.main
+    gen = ["a" * 32]
+    monkeypatch.setattr(watchdog, "service_generation", lambda unit="op25": gen[0])
+    monkeypatch.setattr(main, "GENERATION_EVERY", 0)
+    a = make_system(app, "Same")
+    b = make_system(app, "Same", locked=(100,))
+    app.post(f"/api/systems/{a}/activate", json={})
+    app.post(f"/api/systems/{b}/activate", json={})
+    assert not main._confirm_running({"rx_sys": "Same"})
+    gen[0] = "b" * 32
+    assert main._confirm_running({"rx_sys": "Same"})
+    assert main._running_system_id() == b
+
+
+def test_choosing_again_needs_a_new_restart(app, sent, monkeypatch):
+    """A restart before the latest choice loaded the earlier choice's files."""
+    main = app.main
+    a = make_system(app, "Alpha")
+    b = make_system(app, "Bravo")
+    c = make_system(app, "Bravo", locked=(100,))
+    app.post(f"/api/systems/{a}/activate", json={})
+    app.post(f"/api/systems/{b}/activate", json={})
+    assert restart(app, monkeypatch, 0).status_code == 200    # loads Bravo (b)
+    app.post(f"/api/systems/{c}/activate", json={})          # then the other Bravo
+    assert not main._confirm_running({"rx_sys": "Bravo"})     # that's b running, not c
+    assert main._running_system_id() == a
 
 
 def test_failed_restart_is_an_error_everywhere(app, monkeypatch):
