@@ -28,6 +28,7 @@ import json
 import re
 import sqlite3
 import threading
+import uuid
 import time
 from pathlib import Path
 from typing import Optional
@@ -437,6 +438,37 @@ def _v16_call_copies(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX calls_system_tgid ON calls(system, tgid, started, tag, dup_of) WHERE dup_of IS NULL")
 
 
+def _v17_receptions(db: sqlite3.Connection) -> None:
+    """Review round 6.
+
+      calls.uid           a permanent id for each recording (reception),
+                          made when it's logged. SQLite reuses the id of a
+                          deleted newest row, so the id can't tell Central
+                          whether it already has a call; the uid can.
+      calls.synced        node: Central has this call's details
+      calls.audio_synced  node: Central has its audio too (or it has none)
+
+    A call shown in the list keeps its id for good: when a better copy
+    arrives, the two rows swap their recordings (store._prefer), so
+    transcripts, summaries, incidents and stars stay where they are."""
+    db.execute("ALTER TABLE calls ADD COLUMN uid TEXT")
+    db.execute("ALTER TABLE calls ADD COLUMN synced INTEGER NOT NULL DEFAULT 0")
+    db.execute("ALTER TABLE calls ADD COLUMN audio_synced INTEGER NOT NULL DEFAULT 0")
+    db.execute("UPDATE calls SET uid=lower(hex(randomblob(16)))")
+    db.execute("CREATE UNIQUE INDEX calls_node_uid ON calls(node_id, uid) WHERE uid IS NOT NULL")
+    # A node can reuse an id: the uid is the key now, the node's id only a lookup.
+    db.execute("DROP INDEX IF EXISTS calls_node_call")
+    db.execute("CREATE INDEX calls_node_call ON calls(node_id, node_call_id) WHERE node_call_id IS NOT NULL")
+    db.execute("CREATE INDEX calls_unsynced ON calls(id) WHERE node_id='local' AND (synced=0 OR audio_synced=0)")
+    # A node already sent every call up to its cursor.
+    row = db.execute("SELECT value FROM settings WHERE key='uplink_cursor'").fetchone()
+    try:
+        cursor = int(row[0]) if row else 0
+    except (TypeError, ValueError):
+        cursor = 0
+    db.execute("UPDATE calls SET synced=1, audio_synced=1 WHERE id<=?", (cursor,))
+
+
 MIGRATIONS = [
     (1, _v1),
     (2, _v2_calls),
@@ -454,6 +486,7 @@ MIGRATIONS = [
     (14, _v14_incident_notes),
     (15, _v15_nodes),
     (16, _v16_call_copies),
+    (17, _v17_receptions),
 ]
 
 
@@ -1070,13 +1103,20 @@ class Store:
 
     # ── call log ──────────────────────────────────────────────────────────────
     CALL_FIELDS = ("started", "duration", "tgid", "tag", "system", "src", "freq", "muted", "file", "size",
-                   "emergency", "node_id", "node_call_id", "quality")
+                   "emergency", "node_id", "node_call_id", "quality", "uid")
+    # What belongs to one recording (reception) of a call rather than to the
+    # call: swapped between rows when a better copy takes over the list row.
+    RECEPTION_FIELDS = ("started", "duration", "src", "freq", "muted", "file", "size", "node_id",
+                        "node_call_id", "quality", "uid", "synced", "audio_synced")
+    # Allowance for where two receivers cut the same transmission (seconds).
+    DUP_SLACK = 0.5
     # Two copies of one call: same system and talkgroup, from different
     # boxes, starting within this many seconds of each other.
     DUP_WINDOW = 2.0
     ARCHIVE_PREFIX = "archive:"
 
     def add_call(self, **call) -> int:
+        call.setdefault("uid", uuid.uuid4().hex)
         cols = [k for k in self.CALL_FIELDS if k in call]
         with self._lock, self._db:
             cur = self._db.execute(
@@ -1086,43 +1126,70 @@ class Store:
         return cur.lastrowid
 
     @staticmethod
-    def _better(a: dict, b: dict) -> bool:
-        """Is copy a better than copy b? Decode quality first, then length."""
-        qa = a["quality"] if a["quality"] is not None else -1
-        qb = b["quality"] if b["quality"] is not None else -1
-        if qa != qb:
-            return qa > qb
-        return (a["duration"] or 0) > (b["duration"] or 0)
+    def _rank(c: dict) -> tuple:
+        """How good a copy is: playable audio first, then decode quality,
+        then length."""
+        return (1 if c.get("file") else 0,
+                c["quality"] if c.get("quality") is not None else -1,
+                c.get("duration") or 0)
+
+    def _same_call(self, a: dict, b: dict) -> bool:
+        """Are a and b the same transmission heard by two boxes? Same system
+        and talkgroup (the caller's query), the same source radio when both
+        know it, and time spans that overlap (give or take DUP_SLACK)."""
+        if a.get("src") and b.get("src") and a["src"] != b["src"]:
+            return False
+        a0, b0 = a["started"], b["started"]
+        a1, b1 = a0 + (a.get("duration") or 0), b0 + (b.get("duration") or 0)
+        return a0 < b1 + self.DUP_SLACK and b0 < a1 + self.DUP_SLACK
 
     def _link_copy(self, call_id: int) -> Optional[int]:
-        """If another box already has this call, keep the better copy in the
-        list and hang the other under it. Returns the id now shown. Runs in
-        the caller's transaction (store lock held)."""
+        """If another box already has this call, file the new recording
+        under it, then let the better recording be the one shown. Returns
+        the id shown. Runs in the caller's transaction (store lock held)."""
         new = self._db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
         if new is None or new["tgid"] is None:
             return call_id
         new = dict(new)
-        row = self._db.execute(
+        rows = [dict(r) for r in self._db.execute(
             "SELECT * FROM calls WHERE system=? AND tgid=? AND started BETWEEN ? AND ? "
-            "AND node_id<>? AND dup_of IS NULL AND id<>? ORDER BY ABS(started-?) LIMIT 1",
+            "AND node_id<>? AND dup_of IS NULL AND id<>? ORDER BY ABS(started-?)",
             (new["system"], new["tgid"], new["started"] - self.DUP_WINDOW, new["started"] + self.DUP_WINDOW,
-             new["node_id"], call_id, new["started"])).fetchone()
-        if row is None:
+             new["node_id"], call_id, new["started"]))]
+        def free(r):    # one recording per box in a group: a second one from this box is another call
+            return self._db.execute("SELECT 1 FROM calls WHERE dup_of=? AND node_id=? LIMIT 1",
+                                    (r["id"], new["node_id"])).fetchone() is None
+        match = next((r for r in rows if self._same_call(new, r) and free(r)), None)
+        if match is None:
             return call_id
-        old = dict(row)
-        if not self._better(new, old):
-            self._db.execute("UPDATE calls SET dup_of=? WHERE id=?", (old["id"], call_id))
-            return old["id"]
-        # The new copy is better: it takes the old one's place in the list,
-        # with its transcript, summary, incidents and star.
-        self._db.execute("UPDATE calls SET dup_of=? WHERE dup_of=?", (call_id, old["id"]))
-        self._db.execute("UPDATE calls SET dup_of=? WHERE id=?", (call_id, old["id"]))
-        self._db.execute("UPDATE calls SET keep=MAX(keep, ?), emergency=MAX(emergency, ?) WHERE id=?",
-                         (old["keep"], old["emergency"], call_id))
-        for table in ("call_transcripts", "call_summaries"):
-            self._db.execute(f"UPDATE OR IGNORE {table} SET call_id=? WHERE call_id=?", (call_id, old["id"]))
-        self._db.execute("UPDATE OR IGNORE incident_calls SET call_id=? WHERE call_id=?", (call_id, old["id"]))
-        return call_id
+        self._db.execute("UPDATE calls SET dup_of=? WHERE id=?", (match["id"], call_id))
+        self._db.execute("UPDATE calls SET emergency=MAX(emergency, ?) WHERE id=?",
+                         (new["emergency"], match["id"]))
+        self._prefer(match["id"])
+        return match["id"]
+
+    def _prefer(self, main_id: int) -> None:
+        """Make the best recording of a call the one its list row plays. The
+        row (its id, transcript, summary, incidents, star) stays; only the
+        recording fields swap with the better copy's row."""
+        rows = [dict(r) for r in self._db.execute(
+            "SELECT * FROM calls WHERE id=? OR dup_of=?", (main_id, main_id))]
+        main = next((r for r in rows if r["id"] == main_id), None)
+        if main is None or len(rows) < 2:
+            return
+        best = max(rows, key=lambda r: (self._rank(r), r["id"] == main_id))
+        if best["id"] == main_id:
+            return
+        f = self.RECEPTION_FIELDS
+        sets = ", ".join(f"{k}=?" for k in f)
+        # Clear the unique keys first so the swap never collides with itself.
+        self._db.execute("UPDATE calls SET uid=NULL, node_call_id=NULL WHERE id=?", (best["id"],))
+        self._db.execute(f"UPDATE calls SET {sets} WHERE id=?", (*[best[k] for k in f], main_id))
+        self._db.execute(f"UPDATE calls SET {sets} WHERE id=?", (*[main[k] for k in f], best["id"]))
+
+    def prefer(self, main_id: int) -> None:
+        with self._lock, self._db:
+            self._prefer(main_id)
 
     def call_copies(self, call_id: int) -> list[dict]:
         """Every copy of a call (the one shown first, then the others, best first)."""
@@ -1249,11 +1316,13 @@ class Store:
 
     def drop_copy_audio(self, older_than: float) -> list[str]:
         """Forget the audio of other boxes' copies of a call (not the one
-        shown) that started before older_than. Returns the files to delete."""
+        shown) that started before older_than, as long as the one shown
+        still has audio of its own. Returns the files to delete."""
         with self._lock, self._db:
             rows = self._db.execute(
-                "SELECT id, file FROM calls WHERE dup_of IS NOT NULL AND keep=0 AND started<? "
-                "AND file IS NOT NULL", (older_than,)).fetchall()
+                "SELECT id, file FROM calls c WHERE dup_of IS NOT NULL AND keep=0 AND started<? "
+                "AND file IS NOT NULL AND EXISTS (SELECT 1 FROM calls p WHERE p.id=c.dup_of "
+                "AND p.file IS NOT NULL)", (older_than,)).fetchall()
             for r in rows:
                 self._db.execute("UPDATE calls SET file=NULL, size=0 WHERE id=?", (r["id"],))
         return [r["file"] for r in rows]
@@ -1279,32 +1348,39 @@ class Store:
                "JOIN incidents i ON i.id=ic.incident_id WHERE i.saved=1)")
 
     def prune_calls(self, older_than: float, keep_bytes: int,
-                    protect_above: Optional[int] = None) -> list[str]:
+                    protect_unsent: bool = False) -> list[str]:
         """Forget unstarred calls started before older_than, then drop the audio
         of the oldest unstarred calls until the total is under keep_bytes.
         Calls in a saved incident count as starred. Returns the audio files
         to delete.
 
-        protect_above (a node): calls with a higher id haven't reached Central
-        yet. They are never forgotten for age, and their audio goes only once
-        every uploaded call's audio is gone and the total is still too big."""
+        A call is forgotten as a whole, with every box's copy of it, by the
+        age of the copy shown. Other boxes' copies lose their audio first
+        when space runs short.
+
+        protect_unsent (a node): calls Central doesn't have yet, or not
+        their audio, are never touched here, however old or big. (When the
+        disk itself is nearly full, new calls are logged without audio
+        instead; the call log counts and reports that.)"""
         files = []
         unkept = self._UNKEPT
-        guard, gargs = (" AND id<=?", (protect_above,)) if protect_above is not None else ("", ())
+        guard = f" AND NOT ({self._UNSENT})" if protect_unsent else ""
         with self._lock, self._db:
-            for r in self._db.execute(
-                    f"SELECT file FROM calls WHERE {unkept} AND started<?{guard} AND file IS NOT NULL",
-                    (older_than, *gargs)):
+            old = f"dup_of IS NULL AND {unkept} AND started<?{guard}"
+            for r in self._db.execute(f"SELECT file FROM calls WHERE {old} AND file IS NOT NULL", (older_than,)):
                 files.append(r["file"])
-            self._db.execute(f"DELETE FROM calls WHERE {unkept} AND started<?{guard}", (older_than, *gargs))
+            self._db.execute(f"DELETE FROM calls WHERE {old}", (older_than,))
+            # Copies whose call is gone go with it.
+            orphans = "dup_of IS NOT NULL AND dup_of NOT IN (SELECT id FROM calls)"
+            for r in self._db.execute(f"SELECT file FROM calls WHERE {orphans} AND file IS NOT NULL"):
+                files.append(r["file"])
+            self._db.execute(f"DELETE FROM calls WHERE {orphans}")
             total = self._db.execute(
                 f"SELECT COALESCE(SUM(size),0) FROM calls WHERE {self._HOT}").fetchone()[0]
             if total > keep_bytes:
-                order, oargs = (("(id>?), started", (protect_above,)) if protect_above is not None
-                                else ("started", ()))
                 for r in self._db.execute(
-                        f"SELECT id, file, size FROM calls WHERE {unkept} AND {self._HOT} "
-                        f"ORDER BY {order}", oargs).fetchall():
+                        f"SELECT id, file, size FROM calls WHERE {unkept} AND {self._HOT}{guard} "
+                        "ORDER BY dup_of IS NULL, started").fetchall():
                     if total <= keep_bytes:
                         break
                     files.append(r["file"])
@@ -1381,34 +1457,72 @@ class Store:
             cur = self._db.execute(f"UPDATE nodes SET {', '.join(sets)} WHERE id=?", (*args, node_id))
         return cur.rowcount > 0
 
-    def node_call_exists(self, node_id: str, node_call_id: int) -> bool:
+    def node_reception(self, node_id: str, uid: Optional[str], node_call_id: Optional[int]) -> Optional[dict]:
+        """A recording a node already sent: by its uid, or (nodes from
+        before uids) by its id on the node."""
         with self._lock:
-            return self._db.execute("SELECT 1 FROM calls WHERE node_id=? AND node_call_id=?",
-                                    (node_id, node_call_id)).fetchone() is not None
+            if uid:
+                row = self._db.execute("SELECT * FROM calls WHERE node_id=? AND uid=?", (node_id, uid)).fetchone()
+            else:
+                row = self._db.execute("SELECT * FROM calls WHERE node_id=? AND node_call_id=?",
+                                       (node_id, node_call_id)).fetchone()
+        return dict(row) if row else None
 
     def add_node_call(self, **call) -> Optional[int]:
         """Store a call uploaded by a node. None if it was already here."""
         cols = [k for k in self.CALL_FIELDS if k in call]
         with self._lock, self._db:
-            cur = self._db.execute(
-                f"INSERT OR IGNORE INTO calls({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
-                tuple(call[k] for k in cols))
-            if cur.rowcount != 1:
+            try:
+                cur = self._db.execute(
+                    f"INSERT INTO calls({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                    tuple(call[k] for k in cols))
+            except sqlite3.IntegrityError:
                 return None
             self._link_copy(cur.lastrowid)
         return cur.lastrowid
 
+    def attach_node_audio(self, call_id: int, file: str, size: int) -> bool:
+        """A node resent audio it couldn't read before: put it on its
+        recording (wherever that row is now) and re-pick the best copy."""
+        with self._lock, self._db:
+            cur = self._db.execute("UPDATE calls SET file=?, size=? WHERE id=? AND file IS NULL",
+                                   (file, size, call_id))
+            if cur.rowcount != 1:
+                return False
+            row = self._db.execute("SELECT id, dup_of FROM calls WHERE id=?", (call_id,)).fetchone()
+            self._prefer(row["dup_of"] or row["id"])
+        return True
+
     # ── uplink (node side) ────────────────────────────────────────────────────
-    def calls_after(self, call_id: int, limit: int = 20) -> list[dict]:
-        """This box's own calls with an id above call_id, oldest first."""
+    _UNSENT = "node_id='local' AND (synced=0 OR (audio_synced=0 AND file IS NOT NULL))"
+
+    def calls_to_send(self, limit: int = 20) -> list[dict]:
+        """This box's calls Central doesn't have yet (or not their audio),
+        oldest first."""
         with self._lock:
             return [dict(r) for r in self._db.execute(
-                "SELECT * FROM calls WHERE node_id='local' AND id>? ORDER BY id LIMIT ?", (call_id, limit))]
+                f"SELECT * FROM calls WHERE {self._UNSENT} ORDER BY synced, id LIMIT ?", (limit,))]
 
-    def count_calls_after(self, call_id: int) -> int:
+    def unsent_counts(self) -> dict:
         with self._lock:
-            return self._db.execute("SELECT COUNT(*) FROM calls WHERE node_id='local' AND id>?",
-                                    (call_id,)).fetchone()[0]
+            r = self._db.execute(
+                "SELECT SUM(synced=0) AS calls, SUM(synced=1 AND audio_synced=0 AND file IS NOT NULL) AS audio, "
+                f"COALESCE(SUM(CASE WHEN audio_synced=0 AND {self._HOT} THEN size END), 0) AS bytes "
+                "FROM calls WHERE node_id='local'").fetchone()
+        return {"calls": r["calls"] or 0, "audio": r["audio"] or 0, "bytes": r["bytes"] or 0}
+
+    def mark_sent(self, call_id: int, uid: str, audio: bool) -> None:
+        """Central has this call (and its audio, if audio). Matched on the
+        uid too, so a row that was deleted and reused meanwhile isn't marked."""
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE calls SET synced=1, audio_synced=CASE WHEN ? OR file IS NULL THEN 1 ELSE audio_synced END "
+                "WHERE id=? AND uid=?", (1 if audio else 0, call_id, uid))
+
+    def mark_all_unsent(self) -> None:
+        """A new Central (paired again): it has none of our calls."""
+        with self._lock, self._db:
+            self._db.execute("UPDATE calls SET synced=0, audio_synced=0 WHERE node_id='local'")
 
     # ── transcripts ───────────────────────────────────────────────────────────
     def has_fts(self) -> bool:
@@ -1637,13 +1751,20 @@ class Store:
             for cid in call_ids:
                 if self._db.execute("SELECT 1 FROM calls WHERE id=?", (cid,)).fetchone():
                     self._db.execute("INSERT OR IGNORE INTO incident_calls VALUES(?,?)", (incident_id, cid))
-            self._db.execute(
-                """UPDATE incidents SET
-                     first=COALESCE((SELECT MIN(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
-                                     WHERE ic.incident_id=incidents.id), first),
-                     last=COALESCE((SELECT MAX(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
-                                    WHERE ic.incident_id=incidents.id), last),
-                     updated=? WHERE id=?""", (time.time(), incident_id))
+            self._respan(incident_id)
+
+    def _respan(self, incident_id: int) -> None:
+        """An incident's first/last from the calls in it now. One left with
+        no calls keeps the time range it had: it still happened then, and
+        it stays on the board (with no calls) until it's deleted or ages out.
+        Runs in the caller's transaction."""
+        self._db.execute(
+            """UPDATE incidents SET
+                 first=COALESCE((SELECT MIN(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
+                                 WHERE ic.incident_id=incidents.id), first),
+                 last=COALESCE((SELECT MAX(c.started) FROM incident_calls ic JOIN calls c ON c.id=ic.call_id
+                                WHERE ic.incident_id=incidents.id), last),
+                 updated=? WHERE id=?""", (time.time(), incident_id))
 
     def save_ai_batch(self, system: str, new: dict, updates: list, links: list,
                       summaries: list[dict], model: str) -> None:
@@ -1698,21 +1819,28 @@ class Store:
                      (r.get("detail") or "")[:500], model, now))
 
     def move_call(self, from_id: int, call_id: int, to_id: int) -> bool:
+        """Move a call from one incident to another, all or nothing: if
+        either incident (or the link) is gone, nothing changes. Both
+        incidents' time ranges follow."""
         if from_id == to_id:
             return False
-        with self._lock:
-            ok = (self._db.execute("SELECT 1 FROM incident_calls WHERE incident_id=? AND call_id=?",
-                                   (from_id, call_id)).fetchone()
-                  and self._db.execute("SELECT 1 FROM incidents WHERE id=?", (to_id,)).fetchone())
-        if not ok:
-            return False
-        self.link_calls(to_id, [call_id])
-        return self.unlink_call(from_id, call_id)
+        with self._lock, self._db:
+            if not (self._db.execute("SELECT 1 FROM incident_calls WHERE incident_id=? AND call_id=?",
+                                     (from_id, call_id)).fetchone()
+                    and self._db.execute("SELECT 1 FROM incidents WHERE id=?", (to_id,)).fetchone()):
+                return False
+            self._db.execute("INSERT OR IGNORE INTO incident_calls VALUES(?,?)", (to_id, call_id))
+            self._db.execute("DELETE FROM incident_calls WHERE incident_id=? AND call_id=?", (from_id, call_id))
+            self._respan(to_id)
+            self._respan(from_id)
+        return True
 
     def unlink_call(self, incident_id: int, call_id: int) -> bool:
         with self._lock, self._db:
             cur = self._db.execute("DELETE FROM incident_calls WHERE incident_id=? AND call_id=?",
                                    (incident_id, call_id))
+            if cur.rowcount:
+                self._respan(incident_id)
         return cur.rowcount > 0
 
     def get_incident(self, incident_id: int) -> Optional[dict]:
