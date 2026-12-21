@@ -31,34 +31,35 @@ def test_worse_copy_hangs_under_the_first(store):
     assert store.list_calls()[0]["also_by"] == "car"
 
 
-def test_better_copy_takes_over_with_transcript_star_and_incident(store):
+def test_better_copy_takes_over_but_the_row_keeps_its_transcript_star_and_incident(store):
     a = add(store, quality=30)
     store.set_call_keep(a, True)
     store.save_transcript(a, "done", text="engine 5 respond")
     inc = store.add_incident("County", "Fire", T)
     store._db.execute("INSERT INTO incident_calls(incident_id, call_id) VALUES(?,?)", (inc, a))
     b = add(store, node="car", started=T - 0.5, quality=90)
-    assert store.get_call(a)["dup_of"] == b
-    nb = store.get_call(b)
-    assert nb["dup_of"] is None and nb["keep"] == 1
-    assert store.get_transcript(b)["text"] == "engine 5 respond"
-    assert store.get_transcript(a) is None
-    assert store._db.execute("SELECT call_id FROM incident_calls").fetchone()[0] == b
-    assert [c["id"] for c in store.call_copies(a)] == [b, a]
+    # The list row stays a; the better recording's fields move onto it.
+    na, nb = store.get_call(a), store.get_call(b)
+    assert na["dup_of"] is None and na["node_id"] == "car" and na["quality"] == 90 and na["keep"] == 1
+    assert nb["dup_of"] == a and nb["node_id"] == "local" and nb["quality"] == 30
+    assert store.get_transcript(a)["text"] == "engine 5 respond"
+    assert store._db.execute("SELECT call_id FROM incident_calls").fetchone()[0] == a
+    assert [c["id"] for c in store.call_copies(a)] == [a, b]
 
 
 def test_third_copy_joins_the_group(store):
     a = add(store, quality=50)
     b = add(store, node="car", quality=20)
     c = add(store, node="remote", quality=70)
-    assert store.get_call(a)["dup_of"] == c and store.get_call(b)["dup_of"] == c
+    assert store.get_call(a)["node_id"] == "remote"
+    assert store.get_call(b)["dup_of"] == a and store.get_call(c)["dup_of"] == a
     assert sorted(store.list_calls()[0]["also_by"].split(",")) == ["car", "local"]
 
 
 def test_tie_goes_to_the_longer_copy(store):
     a = add(store, duration=4.0)
-    b = add(store, node="car", duration=6.5)
-    assert store.get_call(a)["dup_of"] == b
+    add(store, node="car", started=T + 0.2, duration=6.5)
+    assert store.get_call(a)["node_id"] == "car" and store.get_call(a)["duration"] == 6.5
 
 
 def test_not_copies(store):
@@ -96,9 +97,9 @@ def test_node_copy_and_clock_correction(tmp_path):
     node.store.add_call(started=now - 160, duration=5, tgid=100, tag="TG 100", system="County", quality=90)
     node.uplink.clock = lambda: time.time() - 100
     assert node.push() == 1
-    copy = [c for c in central.store.call_copies(here) if c["node_id"] != "local"][0]
-    assert abs(copy["started"] - (now - 60)) < 1
-    assert central.store.get_call(here)["dup_of"] == copy["id"]          # better decode wins
+    row = central.store.get_call(here)
+    assert row["node_id"] != "local" and row["quality"] == 90             # better decode wins
+    assert abs(row["started"] - (now - 60)) < 1
 
 
 def test_node_with_unset_clock_is_still_accepted(tmp_path):

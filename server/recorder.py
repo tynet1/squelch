@@ -119,6 +119,11 @@ class Recorder:
             res.unsubscribe()
         if saved:
             await asyncio.to_thread(self.prune)
+        if res is not None and res.error:
+            # The last write or the close failed: the file is missing its
+            # end (or empty). Say so instead of reporting a good recording.
+            self.last_stop_reason = res.error
+            raise RecordingError(res.error)
         return saved
 
     def recordings(self) -> list[Path]:
@@ -189,6 +194,7 @@ class Recorder:
             raise
         except Exception as e:      # a write or flush failed: stop, and say why
             reason = f"could not write the recording ({e})"
+            res.error = res.error or reason
             buf = []
         finally:
             res.unsubscribe()
@@ -197,7 +203,8 @@ class Recorder:
                     await asyncio.shield(asyncio.to_thread(_write_all, f, buf))
                     self.bytes_written += size
             except Exception as e:
-                reason = reason or f"could not write the recording ({e})"
+                reason = reason or f"could not write the end of the recording ({e})"
+                res.error = res.error or reason
             finally:
                 await asyncio.shield(asyncio.to_thread(res.close_file))
         if reason:
@@ -208,6 +215,10 @@ class Recorder:
                     self.task = self.file = self.started = self._res = None
                     self.last_stop_reason = reason
             await asyncio.to_thread(self.prune)
+
+
+class RecordingError(RuntimeError):
+    """The recording stopped, but its file is incomplete."""
 
 
 def _reserve(directory: Path, when: datetime):
@@ -232,6 +243,7 @@ class _Resources:
     def __init__(self, hub, file, queue):
         self.hub, self.file, self.queue = hub, file, queue
         self._closed = self._unsubscribed = False
+        self.error: Optional[str] = None      # a write or the close failed
 
     def unsubscribe(self) -> None:
         if not self._unsubscribed:
@@ -243,8 +255,9 @@ class _Resources:
             self._closed = True
             try:
                 self.file.close()
-            except OSError:
-                pass
+            except OSError as e:
+                # close() flushes what's buffered: a failure here loses the end.
+                self.error = self.error or f"could not finish writing the recording ({e})"
 
 
 def _write_all(f, chunks: list[bytes]) -> None:

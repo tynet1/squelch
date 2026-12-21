@@ -181,7 +181,8 @@ def test_one_lockout_list(app, commands):
     # ...but only once OP25 runs it: until then the first system's rules stay.
     assert r["restart_needed"] is True
     assert [e["tgid"] for e in app.get("/api/lists").json()["lockout"]] == [100, 200]
-    app.main._confirm_running(None)                     # OP25 restarting
+    assert not app.main._confirm_running({"rx_sys": "Other"})   # no proof OP25 started again yet
+    app.main._op25_restarted = True                     # Squelch restarted it
     assert app.main._confirm_running({"rx_sys": "Other"})
     assert app.get("/api/lists").json()["lockout"] == []
 

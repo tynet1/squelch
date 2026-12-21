@@ -82,12 +82,16 @@
       pick(el.archiveDays, s.archive_days, s.archive_days ? fmtDays(s.archive_days) : 'Never');
       el.archiveNote.textContent = s.archive_error
         ? `Archive: ${s.archive_error}. Nothing is moved or deleted until it's back.`
-        : `Archive folder: ${s.archive_dir}. Archived audio still plays and doesn't count toward the space limit.`;
-      el.archiveNote.classList.toggle('error-text', !!s.archive_error);
+        : s.archive_warning
+          ? s.archive_warning
+          : `Archive folder: ${s.archive_dir}. Archived audio still plays and doesn't count toward the space limit.`;
+      el.archiveNote.classList.toggle('error-text', !!(s.archive_error || s.archive_warning));
     }
     const free = s.disk_free_mb != null ? ` ${fmtMb(s.disk_free_mb)} free on the disk.` : '';
+    const lost = s.audio_lost
+      ? ` ${s.audio_lost} call${s.audio_lost === 1 ? ' was' : 's were'} logged without audio because the disk was full.` : '';
     el.usage.textContent = s.enabled
-      ? `Call audio uses ${fmtMb(s.audio_mb)} of ${fmtMb(s.keep_mb)}.${free}`
+      ? `Call audio uses ${fmtMb(s.audio_mb)} of ${fmtMb(s.keep_mb)}.${free}${lost}`
       : 'The call log is turned off on the server (SQUELCH_CALL_LOG=0).';
   }
 
@@ -345,8 +349,17 @@
     nd.upState.innerHTML = `
       <div class="node-name">${esc(u.name || 'This node')} → ${esc(u.central_url)}</div>
       <div class="node-sub">${state}</div>
-      <div class="node-sub">${u.backlog ? `${u.backlog.toLocaleString()} call${u.backlog === 1 ? '' : 's'} waiting to send` : 'Every call is on Central'}
-        · last sent ${esc(ago(u.last_upload))}</div>`;
+      <div class="node-sub">${waiting(u.unsent)} · last sent ${esc(ago(u.last_upload))}</div>
+      ${u.audio_unreadable ? `<div class="node-sub error-text">${u.audio_unreadable.toLocaleString()} recording${u.audio_unreadable === 1 ? '' : 's'} can't be read from disk; Squelch keeps trying.</div>` : ''}`;
+  }
+
+  // What the node still owes Central: whole calls, and audio Central lacks.
+  function waiting(n) {
+    if (!n || (!n.calls && !n.audio)) return 'Every call is on Central';
+    const parts = [];
+    if (n.calls) parts.push(`${n.calls.toLocaleString()} call${n.calls === 1 ? '' : 's'}`);
+    if (n.audio) parts.push(`audio for ${n.audio.toLocaleString()} more`);
+    return `${parts.join(' and ')} waiting to send (${fmtMb(n.bytes / 1048576)})`;
   }
 
   nd.add.addEventListener('click', async () => {

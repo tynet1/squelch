@@ -208,3 +208,47 @@ def test_stop_right_after_start_leaves_no_listener(tmp_path):
         assert r._res is None
         assert not r.active
     asyncio.run(go())
+
+
+def test_failed_final_write_on_stop_is_reported(tmp_path, monkeypatch):
+    """Review 08: a disk error on the last buffered write during Stop must not
+    look like a good recording, and a new recording must still start."""
+    monkeypatch.setattr(rec_mod, "FLUSH_SECONDS", 60)     # keep everything buffered until Stop
+
+    def broken(f, chunks):
+        raise OSError(28, "No space left on device")
+
+    async def go():
+        hub, r = make(tmp_path, skip_silence=False)
+        await r.start()
+        hub.push(b"x" * 100)
+        await asyncio.sleep(0.05)
+        monkeypatch.setattr(rec_mod, "_write_all", broken)
+        with pytest.raises(rec_mod.RecordingError, match="No space left"):
+            await r.stop()
+        assert not r.active
+        assert "No space left" in r.status()["recording_stopped"]
+        monkeypatch.undo()
+        monkeypatch.setattr(rec_mod, "FLUSH_SECONDS", 0.05)
+        assert await r.start()
+        await r.stop()
+    asyncio.run(go())
+
+
+def test_failed_close_on_stop_is_reported(tmp_path):
+    async def go():
+        hub, r = make(tmp_path, skip_silence=False)
+        await r.start()
+        real = r._res.file
+
+        class BadClose:
+            def __getattr__(self, k):
+                return getattr(real, k)
+
+            def close(self):
+                real.close()
+                raise OSError(5, "I/O error")
+        r._res.file = BadClose()
+        with pytest.raises(rec_mod.RecordingError, match="I/O error"):
+            await r.stop()
+    asyncio.run(go())

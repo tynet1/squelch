@@ -151,18 +151,22 @@
     $('inc-n-arch2').textContent = counts.dismissed || '';
   }
 
+  // Every page, first or "Load more", belongs to the load it started in:
+  // if the filters changed (or the board reloaded) meanwhile, it's dropped,
+  // so rows from the old filters never land under the new ones.
   async function loadCol(col, more = false) {
     const seq = loadSeq;
     const st = cols[col];
     const p = params(col, { limit: PAGE });
     if (more) p.set('offset', st.rows.length);
     const rows = await api('GET', `/api/incidents?${p}`);
-    if (seq !== loadSeq && !more) return;
+    if (seq !== loadSeq) return false;
     if (more) {
       const seen = new Set(st.rows.map(i => i.id));
       st.rows = st.rows.concat(rows.filter(i => !seen.has(i.id)));
     } else st.rows = rows;
     st.exhausted = rows.length < PAGE;
+    return true;
   }
 
   async function load() {
@@ -394,8 +398,9 @@
   el.board.addEventListener('click', async e => {
     const more = e.target.closest('[data-more]');
     if (more) {
-      try { await loadCol(more.dataset.more, true); } catch (err) { return toast(err.message); }
-      return render();
+      let fresh;
+      try { fresh = await loadCol(more.dataset.more, true); } catch (err) { return toast(err.message); }
+      return fresh ? render() : undefined;
     }
     const colAct = e.target.closest('[data-colact]')?.dataset.colact;
     if (colAct === 'show-archive' || colAct === 'hide-archive') {

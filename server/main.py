@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .recorder import Recorder
+from .recorder import Recorder, RecordingError
 from .receivers import router as receivers_router, regenerate_op25_config
 from . import rr_match
 from .rr import CredentialStore, RRClient, RRError, parse_system_id
@@ -149,23 +149,20 @@ async def _node_call_stored(row: dict) -> None:
 
 async def _announce_call(row: dict) -> None:
     """A new call is in the log: transcribe it, and tell the Calls tab. If
-    another box already had it, the tab gets which call it's a copy of
-    (dup_of), or which copies it replaced in the list (replaced)."""
+    another box already had it, the new recording is filed under that call
+    (dup_of) and the tab refreshes that row instead of adding one."""
     fresh = await asyncio.to_thread(store.get_call, row["id"])
     if fresh is None:
         return
     msg = {**row, "dup_of": fresh.get("dup_of")}
     if not fresh.get("dup_of"):
-        copies = await asyncio.to_thread(store.call_copies, row["id"])
-        msg["replaced"] = [c["id"] for c in copies if c["id"] != row["id"]]
-        msg["also_by"] = ",".join(c["node_id"] for c in copies if c["id"] != row["id"]) or None
         transcriber.on_call(row)
     await _broadcast(json.dumps({"type": "call", **msg}))
 
 
 # Call log: every call, with its audio, cut from the shared stream (calls.py)
 call_log = CallLog(store, audio_hub, RECORDINGS_DIR / "calls", _call_info, _call_logged,
-                   protect_above=lambda: uplink.protect_above())
+                   protect_unsent=lambda: uplink.protect_unsent())
 # Node role (SQUELCH_ROLE=node): send calls to Central (uplink.py)
 uplink = Uplink(store, call_log.path_of, Identity(CONFIG_DIR / "node.json"))
 # Transcripts of saved calls, made on this box by Whisper (transcribe.py)
@@ -247,7 +244,16 @@ def _active_system_id() -> Optional[int]:
 # reports the new system, the old one's lockouts and talkgroups still apply,
 # and nothing tells OP25 to "reload" the new files into the old system.
 RUNNING_SYSTEM = "running_system_id"
-_op25_went_down = False     # since the change: OP25 restarted or was down
+# Proof that OP25 started again since the change, which is what makes it load
+# the new files: its systemd run id (InvocationID) differs from the one saved
+# when the system was chosen, or Squelch itself restarted it successfully.
+# A status that didn't come back proves nothing (a slow poll, a busy box), so
+# it never counts: two systems can share a name, and the old one could still
+# be running with the old rules.
+SWITCH_BASELINE = "running_system_baseline"   # InvocationID when the system was chosen
+_op25_restarted = False     # Squelch restarted OP25 since the change
+GENERATION_EVERY = 5.0      # seconds between systemd lookups while a switch is pending
+_generation_checked = (0.0, None)
 
 
 def _running_system_id() -> Optional[int]:
@@ -262,21 +268,38 @@ def _system_pending() -> bool:
     return _active_system_id() != _running_system_id()
 
 
+def _op25_generation(force: bool = False) -> Optional[str]:
+    global _generation_checked
+    from .watchdog import service_generation
+    at, gen = _generation_checked
+    if force or time.monotonic() - at >= GENERATION_EVERY:
+        gen = service_generation()
+        _generation_checked = (time.monotonic(), gen)
+    return gen
+
+
+def _op25_started_since_change() -> bool:
+    if _op25_restarted:
+        return True
+    base = store.get_setting(SWITCH_BASELINE) or ""
+    gen = _op25_generation()
+    return bool(gen and base and gen != base)
+
+
 def _confirm_running(status: Optional[dict]) -> bool:
     """Called with every OP25 status. Marks the chosen system as running once
-    OP25 has been down or restarted since the change and now reports that
+    OP25 has provably started again since the change and now reports that
     system's name. True when the running system changed."""
-    global _op25_went_down
+    global _op25_restarted
     if not _system_pending():
-        _op25_went_down = False
+        _op25_restarted = False
         return False
     if not isinstance(status, dict):
-        _op25_went_down = True
-        return False
+        return False                # unreachable for a moment: not proof of anything
     active = _active_system_id()
     system = store.get_system(active) if active is not None else None
     want = (_sanitize_tsv(system["name"]) or "Squelch") if system else None
-    if not _op25_went_down or not want or (status.get("rx_sys") or "") != want:
+    if not want or (status.get("rx_sys") or "") != want or not _op25_started_since_change():
         return False
     _set_running(active)
     return True
@@ -284,16 +307,21 @@ def _confirm_running(status: Optional[dict]) -> bool:
 
 def _chose_system(system_id: int) -> None:
     """A system was chosen (its files are written). With no saved system
-    running before, there are no old rules to keep: it counts at once."""
+    running before, there are no old rules to keep: it counts at once.
+    Otherwise OP25 has to start again from here on: an earlier restart
+    loaded the files of whatever was chosen then."""
+    global _op25_restarted
     store.set_setting(ACTIVE_SYSTEM, str(system_id))
+    _op25_restarted = False
+    store.set_setting(SWITCH_BASELINE, _op25_generation(force=True) or "")
     if _running_system_id() is None:
         _set_running(system_id)
 
 
 def _set_running(system_id: Optional[int]) -> None:
-    global _op25_went_down
+    global _op25_restarted
     store.set_setting(RUNNING_SYSTEM, "" if system_id is None else str(system_id))
-    _op25_went_down = False
+    _op25_restarted = False
     _refresh_locked()
 
 
@@ -530,7 +558,10 @@ async def lifespan(app: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
-    await recorder.stop("server shutting down")
+    try:
+        await recorder.stop("server shutting down")
+    except RecordingError as e:
+        log.warning("recording: %s", e)
     await learn.stop("server shutting down")    # give the dongles back to OP25
     await audio_hub.shutdown()
     await analog.tuner.stop()   # give a borrowed dongle back to OP25
@@ -1832,7 +1863,7 @@ async def get_services():
 async def restart_service(name: str):
     """Restart a service. A failed restart is an error response (502), not a
     success with ok=false, so no client mistakes it for one."""
-    global _op25_went_down
+    global _op25_restarted
     if name not in _KNOWN_SERVICES:
         raise HTTPException(400, "Unknown service")
     if name != "op25-web" and radios_mod.released():
@@ -1853,7 +1884,7 @@ async def restart_service(name: str):
         raise HTTPException(502, f"Restarting {name} failed (exit {result.returncode})"
                                  + (f": {output[:300]}" if output else ""))
     if name == "op25":
-        _op25_went_down = True      # OP25 loaded its files again: a pending system can be confirmed
+        _op25_restarted = True      # OP25 loaded its files again: a pending system can be confirmed
     return {"ok": True, "output": output}
 
 
@@ -1910,7 +1941,10 @@ async def record_start():
 async def record_stop():
     if not recorder.active:
         raise HTTPException(400, "Not recording")
-    saved = await recorder.stop()
+    try:
+        saved = await recorder.stop()
+    except RecordingError as e:
+        raise HTTPException(500, f"Recording stopped, but the file is incomplete: {e}")
     return {"ok": True, "file": saved}
 
 
@@ -2238,6 +2272,12 @@ async def calls_settings_update(body: CallSettings):
             raise HTTPException(400, f"{name} must be between {lo} and {hi}")
     if body.keep_days is not None and 0 < body.keep_days < 1:
         raise HTTPException(400, "Keep calls for at least a day (or 0 for no age limit)")
+    if body.keep_days is not None or body.archive_days is not None:
+        keep = call_log.keep_days if body.keep_days is None else body.keep_days
+        arch = call_log.archive_days if body.archive_days is None else body.archive_days
+        if call_log.archive_dir is not None and keep > 0 and arch > 0 and arch >= keep:
+            raise HTTPException(400, f"Calls are deleted after {keep:g} days, so audio would never reach the "
+                                     f"archive at {arch:g} days. Archive sooner or keep calls longer.")
     if body.save_audio is not None:
         call_log.save_audio = body.save_audio
     pruned = False
