@@ -37,3 +37,6 @@ UNITS_TSV      = CONFIG_DIR / "squelch_units.tsv"
 ANALOG_MARKER  = CONFIG_DIR / ".analog_active"
 # Present only while learn mode has stopped OP25 and holds the dongles.
 LEARN_MARKER   = CONFIG_DIR / ".learn_active"
+# Present when analog listening or learn mode gave the dongles back but OP25
+# would not start again: not a manual stop, so the watchdog keeps trying.
+HANDBACK_MARKER = CONFIG_DIR / ".op25_handback_failed"

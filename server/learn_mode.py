@@ -162,6 +162,7 @@ class LearnMode:
         self.task: Optional[asyncio.Task] = None
         self.lock = asyncio.Lock()
         self.op25_stopped = False
+        self.give_back_error: Optional[str] = None   # OP25 would not start again
 
     @property
     def active(self) -> bool:
@@ -184,6 +185,7 @@ class LearnMode:
             "default_minutes": DEFAULT_MINUTES,
             "max_minutes": MAX_MINUTES,
             "dongles": len(learn_dongles()),
+            "op25_error": self.give_back_error,
         }
 
     def _notify(self) -> None:
@@ -218,6 +220,7 @@ class LearnMode:
                 LEARN_MARKER.unlink(missing_ok=True)
                 raise LearnError("Couldn't stop OP25 to free the dongles (sudo systemctl stop op25 failed)")
             self.op25_stopped = True
+            self.give_back_error = None
             await asyncio.sleep(1.0)      # let libusb release the dongles
             self.run = run
             self.task = asyncio.create_task(self._supervise(run))
@@ -283,8 +286,9 @@ class LearnMode:
     async def _give_back(self) -> None:
         """Start OP25 again (on the saved system), then drop the marker."""
         if self.op25_stopped:
-            if not await _systemctl("start"):
-                log.warning("learn mode: couldn't start op25 again")
+            from . import handback
+            if not await handback.start_op25(_systemctl, "learn mode"):
+                self.give_back_error = handback.FAILED_MESSAGE
             self.op25_stopped = False
         LEARN_MARKER.unlink(missing_ok=True)
 
@@ -296,7 +300,9 @@ class LearnMode:
             info = json.loads(LEARN_MARKER.read_text())
         except (OSError, ValueError):
             info = {}
-        await _systemctl("start")
+        from . import handback
+        if not await handback.start_op25(_systemctl, "learn mode (after a restart)"):
+            self.give_back_error = handback.FAILED_MESSAGE
         LEARN_MARKER.unlink(missing_ok=True)
         self.store.set_setting(LAST_RUN_KEY, json.dumps({
             "id": info.get("run", ""), "ended": time.time(), "reason": "interrupted (Squelch restarted)",

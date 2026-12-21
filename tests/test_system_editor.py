@@ -177,7 +177,12 @@ def test_one_lockout_list(app, commands):
     app.post(f"/api/systems/{sid}/talkgroups/bulk", json={"tgids": [100, 200], "lockout": True})
     other = app.post("/api/systems", json={"name": "Other"}).json()["id"]
     app.post(f"/api/systems/{other}/sites", json={"freqs": [{"freq_mhz": 851.0, "use": "d"}]})
-    app.post(f"/api/systems/{other}/activate", json={})
+    r = app.post(f"/api/systems/{other}/activate", json={}).json()
+    # ...but only once OP25 runs it: until then the first system's rules stay.
+    assert r["restart_needed"] is True
+    assert [e["tgid"] for e in app.get("/api/lists").json()["lockout"]] == [100, 200]
+    app.main._confirm_running(None)                     # OP25 restarting
+    assert app.main._confirm_running({"rx_sys": "Other"})
     assert app.get("/api/lists").json()["lockout"] == []
 
 

@@ -657,10 +657,14 @@
   $('ed-restart').addEventListener('click', async ev => {
     ev.target.disabled = true;
     try {
-      await call('POST', '/api/services/op25/restart');
+      // A failed restart is an error response: call() shows it, and the
+      // banner (with this button) stays so it can be tried again.
+      const r = await call('POST', '/api/services/op25/restart');
+      if (r && r.ok === false) throw new Error(r.output || 'OP25 restart failed');
       $('ed-banner').hidden = true;
       toast('OP25 restarting');
-    } catch (_) {
+    } catch (e) {
+      if (e && e.message) toast(e.message, true);
     } finally {
       ev.target.disabled = false;
     }
