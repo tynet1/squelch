@@ -18,7 +18,13 @@ Settings (squelch.env):
   SQUELCH_CALLS_KEEP_DAYS=30     forget calls older than this (starred calls stay)
   SQUELCH_CALLS_KEEP_MB=2000     drop the oldest call audio past this total
   SQUELCH_INCIDENTS_KEEP_DAYS=90 forget incidents older than this (0 = never)
-These are only the defaults: Settings > Calls changes all three, and the
+  SQUELCH_ARCHIVE_DIR            move older call audio here (a second disk, a
+                                 NAS share); unset = no archive
+  SQUELCH_ARCHIVE_DAYS=30        ...once a call is this old
+  SQUELCH_COPY_KEEP_DAYS=7       Central: drop the audio of the worse copy of a
+                                 call heard by two boxes after this long
+These are only the defaults: Settings > Calls changes all of them but the
+archive folder and the copy days, and the
 choice made there wins. "Save call audio" can be switched off there too;
 calls are then logged without audio. Starred calls and the calls of a
 saved incident are never pruned.
@@ -59,6 +65,12 @@ AUDIO_SETTING = "call_audio"
 KEEP_DAYS_SETTING = "calls_keep_days"
 KEEP_MB_SETTING = "calls_keep_mb"
 INC_DAYS_SETTING = "incidents_keep_days"
+ARCHIVE_DIR = Path(os.getenv("SQUELCH_ARCHIVE_DIR", "").strip()) if os.getenv("SQUELCH_ARCHIVE_DIR", "").strip() else None
+ARCHIVE_DAYS = _env_num("SQUELCH_ARCHIVE_DAYS", 30)
+ARCHIVE_DAYS_SETTING = "calls_archive_days"
+COPY_KEEP_DAYS = _env_num("SQUELCH_COPY_KEEP_DAYS", 7)
+ARCHIVE_BATCH = 500        # calls moved per prune pass
+ARCHIVE = "archive:"       # calls.file prefix for audio in the archive folder
 
 
 class _Call:
@@ -85,13 +97,20 @@ class CallLog:
                  min_free: int = MIN_FREE,
                  tail: float = TAIL, max_call: float = MAX_CALL,
                  disk_free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
-                 protect_above: Callable[[], Optional[int]] = lambda: None):
+                 protect_above: Callable[[], Optional[int]] = lambda: None,
+                 archive_dir: Optional[Path] = ARCHIVE_DIR, archive_days: float = ARCHIVE_DAYS,
+                 copy_keep_days: float = COPY_KEEP_DAYS):
         """call_info(since_monotonic) returns the current call's details from a
         status taken after since_monotonic ({tgid, tag, system, src, freq}),
         or None if there is no such status yet. protect_above() (a node) is
         the highest call id Central has; calls above it are kept."""
         self.store = store
         self.protect_above = protect_above
+        self.archive_dir = archive_dir
+        self._archive_days = archive_days
+        self.copy_keep_days = copy_keep_days
+        self.archive_error: Optional[str] = None
+        self.archived_last: Optional[float] = None
         self.hub = hub
         self.dir = directory
         self.call_info = call_info
@@ -152,11 +171,28 @@ class CallLog:
     def incidents_keep_days(self, days: float) -> None:
         self.store.set_setting(INC_DAYS_SETTING, f"{days:g}")
 
+    @property
+    def archive_days(self) -> float:
+        """0 = archive off."""
+        return self._num_setting(ARCHIVE_DAYS_SETTING, self._archive_days)
+
+    @archive_days.setter
+    def archive_days(self, days: float) -> None:
+        self.store.set_setting(ARCHIVE_DAYS_SETTING, f"{days:g}")
+
     def path_of(self, call: dict) -> Optional[Path]:
-        if not call.get("file"):
+        """Where a call's audio is: the calls folder, or the archive folder
+        for 'archive:...'. None if it has none (or the archive isn't set)."""
+        f = call.get("file")
+        if not f:
             return None
-        p = (self.dir / call["file"]).resolve()
-        return p if p.is_relative_to(self.dir.resolve()) else None
+        base = self.dir
+        if f.startswith(ARCHIVE):
+            if self.archive_dir is None:
+                return None
+            base, f = self.archive_dir, f[len(ARCHIVE):]
+        p = (base / f).resolve()
+        return p if p.is_relative_to(base.resolve()) else None
 
     # ── main loop ─────────────────────────────────────────────────────────────
     async def run(self) -> None:
@@ -231,6 +267,7 @@ class CallLog:
             "tgid": call.tgid, "tag": info.get("tag") or "", "system": info.get("system") or "",
             "src": info.get("src"), "freq": info.get("freq"), "muted": 1 if call.muted else 0,
             "emergency": 1 if call.emergency else 0,
+            "quality": info.get("quality"),
         }
         if call.chunks and not call.muted and self.save_audio:
             try:
@@ -272,6 +309,11 @@ class CallLog:
         days = self.keep_days
         cutoff = now - days * 86400 if days != 0 else 0.0     # 0 = no age limit
         files = self.store.prune_calls(cutoff, self.keep_bytes, self.protect_above())
+        if self.copy_keep_days > 0:
+            try:
+                files += self.store.drop_copy_audio(now - self.copy_keep_days * 86400)
+            except Exception:
+                log.exception("dropping old copies")
         inc_days = self.incidents_keep_days
         try:
             self.store.prune_incidents(now - inc_days * 86400 if inc_days > 0 else None)
@@ -289,6 +331,11 @@ class CallLog:
                     p.unlink(missing_ok=True)
                 except OSError:
                     pass
+        try:
+            self.archive(now)
+        except Exception as e:
+            self.archive_error = str(e)
+            log.exception("archiving calls")
         # Remove day folders left empty (this box's, and each node's).
         try:
             folders = [d for d in self.dir.iterdir() if d.is_dir() and d.name != "nodes"]
@@ -302,6 +349,48 @@ class CallLog:
             pass
         return len(files)
 
+    def archive(self, now: float) -> int:
+        """Move audio older than archive_days to the archive folder. Copies,
+        checks the size, then points the call at the copy and deletes the
+        original. If the archive folder isn't there (a disk not mounted),
+        nothing moves and nothing is deleted."""
+        days = self.archive_days
+        if self.archive_dir is None or days <= 0:
+            self.archive_error = None
+            return 0
+        if not self.archive_dir.is_dir():
+            self.archive_error = f"archive folder {self.archive_dir} isn't there (not mounted?)"
+            return 0
+        moved = 0
+        for call in self.store.calls_to_archive(now - days * 86400, ARCHIVE_BATCH):
+            src = self.path_of(call)
+            if src is None or not src.exists():
+                continue
+            rel = call["file"]
+            dest = (self.archive_dir / rel).resolve()
+            if not dest.is_relative_to(self.archive_dir.resolve()):
+                continue
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dest.with_name(dest.name + ".part")
+                shutil.copyfile(src, tmp)
+                if tmp.stat().st_size != src.stat().st_size:
+                    tmp.unlink(missing_ok=True)
+                    raise OSError(f"copy of {rel} came out the wrong size")
+                tmp.replace(dest)
+            except OSError as e:
+                self.archive_error = f"couldn't archive: {e}"
+                return moved
+            if self.store.set_call_file(call["id"], ARCHIVE + rel, expect=rel):
+                src.unlink(missing_ok=True)
+            else:
+                dest.unlink(missing_ok=True)     # deleted or changed meanwhile
+            moved += 1
+        self.archive_error = None
+        if moved:
+            self.archived_last = now
+        return moved
+
     def _free_mb(self) -> Optional[int]:
         try:
             return round(self.disk_free(self.dir if self.dir.exists() else self.dir.parent) / 1024 / 1024)
@@ -309,16 +398,21 @@ class CallLog:
             return None
 
     def delete(self, call_id: int) -> bool:
-        row = self.store.delete_call(call_id)
-        if not row:
-            return False
-        p = self.path_of(row)
-        if p:
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
-        return True
+        """Delete a call, with every other box's copy of it."""
+        ids = [c["id"] for c in self.store.call_copies(call_id)] or [call_id]
+        found = False
+        for cid in ids:
+            row = self.store.delete_call(cid)
+            if not row:
+                continue
+            found = True
+            p = self.path_of(row)
+            if p:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return found
 
     def status(self) -> dict:
         return {
@@ -330,6 +424,9 @@ class CallLog:
             "disk_free_mb": self._free_mb(),
             "audio_mb": round(self.store.call_audio_bytes() / 1024 / 1024, 1),
             "in_call": self.current is not None,
+            "archive_dir": str(self.archive_dir) if self.archive_dir else None,
+            "archive_days": self.archive_days,
+            "archive_error": self.archive_error,
             "last_error": self.last_error,
         }
 

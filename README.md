@@ -427,6 +427,12 @@ What happens next:
 - Settings → Nodes on Central shows each node: online or last seen, calls received, calls still waiting on the node. **Remove** refuses the node immediately (its calls stay); it has to pair again to reconnect.
 - The node's ID and secret are in `config/node.json` (mode 0600), not in the database, so a backup or restore never copies one node's identity to another box. `python -m server.uplink status` / `unpair` show or forget it.
 
+**One call, heard twice.** When two boxes hear the same call (this box and a node, or two nodes on the same system: same system name, same talkgroup, starts within 2 seconds), the Calls tab shows it once. The copy with the better decode quality (from the signal meter) is the one shown and transcribed; ties go to the longer copy. The row says who heard it ("Car + This box"); tap that to compare and play each copy. If a better copy arrives later, it takes over the row along with the transcript, summary, incidents and star. The other copies' audio is dropped after 7 days (`SQUELCH_COPY_KEEP_DAYS`). Deleting a call deletes every copy.
+
+**Node clocks.** A node whose clock is off by more than 2 seconds when it uploads (a car that booted with no network time) has its calls shifted by that much, so they line up with calls heard here. Settings → Nodes shows a node's clock error.
+
+**Archive.** Set `SQUELCH_ARCHIVE_DIR` (a second disk or a NAS share) and calls older than 30 days have their audio moved there (Settings → Calls → *Move audio to the archive after*; `SQUELCH_ARCHIVE_DAYS` sets the default). Archived audio still plays and exports, and doesn't count toward the space limit; the keep-days limit still applies. If the folder isn't there (a disk not mounted), nothing is moved or deleted and Settings → Calls says so.
+
 Node requests go through `tailscale serve` like everything else and authenticate with the node's secret, so they work with `SQUELCH_ALLOWED_USERS` set (a node's machine may be a tagged device with no user login).
 
 ## Security
