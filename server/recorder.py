@@ -61,6 +61,7 @@ class Recorder:
         self.started: Optional[float] = None
         self.last_stop_reason: Optional[str] = None
         self.bytes_written = 0
+        self._res: Optional[_Resources] = None
         self._lock = asyncio.Lock()
 
     # ── public ────────────────────────────────────────────────────────────────
@@ -86,18 +87,23 @@ class Recorder:
             await asyncio.to_thread(self.prune)
             if self.disk_free(self.dir) < self.min_free:
                 raise OSError("Not enough free disk space to record")
-            filename = f"squelch_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp3"
-            self.file = filename
+            # The file is created here, before the start is acknowledged: a
+            # storage error is reported to the caller instead of leaving a
+            # task that died while the status still says "recording".
+            path, fh = await asyncio.to_thread(_reserve, self.dir, datetime.now())
+            self.file = path.name
             self.started = time.time()
             self.bytes_written = 0
             self.last_stop_reason = None
-            self.task = asyncio.create_task(self._run(self.dir / filename, self.hub.subscribe()))
-            return filename
+            res = _Resources(self.hub, fh, self.hub.subscribe())
+            self._res = res
+            self.task = asyncio.create_task(self._run(path, res))
+            return path.name
 
     async def stop(self, reason: str = "stopped") -> Optional[str]:
         async with self._lock:
-            task, saved = self.task, self.file
-            self.task = self.file = self.started = None
+            task, saved, res = self.task, self.file, self._res
+            self.task = self.file = self.started = self._res = None
             if saved:
                 self.last_stop_reason = reason
         if task and task is not asyncio.current_task():
@@ -106,6 +112,11 @@ class Recorder:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
+        if res is not None:
+            # A task cancelled before it ever ran never reached its own
+            # cleanup: drop its listener and close its file here.
+            await asyncio.to_thread(res.close_file)
+            res.unsubscribe()
         if saved:
             await asyncio.to_thread(self.prune)
         return saved
@@ -144,15 +155,15 @@ class Recorder:
         last = getattr(self.hub, "last_upstream_byte", None)
         return last is not None and time.monotonic() - last < TAIL_SECONDS
 
-    async def _run(self, path: Path, queue: asyncio.Queue) -> None:
+    async def _run(self, path: Path, res: "_Resources") -> None:
         reason = None
-        f = await asyncio.to_thread(open, path, "wb")
+        f, queue = res.file, res.queue
         buf: list[bytes] = []
         size = 0
-        last_flush = time.monotonic()
-        deadline = time.monotonic() + self.max_seconds
-        first = True
         try:
+            last_flush = time.monotonic()
+            deadline = time.monotonic() + self.max_seconds
+            first = True
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -168,27 +179,72 @@ class Recorder:
                 first = False
                 now = time.monotonic()
                 if buf and (size >= FLUSH_BYTES or now - last_flush >= FLUSH_SECONDS):
-                    await asyncio.to_thread(_write_all, f, buf)
-                    self.bytes_written += size
-                    buf, size, last_flush = [], 0, now
+                    pending, buf, size, last_flush = buf, [], 0, now
+                    await asyncio.to_thread(_write_all, f, pending)
+                    self.bytes_written += sum(map(len, pending))
                     if self.disk_free(self.dir) < self.min_free:
                         reason = "disk nearly full"
                         break
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:      # a write or flush failed: stop, and say why
+            reason = f"could not write the recording ({e})"
+            buf = []
         finally:
-            self.hub.unsubscribe(queue)
+            res.unsubscribe()
             try:
                 if buf:
                     await asyncio.shield(asyncio.to_thread(_write_all, f, buf))
                     self.bytes_written += size
+            except Exception as e:
+                reason = reason or f"could not write the recording ({e})"
             finally:
-                await asyncio.shield(asyncio.to_thread(f.close))
+                await asyncio.shield(asyncio.to_thread(res.close_file))
         if reason:
-            # Ran out of time or space on its own: clear the state like a stop.
+            # Ended on its own (time, space or a storage error): clear the
+            # state like a stop, so the status is right and a new start works.
             async with self._lock:
                 if self.task is asyncio.current_task():
-                    self.task = self.file = self.started = None
+                    self.task = self.file = self.started = self._res = None
                     self.last_stop_reason = reason
             await asyncio.to_thread(self.prune)
+
+
+def _reserve(directory: Path, when: datetime):
+    """Create a new, empty recording file and return (path, open file).
+    Exclusive creation: two starts within the same second get two files
+    rather than the second truncating the first."""
+    stem = f"squelch_{when.strftime('%Y%m%d_%H%M%S')}"
+    for n in range(1, 1000):
+        path = directory / (f"{stem}.mp3" if n == 1 else f"{stem}_{n}.mp3")
+        try:
+            return path, open(path, "xb")
+        except FileExistsError:
+            continue
+    raise OSError("Could not pick a name for the recording")
+
+
+class _Resources:
+    """What one recording holds: its open file and its listener on the hub.
+    Released exactly once, by whichever of the task and stop() gets there
+    first (a task cancelled before it ever ran never reaches its finally)."""
+
+    def __init__(self, hub, file, queue):
+        self.hub, self.file, self.queue = hub, file, queue
+        self._closed = self._unsubscribed = False
+
+    def unsubscribe(self) -> None:
+        if not self._unsubscribed:
+            self._unsubscribed = True
+            self.hub.unsubscribe(self.queue)
+
+    def close_file(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self.file.close()
+            except OSError:
+                pass
 
 
 def _write_all(f, chunks: list[bytes]) -> None:

@@ -11,6 +11,9 @@ struct ConnectView: View {
     @State private var checking = false
     @State private var error: String?
     @State private var confirmForget = false
+    /// The password the app filled in, and the server it belongs to. It is
+    /// cleared when the address moves to another server, and never sent there.
+    @State private var filledIn: (origin: String, password: String)?
 
     var body: some View {
         Form {
@@ -81,8 +84,21 @@ struct ConnectView: View {
             if let p = app.profile {
                 address = p.url.absoluteString
                 password = p.lanPassword
+                filledIn = (p.origin, p.lanPassword)
             }
         }
+        .onChange(of: address) { _, new in addressChanged(new) }
+    }
+
+    /// Another server: swap a filled-in password for that server's own
+    /// (usually none). A password you typed yourself is left alone.
+    private func addressChanged(_ text: String) {
+        guard let url = ServerProfile.normalizedURL(from: text) else { return }
+        let origin = ServerProfile.origin(of: url)
+        guard let f = filledIn, f.origin != origin, password == f.password else { return }
+        let saved = ServerProfile.savedPassword(for: url)
+        password = saved
+        filledIn = (origin, saved)
     }
 
     private func connect() async {
@@ -91,7 +107,8 @@ struct ConnectView: View {
             error = "That doesn't look like an address."
             return
         }
-        let profile = ServerProfile(url: url, lanPassword: password)
+        let profile = ServerProfile(url: url, lanPassword:
+            ServerProfile.credential(typed: password, filledIn: filledIn, for: url))
         checking = true
         defer { checking = false }
         do {

@@ -363,7 +363,15 @@ class Summarizer:
                     # rather than lose the whole batch.
                     half = len(calls) // 2
                     await self._summarize(calls[:half], split=False)
-                    await self._summarize(calls[half:], split=False)
+                    # The first half may have used up what was left of the
+                    # monthly allowance: check again before spending more.
+                    if await asyncio.to_thread(self.over_cap):
+                        await asyncio.to_thread(
+                            self.store.save_summaries,
+                            [{"call_id": c["id"], "status": "skipped", "detail": "over the monthly cap"}
+                             for c in calls[half:]], "")
+                    else:
+                        await self._summarize(calls[half:], split=False)
                     return
                 detail = f"unreadable answer (stop: {getattr(resp, 'stop_reason', '')})"
                 await asyncio.to_thread(self.store.save_summaries,

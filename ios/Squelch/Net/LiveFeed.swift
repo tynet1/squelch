@@ -46,6 +46,7 @@ final class LiveFeed {
                 var first = true
                 while !Task.isCancelled {
                     let msg = try await ws.receive()
+                    if Task.isCancelled { break }     // stopped (e.g. another server): drop it
                     if first {
                         first = false
                         backoff = 1
