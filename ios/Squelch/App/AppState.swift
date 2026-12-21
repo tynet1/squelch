@@ -20,6 +20,9 @@ final class AppState {
     let live = LivePlayer()
     let replay = CallPlayer()
     @ObservationIgnored private let feed = LiveFeed()
+    /// Bumped on every server change: answers to requests made for an
+    /// earlier server are dropped.
+    @ObservationIgnored private(set) var generation = 0
     let demo: Bool
 
     enum Control: String { case hold, skip, lockout }
@@ -48,25 +51,42 @@ final class AppState {
 
     // MARK: Server
 
+    /// Connect to a server. Everything that talked to the previous one
+    /// (live audio, a replay, the feed, requests in flight) stops first, so
+    /// the controls and the audio always point at the same box. Live audio
+    /// that was on comes back on the new server.
     func use(_ profile: ServerProfile) {
+        let wasListening = live.isOn
+        disconnect()
         profile.save()
         self.profile = profile
         live.api = api
         if let api {
             feed.start(api)
-            Task { await loadRecentCalls(api) }
+            let gen = generation
+            Task { await loadRecentCalls(api, generation: gen) }
+            if wasListening { live.start() }
         }
     }
 
     func forgetServer() {
+        disconnect()
+        ServerProfile.forget()
+        profile = nil
+    }
+
+    private func disconnect() {
+        generation += 1
         feed.stop()
         live.stop()
         replay.stop()
-        ServerProfile.forget()
-        profile = nil
+        live.api = nil
         status = nil
+        op25Down = false
         recentCalls = []
         watchdog = nil
+        notice = nil
+        busy = nil
     }
 
     /// Back in the foreground: reconnect the feed at once instead of waiting
@@ -81,8 +101,8 @@ final class AppState {
         feed.stop()
     }
 
-    private func loadRecentCalls(_ api: APIClient) async {
-        if let calls = try? await api.calls(limit: 15) { recentCalls = calls }
+    private func loadRecentCalls(_ api: APIClient, generation gen: Int) async {
+        if let calls = try? await api.calls(limit: 15), gen == generation { recentCalls = calls }
     }
 
     // MARK: Feed
@@ -132,12 +152,13 @@ final class AppState {
     private func run(_ control: Control, _ op: @escaping (APIClient) async throws -> Void) {
         guard !demo, let api else { return }
         busy = control
+        let gen = generation
         Task {
-            defer { busy = nil }
+            defer { if gen == generation { busy = nil } }
             do {
                 try await op(api)
             } catch {
-                notice = error.localizedDescription
+                if gen == generation { notice = error.localizedDescription }
             }
         }
     }

@@ -60,12 +60,40 @@ venv_pip() {
     fi
 }
 
-op25_ref() { sed -n 's/^OP25_REF="\${OP25_REF:-\([0-9a-f]*\)}"$/\1/p' "$SCRIPT_DIR/install.sh"; }
+# OP25_REF from an install.sh on stdin.
+op25_ref() { sed -n 's/^OP25_REF="\${OP25_REF:-\([0-9a-f]*\)}"$/\1/p'; }
+
+# The cmake OP25's build will use, checked before anything changes: sets
+# CMAKE and CMAKE_PATH, or stops with nothing changed.
+# OP25's build sets CMake policies (CMP0026/CMP0045) to OLD, which CMake 4
+# removed. CMAKE=/path/to/cmake (3.x), in the environment or squelch.env,
+# picks the cmake the build uses.
+check_cmake() {
+    CMAKE=${CMAKE:-$(env_value CMAKE)}
+    CMAKE_PATH=$PATH
+    if [ -n "$CMAKE" ]; then
+        CMAKE=${CMAKE/#\~/$HOME}
+        [ -x "$CMAKE" ] || die "OP25 needs a rebuild, but CMAKE=$CMAKE is not an executable. Nothing was changed."
+        CMAKE_PATH="$(cd "$(dirname "$CMAKE")" && pwd):$PATH"
+    else
+        CMAKE=$(command -v cmake || true)
+        [ -n "$CMAKE" ] || die "OP25 needs a rebuild, but cmake is not installed (OP25's build needs CMake 3.x). Nothing was changed."
+    fi
+    CMAKE_VER=$("$CMAKE" --version 2>/dev/null | sed -n '1s/.* version \([0-9][0-9.]*\).*/\1/p')
+    if [ "${CMAKE_VER%%.*}" -ge 4 ] 2>/dev/null; then
+        die "OP25 needs a rebuild, but $CMAKE is CMake $CMAKE_VER; OP25 needs CMake 3.x (CMake 4 removed policies OP25 uses).
+Nothing was changed. Install CMake 3 somewhere and point update.sh at it, e.g.:
+    python3 -m venv ~/cmake3 && ~/cmake3/bin/pip install 'cmake<4'
+    CMAKE=~/cmake3/bin/cmake ./update.sh
+(or put CMAKE=/home/you/cmake3/bin/cmake in squelch.env)"
+    fi
+}
 
 # ── 1. Pull ───────────────────────────────────────────────────────────────────
 # Kept across the re-exec below, so the rollback hint names the version
 # that was running before this update, not the freshly pulled one.
 OLD_HEAD=${SQUELCH_UPDATE_OLD_HEAD:-$(git rev-parse HEAD)}
+OP25_HAVE=$(git -C "$OP25_DIR" rev-parse HEAD 2>/dev/null || echo none)
 if [ "${1:-}" != "--no-pull" ]; then
     echo -e "${YELLOW}[1/5] Pulling the latest Squelch...${NC}"
     if ! git diff --quiet || ! git diff --cached --quiet; then
@@ -74,7 +102,18 @@ if [ "${1:-}" != "--no-pull" ]; then
     fi
     branch=$(git rev-parse --abbrev-ref HEAD)
     [ "$branch" = "main" ] || echo -e "${YELLOW}  Note: on branch '$branch', not main.${NC}"
-    git pull --ff-only || die "git pull could not fast-forward. Nothing was changed; sort out the branch and run update.sh again."
+    git fetch --quiet || die "git fetch failed. Nothing was changed; check the network and run update.sh again."
+    # Before changing anything: if the new version pins another OP25, make
+    # sure it can be built here (step 3), so a missing toolchain stops the
+    # update with the running install untouched.
+    if UPSTREAM=$(git rev-parse --verify --quiet '@{u}'); then
+        WANT_NEXT=$(git show "$UPSTREAM:install.sh" 2>/dev/null | op25_ref)
+        if [ -n "$WANT_NEXT" ] && [ "$WANT_NEXT" != "$OP25_HAVE" ]; then
+            echo "  The new version pins another OP25 (${WANT_NEXT:0:12}); checking the build tools first."
+            check_cmake
+        fi
+    fi
+    git merge --ff-only --quiet '@{u}' || die "git could not fast-forward. Nothing was changed; sort out the branch and run update.sh again."
 else
     echo -e "${YELLOW}[1/5] Skipping git pull (--no-pull)${NC}"
 fi
@@ -93,6 +132,15 @@ if [ "${SQUELCH_UPDATE_REEXEC:-}" != "1" ] && [ "$OLD_HEAD" != "$NEW_HEAD" ] \
     SQUELCH_UPDATE_REEXEC=1 SQUELCH_UPDATE_OLD_HEAD="$OLD_HEAD" exec "$SCRIPT_DIR/update.sh" --no-pull
 fi
 
+# The OP25 this version pins, and whether it can be built here: checked
+# before the Python packages change (and, when pulling, before the pull).
+WANT=$(op25_ref < "$SCRIPT_DIR/install.sh")
+[ -n "$WANT" ] || die "Could not read OP25_REF from install.sh."
+HAVE=$OP25_HAVE
+if [ "$HAVE" != "$WANT" ]; then
+    check_cmake
+fi
+
 # ── 2. Python packages ────────────────────────────────────────────────────────
 echo -e "${YELLOW}[2/5] Refreshing Python packages...${NC}"
 venv_pip install -q -r "$SCRIPT_DIR/server/requirements.txt"
@@ -107,38 +155,20 @@ if [ "$(env_value SQUELCH_TRANSCRIBE)" = "1" ]; then
 fi
 
 # ── 3. OP25, only if the pinned version changed ──────────────────────────────
-WANT=$(op25_ref)
-[ -n "$WANT" ] || die "Could not read OP25_REF from install.sh."
-HAVE=$(git -C "$OP25_DIR" rev-parse HEAD 2>/dev/null || echo none)
 if [ "$HAVE" = "$WANT" ]; then
     echo -e "${YELLOW}[3/5] OP25 is already at ${WANT:0:12}; no rebuild needed.${NC}"
 else
     echo -e "${YELLOW}[3/5] OP25 pin changed (${HAVE:0:12} → ${WANT:0:12}); rebuilding (takes a few minutes)...${NC}"
-    # OP25's build sets CMake policies (CMP0026/CMP0045) to OLD, which CMake 4
-    # removed. CMAKE=/path/to/cmake (3.x), in the environment or squelch.env,
-    # picks the cmake the build uses. Checked before anything is touched.
-    CMAKE=${CMAKE:-$(env_value CMAKE)}
-    CMAKE_PATH=$PATH
-    if [ -n "$CMAKE" ]; then
-        CMAKE=${CMAKE/#\~/$HOME}
-        [ -x "$CMAKE" ] || die "CMAKE=$CMAKE is not an executable. Nothing was changed."
-        CMAKE_PATH="$(cd "$(dirname "$CMAKE")" && pwd):$PATH"
-    else
-        CMAKE=$(command -v cmake || true)
-        [ -n "$CMAKE" ] || die "cmake is not installed (OP25's build needs CMake 3.x). Nothing was changed."
-    fi
-    CMAKE_VER=$("$CMAKE" --version 2>/dev/null | sed -n '1s/.* version \([0-9][0-9.]*\).*/\1/p')
-    if [ "${CMAKE_VER%%.*}" -ge 4 ] 2>/dev/null; then
-        die "$CMAKE is CMake $CMAKE_VER; OP25 needs CMake 3.x (CMake 4 removed policies OP25 uses).
-Nothing was changed. Install CMake 3 somewhere and point update.sh at it, e.g.:
-    python3 -m venv ~/cmake3 && ~/cmake3/bin/pip install 'cmake<4'
-    CMAKE=~/cmake3/bin/cmake ./update.sh --no-pull
-(or put CMAKE=/home/you/cmake3/bin/cmake in squelch.env)"
-    fi
     echo "  Building with $CMAKE (CMake ${CMAKE_VER:-unknown version})"
     git -C "$OP25_DIR" fetch origin
     git -C "$OP25_DIR" -c advice.detachedHead=false checkout "$WANT"
-    (cd "$OP25_DIR" && sudo env PATH="$CMAKE_PATH" ./install.sh)
+    if ! (cd "$OP25_DIR" && sudo env PATH="$CMAKE_PATH" ./install.sh); then
+        echo -e "${RED}The OP25 build failed. To go back to the previous version:${NC}" >&2
+        echo -e "    git checkout $OLD_HEAD" >&2
+        echo -e "    git -C op25 checkout $HAVE && (cd op25 && sudo ./install.sh)" >&2
+        echo -e "    ./update.sh --no-pull" >&2
+        exit 1
+    fi
 fi
 
 # SDRTrunk for DMR systems: downloads the pinned release once, then no-op.
