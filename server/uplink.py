@@ -271,7 +271,7 @@ class Uplink:
         meta, files = [], {}
         for i, row in enumerate(rows):
             item = {k: row.get(k) for k in ("started", "duration", "tgid", "tag", "system", "src",
-                                            "freq", "muted", "emergency")}
+                                            "freq", "muted", "emergency", "quality")}
             item["node_call_id"] = row["id"]
             p = self.path_of(row)
             if p is not None:

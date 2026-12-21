@@ -2883,4 +2883,10 @@ select.ed-chip { -webkit-appearance: none; appearance: none; }
 .node-cmd { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; padding: 8px 10px; margin: 8px 0 0;
   border-radius: 8px; background: var(--surface); border: 1px solid var(--border); user-select: all; }
 .node-uplink { margin: 6px 0 10px; }
-.call-node { color: var(--accent); font-weight: 600; }
+.call-node { font: inherit; color: var(--accent); font-weight: 600; background: none; border: 0; padding: 0; cursor: pointer; }
+.call-node[aria-expanded="true"] { text-decoration: underline; }
+.call-copies { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.call-copy { display: flex; align-items: center; gap: 8px; padding: 6px 10px 6px 6px; border: 1px solid var(--border);
+  border-radius: 10px; background: var(--surface2); font-size: 13px; line-height: 1.3; }
+.call-copy small { color: var(--text-dim); }
+.config-hint.error-text { color: var(--danger); }

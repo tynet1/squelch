@@ -50,6 +50,7 @@
   const el = {
     saveAudio: $('calls-save-audio'), usage: $('calls-usage'),
     keepDays: $('keep-days'), keepMb: $('keep-mb'), incDays: $('inc-keep-days'), keepStatus: $('keep-status'),
+    archiveRow: $('archive-row'), archiveDays: $('archive-days'), archiveNote: $('archive-note'),
     transcribe: $('calls-transcribe'), transcribeNote: $('calls-transcribe-note'),
   };
   let callSettings = null;
@@ -75,6 +76,15 @@
     pick(el.keepDays, s.keep_days, fmtDays(s.keep_days));
     pick(el.keepMb, s.keep_mb, fmtMb(s.keep_mb));
     pick(el.incDays, s.incidents_keep_days, s.incidents_keep_days ? fmtDays(s.incidents_keep_days) : 'Until I delete them');
+    // The archive folder (SQUELCH_ARCHIVE_DIR) is set on the server, if at all.
+    el.archiveRow.hidden = el.archiveNote.hidden = !s.archive_dir;
+    if (s.archive_dir) {
+      pick(el.archiveDays, s.archive_days, s.archive_days ? fmtDays(s.archive_days) : 'Never');
+      el.archiveNote.textContent = s.archive_error
+        ? `Archive: ${s.archive_error}. Nothing is moved or deleted until it's back.`
+        : `Archive folder: ${s.archive_dir}. Archived audio still plays and doesn't count toward the space limit.`;
+      el.archiveNote.classList.toggle('error-text', !!s.archive_error);
+    }
     const free = s.disk_free_mb != null ? ` ${fmtMb(s.disk_free_mb)} free on the disk.` : '';
     el.usage.textContent = s.enabled
       ? `Call audio uses ${fmtMb(s.audio_mb)} of ${fmtMb(s.keep_mb)}.${free}`
@@ -111,6 +121,20 @@
     v => `Keep at most ${fmtMb(v)} of call audio? The oldest audio past that is deleted now (the call list stays).`));
   el.incDays.addEventListener('change', () => saveKeep('incidents_keep_days', el.incDays,
     v => `Delete incidents older than ${fmtDays(v)} now? Saved incidents stay.`));
+
+  el.archiveDays.addEventListener('change', async () => {
+    el.keepStatus.className = 'rr-status';
+    el.keepStatus.textContent = 'Saving…';
+    try {
+      await api('PUT', '/api/calls/settings', { archive_days: Number(el.archiveDays.value) });
+      el.keepStatus.className = 'rr-status success';
+      el.keepStatus.textContent = 'Saved.';
+    } catch (e) {
+      el.keepStatus.className = 'rr-status error';
+      el.keepStatus.textContent = e.message;
+    }
+    loadCalls();
+  });
 
   el.saveAudio.addEventListener('change', async () => {
     try {
