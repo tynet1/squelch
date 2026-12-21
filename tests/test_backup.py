@@ -348,3 +348,52 @@ def test_failed_restore_keeps_in_memory_lists_in_step(client, tmp_path, monkeypa
     assert r.status_code == 400
     assert main.tg_lists.has("lockout", 42)
     assert json.loads((tmp_path / "lists.json").read_text())["lockout"][0]["tgid"] == 42
+
+
+def test_ntfy_token_stays_out_of_backups(tmp_path):
+    """Review round 5, 10."""
+    s = seeded(tmp_path)
+    s.set_setting("alerts_token", "tk_dummy_secret")
+    s.set_setting("alerts_url", "https://ntfy.sh/topic")
+    data = backup.export(s, files={})
+    assert "tk_dummy_secret" not in json.dumps(data)
+    assert {"key": "alerts_url", "value": "https://ntfy.sh/topic"} in data["tables"]["settings"]
+
+    # An older backup that still has a token doesn't overwrite this box's.
+    other = Store(tmp_path / "other.db")
+    other.set_setting("alerts_token", "tk_this_box")
+    old = json.loads(json.dumps(data))
+    old["tables"]["settings"].append({"key": "alerts_token", "value": "tk_from_backup"})
+    backup.restore(other, old, files={})
+    assert other.get_setting("alerts_token") == "tk_this_box"
+    assert other.get_setting("alerts_url") == "https://ntfy.sh/topic"
+    # And a box without one doesn't pick one up from it.
+    third = Store(tmp_path / "third.db")
+    backup.restore(third, old, files={})
+    assert third.get_setting("alerts_token") is None
+
+
+def test_failed_database_copy_is_retried_on_its_own(tmp_path, monkeypatch):
+    """Review round 5, 11: only the SQLite copy fails; the next hourly check
+    tries it again even though today's JSON backup exists."""
+    import asyncio
+    s = Store(tmp_path / "squelch.db")
+    d = tmp_path / "backups"
+    monkeypatch.setattr(backup, "default_files", lambda: files_in(tmp_path))
+    real = backup.snapshot_db
+    tries = []
+
+    def flaky(store, directory=None, keep=None):
+        tries.append(1)
+        if len(tries) == 1:
+            raise OSError("database is locked")
+        return real(store, directory, keep=2)
+    monkeypatch.setattr(backup, "snapshot_db", flaky)
+    asyncio.run(backup.daily_check(s, d))
+    assert len(backup.list_backups(d)) == 1 and backup.list_db_snapshots(d) == []
+    asyncio.run(backup.daily_check(s, d))
+    assert len(tries) == 2
+    assert len(backup.list_backups(d)) == 1          # JSON not redone
+    assert len(backup.list_db_snapshots(d)) == 1
+    asyncio.run(backup.daily_check(s, d))
+    assert len(tries) == 2                           # both fresh now

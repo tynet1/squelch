@@ -15,7 +15,8 @@ them, default 2). To bring one back: stop op25-web, copy it over squelch.db,
 start op25-web.
 
 Left out on purpose: rr_account.json (your RadioReference password; sign in
-again after a restore), the LAN secret, recordings, and trunk.tsv/op25.json
+again after a restore), the LAN secret, the ntfy access token (a restore
+keeps this box's), recordings, and trunk.tsv/op25.json
 (rebuilt from the database and sdr.json).
 
 The same file is used for Download, Restore, and the automatic daily copy
@@ -57,6 +58,13 @@ REQUIRED_TABLES = tuple(t for t in TABLES if t not in LATER_TABLES)
 # would send every call since then to Claude; the cap and switches are
 # whatever you set last.
 KEEP_SETTINGS = ("ai_", "transcribe")
+# Secrets saved from the UI. Left out of every backup file (a backup is
+# meant to be carried around), and a restore keeps this box's own.
+SECRET_SETTINGS = ("alerts_token",)
+
+
+def _kept_setting(key: str) -> bool:
+    return key.startswith(KEEP_SETTINGS) or key in SECRET_SETTINGS
 MAX_BYTES = 20 * 1024 * 1024
 
 BACKUP_DIR = DATA_DIR / "backups"
@@ -99,7 +107,8 @@ def export(store, files: Optional[dict[str, Path]] = None) -> dict:
     with store._lock:
         version = db.execute("PRAGMA user_version").fetchone()[0]
         tables = {t: [dict(r) for r in db.execute(f"SELECT * FROM {t}")] for t in TABLES}
-    tables["settings"] = [r for r in tables["settings"] if r["key"] != JOURNAL_KEY]
+    tables["settings"] = [r for r in tables["settings"]
+                          if r["key"] != JOURNAL_KEY and r["key"] not in SECRET_SETTINGS]
     out_files = {}
     for name, path in files.items():
         try:
@@ -202,7 +211,7 @@ def _restore_locked(store, data: dict, new_files: dict[Path, object]) -> dict:
             db.execute("BEGIN")
             try:
                 kept = [(r["key"], r["value"]) for r in db.execute("SELECT key, value FROM settings")
-                        if r["key"].startswith(KEEP_SETTINGS)]
+                        if _kept_setting(r["key"])]
                 tables = [t for t in TABLES if t not in LATER_TABLES or t in data["tables"]]
                 for t in reversed(tables):
                     db.execute(f"DELETE FROM {t}")
@@ -220,7 +229,10 @@ def _restore_locked(store, data: dict, new_files: dict[Path, object]) -> dict:
                         db.execute(f"INSERT INTO {t}({names}) VALUES({marks})", tuple(keep.values()))
                         n += 1
                     counts[t] = n
-                db.execute("DELETE FROM settings WHERE key LIKE 'ai\\_%' ESCAPE '\\' OR key='transcribe'")
+                # This box's own values win over whatever an (older) backup had.
+                db.executemany("DELETE FROM settings WHERE key=?",
+                               [(r[0],) for r in db.execute("SELECT key FROM settings").fetchall()
+                                if _kept_setting(r[0])])
                 db.executemany("INSERT INTO settings(key, value) VALUES(?, ?)", kept)
                 db.execute("INSERT INTO settings(key, value) VALUES(?, ?)", (JOURNAL_KEY, token))
                 for e in entries:
@@ -397,17 +409,41 @@ def snapshot_db(store, directory: Path = None, keep: int = None) -> Optional[Pat
     return path
 
 
+def db_snapshot_due(directory: Path = None, now: float = None) -> bool:
+    if DB_KEEP <= 0:
+        return False
+    snaps = list_db_snapshots(directory)
+    if not snaps:
+        return True
+    now = time.time() if now is None else now
+    try:
+        return now - snaps[0].stat().st_mtime >= NIGHTLY_EVERY
+    except OSError:
+        return True
+
+
+async def daily_check(store, directory: Path = None) -> None:
+    """One hourly check. The JSON backup and the database copy are judged and
+    retried separately: a JSON file written today must not put off a
+    database copy that failed."""
+    try:
+        if backup_due(directory):
+            path = await asyncio.to_thread(write_backup, store, directory)
+            log.info("backup: wrote %s", path)
+    except Exception as e:      # never take the server down over a backup
+        log.warning("backup: automatic copy failed: %s", e)
+    try:
+        if db_snapshot_due(directory):
+            snap = await asyncio.to_thread(snapshot_db, store, directory)
+            if snap:
+                log.info("backup: copied the database to %s", snap)
+    except Exception as e:
+        log.warning("backup: database copy failed: %s", e)
+
+
 async def daily_loop(store, check_every: float = 3600) -> None:
-    """Keep a copy no older than a day. Checked hourly rather than at a fixed
+    """Keep copies no older than a day. Checked hourly rather than at a fixed
     time, so a go box that is off at night still gets one."""
     while True:
-        try:
-            if backup_due():
-                path = await asyncio.to_thread(write_backup, store)
-                log.info("backup: wrote %s", path)
-                snap = await asyncio.to_thread(snapshot_db, store)
-                if snap:
-                    log.info("backup: copied the database to %s", snap)
-        except Exception as e:      # never take the server down over a backup
-            log.warning("backup: automatic copy failed: %s", e)
+        await daily_check(store)
         await asyncio.sleep(check_every)
