@@ -17,10 +17,16 @@ or the node's Settings page. The node ID and secret go in
 config/node.json (mode 0600), kept out of squelch.db so a database backup or
 restore never copies a node's identity to another box.
 
+Control channel: while Central can be reached, the node also keeps a
+WebSocket open to it (Uplink.control). It reports what's playing (so you
+can follow the node from Central's Monitor while your phone plays the
+node's own /stream) and runs Monitor's controls (hold, skip, lockout,
+scan, restart) that Central passes on. Calls never depend on it.
+
 Settings (squelch.env):
   SQUELCH_ROLE=node       turn this on
   SQUELCH_NODE_URL        this node's own address, e.g. https://car.tail1234.ts.net
-                          (shown on Central; live listening uses it later)
+                          (Central's Monitor plays this node's /stream from it)
 """
 
 from __future__ import annotations
@@ -34,7 +40,7 @@ import socket
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Awaitable, Callable, Optional
 from urllib.parse import urlsplit
 
 import httpx
@@ -50,6 +56,11 @@ BACKOFF_MAX = 300.0         # seconds, longest wait after failures
 TIMEOUT = 60.0
 NODE_KEY = "uplink_node_id"     # node ID the sync flags belong to
 VERSION = os.getenv("SQUELCH_VERSION", "")
+CONTROL_HEARTBEAT = 15.0    # seconds between state reports on the control channel
+CONTROL_MIN_GAP = 0.5       # seconds between reports when what's playing keeps changing
+CONTROL_BACKOFF_MAX = 60.0
+# Status fields whose change is worth telling Central about at once.
+LIVE_KEYS = ("tgid", "tgid_tag", "src_addr", "src_tag", "hold_tgid", "rx_sys", "freq", "emergency", "error")
 
 
 def node_url_from_env() -> str:
@@ -152,6 +163,13 @@ class Uplink:
         self.failures = 0
         self.refused = False                         # Central rejected our secret
         self.audio_unreadable = 0                    # calls whose audio file can't be read now
+        # Control channel (set by main.py): what to report, and how to run a command.
+        self.state_fn: Callable[[], dict] = lambda: {}
+        self.command_fn: Optional[Callable[[str, int], Awaitable[None]]] = None
+        self.control_online = False
+        self.control_error = ""
+        self._poke = asyncio.Event()
+        self._last_live: tuple = ()
 
     # ── state ──
     def protect_unsent(self) -> bool:
@@ -178,6 +196,7 @@ class Uplink:
             "last_sync": self.last_sync, "last_upload": self.last_upload,
             "online": bool(self.last_sync and not self.failures and not self.refused),
             "refused": self.refused, "last_error": self.last_error,
+            "control": self.control_online, "control_error": self.control_error,
         }
 
     def refresh_identity(self) -> None:
@@ -237,6 +256,149 @@ class Uplink:
                 await asyncio.wait_for(self._wake.wait(), wait)
             except asyncio.TimeoutError:
                 pass
+
+    # ── control channel ──
+    def status_changed(self, status: Optional[dict]) -> None:
+        """Every OP25 status poll: report to Central soon if what's playing
+        changed."""
+        key = tuple((status or {"error": True}).get(k) for k in LIVE_KEYS)
+        if key != self._last_live:
+            self._last_live = key
+            self._poke.set()
+
+    def _ws_url(self) -> str:
+        url = self.identity.data["central_url"]
+        return ("wss://" + url[8:] if url.startswith("https://") else "ws://" + url[7:]) + "/api/nodes/ws"
+
+    async def _connect(self):
+        from websockets.asyncio.client import connect
+        kw = dict(additional_headers=self.identity.headers(), open_timeout=15, max_size=1 << 20,
+                  ping_interval=20, ping_timeout=20)
+        try:
+            return await connect(self._ws_url(), proxy=None, **kw)
+        except TypeError:           # websockets before 15 has no proxy option (and no proxy support)
+            return await connect(self._ws_url(), **kw)
+
+    def _state(self) -> dict:
+        try:
+            st = self.state_fn() or {}
+        except Exception:
+            log.exception("control: state")
+            st = {}
+        return {"type": "state", "now": self.clock(), "backlog": self.backlog(), **st}
+
+    async def control(self) -> None:
+        """Keep the control channel open while paired. Never returns (until
+        cancelled) on a node; returns at once otherwise."""
+        if not self.enabled:
+            return
+        failures = 0
+        while True:
+            self.refresh_identity()
+            if not self.identity.paired or self.refused:
+                await asyncio.sleep(IDLE_WAIT)
+                continue
+            try:
+                ws = await self._connect()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self._control_failed(e)
+                failures += 1
+                await asyncio.sleep(min(CONTROL_BACKOFF_MAX, 2 * 2 ** min(failures, 5)))
+                continue
+            failures = 0
+            try:
+                await self._session(ws)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self._control_failed(e)
+            finally:
+                self.control_online = False
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+            await asyncio.sleep(2)
+
+    def _control_failed(self, e: Exception) -> None:
+        code = getattr(getattr(e, "response", None), "status_code", None) or getattr(getattr(e, "rcvd", None), "code", None)
+        if code in (4401, 4403, 401, 403):
+            self.refused = True
+            self.last_error = "Central refused this node. Pair it again."
+        self.control_online = False
+        self.control_error = _describe(e)
+        log.info("control channel: %s", self.control_error)
+
+    async def _session(self, ws) -> None:
+        d = self.identity.data
+        await ws.send(json.dumps({"type": "hello", "now": self.clock(), "version": VERSION,
+                                  "url": self.node_url, "name": d.get("name", ""), "proto": PROTO}))
+        self.control_online = True
+        self.control_error = ""
+        self._poke.set()
+        tasks: set[asyncio.Task] = set()
+
+        async def report():
+            last = 0.0
+            while True:
+                try:
+                    await asyncio.wait_for(self._poke.wait(), CONTROL_HEARTBEAT)
+                except asyncio.TimeoutError:
+                    pass
+                gap = CONTROL_MIN_GAP - (time.monotonic() - last)
+                if gap > 0:
+                    await asyncio.sleep(gap)
+                self._poke.clear()
+                await ws.send(json.dumps(self._state(), default=str))
+                last = time.monotonic()
+
+        async def listen():
+            async for raw in ws:
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict) or not msg.get("id"):
+                    continue
+                t = asyncio.create_task(self._answer(ws, msg))
+                tasks.add(t)
+                t.add_done_callback(tasks.discard)
+
+        both = [asyncio.create_task(report()), asyncio.create_task(listen())]
+        try:
+            done, _ = await asyncio.wait(both, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                t.result()          # raise what ended the session
+        finally:
+            for t in (*both, *tasks):
+                t.cancel()
+
+    async def _answer(self, ws, msg: dict) -> None:
+        reply = {"type": "result", "id": msg["id"], "ok": False}
+        try:
+            if msg.get("type") == "cmd":
+                if self.command_fn is None:
+                    raise RuntimeError("this node can't take commands")
+                await self.command_fn(str(msg.get("cmd")), int(msg.get("tgid") or 0))
+                reply["ok"] = True
+                self._poke.set()
+            elif msg.get("type") == "rekey":
+                secret = msg.get("secret")
+                if not isinstance(secret, str) or len(secret) < 20:
+                    raise ValueError("bad secret")
+                self.identity.save({**self.identity.data, "secret": secret})
+                reply["ok"] = True
+                log.info("control channel: Central gave this node a new secret")
+            else:
+                reply["error"] = "unknown message"
+        except Exception as e:
+            reply["error"] = str(e)[:200] or e.__class__.__name__
+        try:
+            await ws.send(json.dumps(reply))
+        except Exception:
+            pass
 
     def _url(self, path: str) -> str:
         return self.identity.data["central_url"] + path

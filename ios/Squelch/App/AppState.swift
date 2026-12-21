@@ -16,6 +16,16 @@ final class AppState {
     var notice: String?
     /// A control waiting on the server, so its button can show a spinner.
     private(set) var busy: Control?
+    /// Nodes paired with this server, and the one Monitor follows (nil: the
+    /// server's own radios).
+    private(set) var nodes: [NodeInfo] = []
+    private(set) var sourceID: String?
+    /// The server's own last status, kept while a node is followed.
+    @ObservationIgnored private var ownStatus: RadioStatus?
+    @ObservationIgnored private var ownOp25Down = false
+    @ObservationIgnored private static let sourceKey = "monitor.source"
+
+    var source: NodeInfo? { sourceID.flatMap { id in nodes.first { $0.id == id } } }
 
     let live = LivePlayer()
     let replay = CallPlayer()
@@ -65,6 +75,7 @@ final class AppState {
             feed.start(api)
             let gen = generation
             Task { await loadRecentCalls(api, generation: gen) }
+            Task { await loadNodes(api, generation: gen) }
             if wasListening { live.start() }
         }
     }
@@ -87,6 +98,43 @@ final class AppState {
         watchdog = nil
         notice = nil
         busy = nil
+        nodes = []
+        sourceID = nil
+        ownStatus = nil
+        ownOp25Down = false
+        live.streamOverride = nil
+    }
+
+    // MARK: Nodes
+
+    private func loadNodes(_ api: APIClient, generation gen: Int) async {
+        guard let res = try? await api.nodes(), gen == generation else { return }
+        nodes = res.role == "node" ? [] : res.nodes.filter { !$0.revoked }
+        let saved = UserDefaults.standard.string(forKey: Self.sourceKey)
+        if let saved, nodes.contains(where: { $0.id == saved && $0.streamURL != nil }) {
+            if sourceID != saved { pickSource(saved, remember: false) }
+        } else if sourceID != nil {
+            pickSource(nil, remember: false)
+        }
+    }
+
+    /// Follow a node on Monitor (nil: the server's own radios). Its audio
+    /// comes from the node directly; what's playing and the controls go
+    /// through the server.
+    func pickSource(_ id: String?, remember: Bool = true) {
+        let node = id.flatMap { id in nodes.first { $0.id == id && $0.streamURL != nil } }
+        sourceID = node?.id
+        if remember { UserDefaults.standard.set(node?.id, forKey: Self.sourceKey) }
+        live.streamOverride = node?.streamURL
+        if let node {
+            status = node.status
+            op25Down = node.status == nil
+        } else {
+            status = ownStatus
+            op25Down = ownOp25Down
+        }
+        refreshNowPlaying()
+        if live.isOn { live.start() }       // reconnect to the new source
     }
 
     /// Back in the foreground: reconnect the feed at once instead of waiting
@@ -110,15 +158,35 @@ final class AppState {
     private func handle(_ msg: FeedMessage) {
         switch msg {
         case .status(let s):
+            ownStatus = s
+            ownOp25Down = false
+            guard sourceID == nil else { return }
             op25Down = false
             if s != status {
                 status = s
                 refreshNowPlaying()
             }
         case .op25Unavailable:
+            ownStatus = nil
+            ownOp25Down = true
+            guard sourceID == nil else { return }
             op25Down = true
             status = nil
             refreshNowPlaying()
+        case .nodeStatus(let id, let online, let s):
+            guard let i = nodes.firstIndex(where: { $0.id == id }) else {
+                if let api { let gen = generation; Task { await loadNodes(api, generation: gen) } }
+                return
+            }
+            nodes[i].online = online
+            nodes[i].status = s
+            if sourceID == id {
+                op25Down = s == nil
+                if s != status {
+                    status = s
+                    refreshNowPlaying()
+                }
+            }
         case .call(let c):
             recentCalls.removeAll { $0.id == c.id }
             recentCalls.insert(c, at: 0)
@@ -139,15 +207,27 @@ final class AppState {
     // MARK: Controls
 
     func toggleHold() {
+        let id = sourceID
         if status?.isHolding == true {
-            run(.hold) { try await $0.releaseHold() }
+            run(.hold) { api in
+                if let id { try await api.nodeCommand(id, "scan") } else { try await api.releaseHold() }
+            }
         } else {
-            run(.hold) { try await $0.hold() }
+            run(.hold) { api in
+                if let id { try await api.nodeCommand(id, "hold") } else { try await api.hold() }
+            }
         }
     }
 
-    func skip() { run(.skip) { try await $0.skip() } }
-    func lockout() { run(.lockout) { try await $0.lockout() } }
+    func skip() {
+        let id = sourceID
+        run(.skip) { api in if let id { try await api.nodeCommand(id, "skip") } else { try await api.skip() } }
+    }
+
+    func lockout() {
+        let id = sourceID
+        run(.lockout) { api in if let id { try await api.nodeCommand(id, "lockout") } else { try await api.lockout() } }
+    }
 
     private func run(_ control: Control, _ op: @escaping (APIClient) async throws -> Void) {
         guard !demo, let api else { return }

@@ -155,6 +155,16 @@ struct APIClient {
 
     func status() async throws -> RadioStatus { try await get("/api/status") }
 
+    func nodes() async throws -> NodesResponse { try await get("/api/nodes") }
+
+    /// Monitor's controls for a node, passed on by Central over the node's
+    /// control channel: hold, skip, lockout or scan.
+    func nodeCommand(_ nodeID: String, _ cmd: String) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["cmd": cmd])
+        let id = nodeID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? nodeID
+        try await send(request("/api/nodes/\(id)/command", method: "POST", body: body))
+    }
+
     func hold() async throws { try await post("/api/hold") }
     func releaseHold() async throws { try await post("/api/scan") }
     func skip() async throws { try await post("/api/skip") }

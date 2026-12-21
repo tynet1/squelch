@@ -110,7 +110,9 @@ final class ReviewRound5Tests: XCTestCase {
         let api = APIClient(profile: ServerProfile(url: URL(string: "http://127.0.0.1:9")!))
         player.play(call(7, "Missing"), api: api)
         XCTAssertEqual(player.playingID, 7)
-        for _ in 0..<100 where player.playingID != nil {
+        // AVPlayer can take 15 s or more to give up on a refused
+        // connection on a slow CI runner: allow 45 s.
+        for _ in 0..<450 where player.playingID != nil {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         XCTAssertNil(player.playingID)

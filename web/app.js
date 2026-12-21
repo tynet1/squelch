@@ -20,6 +20,8 @@ const recentCalls = [];
 let currentCall = null;
 let clipNow = null;      // DMR call (SDRTrunk) playing in Monitor between P25 calls
 let lastStatus = null;   // last OP25 status, to redraw when a clip starts/ends
+let source = null;          // Monitor follows this node ({ id, name, url }), or null: this box
+let sourceNodes = [];
 let isPlaying = false;
 let wsReconnectTimer = null;
 let ws = null;
@@ -222,8 +224,9 @@ function connectWS() {
       }
       if (status.type === 'clip') {
         // A DMR call from SDRTrunk is playing in the stream (or just ended).
-        clipNow = status.playing ? status : null;
-        if (lastStatus) updateStatus(lastStatus);
+        // (This box's DMR, so not while Monitor follows a node.)
+        clipNow = status.playing && !source ? status : null;
+        if (lastStatus && !source) updateStatus(lastStatus);
         return;
       }
       if (status.type === 'transcript') {
@@ -234,8 +237,14 @@ function connectWS() {
         window.onSummaries?.(status);
         return;
       }
+      if (status.type === 'node_status') {
+        onNodeStatus(status);
+        return;
+      }
       if (status.type === 'lists') {
         applyLists(status);
+      } else if (source) {
+        // Monitor follows a node: this box's own status isn't shown.
       } else if (status.error) {
         setConnectionState('error');
         renderSignal(null);
@@ -541,7 +550,8 @@ function applyCurrentMute() {}
 
 function updateMuteBtn(tgid, tag, muted) {
   const btn = $('mute-tg-btn');
-  btn.style.display = '';
+  // Muting feeds silence into this box's stream; a node's stream is its own.
+  btn.style.display = source ? 'none' : '';
   btn.classList.toggle('muted', muted);
   btn.title = muted ? 'Unmute this talkgroup' : 'Mute this talkgroup';
   $('icon-speaker').style.display = muted ? 'none' : '';
@@ -707,8 +717,9 @@ function connectAudio() {
   if (!wantAudio) return;
   audioStatus.textContent = audioAttempt ? 'Reconnecting…' : 'Connecting…';
   audioLastProgress = Date.now();
-  // Cache-buster so Safari never reuses a dead connection.
-  audioPlayer.src = `/stream?t=${Date.now()}`;
+  // Cache-buster so Safari never reuses a dead connection. A node's audio
+  // comes straight from the node, not through this box.
+  audioPlayer.src = `${source ? source.url : ''}/stream?t=${Date.now()}`;
   audioPlayer.load();
   const p = audioPlayer.play();
   if (p !== undefined) {
@@ -832,7 +843,24 @@ $('btn-lockout').addEventListener('click', () => {
 });
 $('btn-scan').addEventListener('click', () => apiPost('/api/scan'));
 
+// While listening to a node, Monitor's controls go to it (through Central's
+// control channel to the node).
+const NODE_CMDS = { '/api/hold': ['hold', 0], '/api/skip': ['skip', 0], '/api/lockout': ['lockout', 0],
+                    '/api/scan': ['scan', 0] };
+
 async function apiPost(url) {
+  if (source) {
+    const held = url.match(/^\/api\/hold\/(\d+)$/);
+    const cmd = held ? ['hold', Number(held[1])] : NODE_CMDS[url];
+    if (cmd) {
+      try {
+        return await api('POST', `/api/nodes/${source.id}/command`, { cmd: cmd[0], tgid: cmd[1] });
+      } catch (e) {
+        sourceNote(e.message, true);
+        return null;
+      }
+    }
+  }
   try {
     const r = await fetch(url, { method: 'POST' });
     return r.ok ? r.json() : null;
@@ -1716,3 +1744,84 @@ function updateTgActiveState(tgid) {
 // ── Boot ──────────────────────────────────────────────────────────────────────
 connectWS();
 loadUnits();
+
+
+// ── Listening to a node ───────────────────────────────────────────────────────
+// Central (any Squelch with nodes paired) can follow one of its nodes on
+// Monitor: the audio plays straight from the node's own /stream (your phone
+// needs to reach the node over Tailscale), what's playing and the controls
+// come through Central's control channel to the node. Calls, transcripts and
+// incidents stay on Central either way.
+const SOURCE_KEY = 'squelch.monitor.source';
+
+function sourceNote(text, isError) {
+  const el = $('source-note');
+  el.textContent = text || '';
+  el.classList.toggle('error-text', !!isError);
+}
+
+async function loadSources() {
+  let res;
+  try { res = await api('GET', '/api/nodes'); } catch (_) { return; }
+  sourceNodes = (res.nodes || []).filter(n => !n.revoked);
+  const row = $('source-row');
+  row.hidden = res.role === 'node' || !sourceNodes.length;
+  if (row.hidden) { if (source) pickSource(''); return; }
+  const pick = $('source-pick');
+  pick.innerHTML = '<option value="">This box</option>' + sourceNodes.map(n =>
+    `<option value="${escapeHtml(n.id)}"${n.url ? '' : ' disabled'}>${escapeHtml(n.name)}${
+      !n.url ? ' (no address)' : n.online ? '' : ' (offline)'}</option>`).join('');
+  const want = source ? source.id : (localStorage.getItem(SOURCE_KEY) || '');
+  const n = sourceNodes.find(x => x.id === want && x.url);
+  pick.value = n ? n.id : '';
+  if ((n ? n.id : '') !== (source ? source.id : '')) pickSource(pick.value, true);
+  else if (source) showNodeLive(n);
+}
+
+function pickSource(id, quiet) {
+  const n = sourceNodes.find(x => x.id === id && x.url) || null;
+  source = n ? { id: n.id, name: n.name, url: n.url.replace(/\/+$/, '') } : null;
+  if (!quiet) localStorage.setItem(SOURCE_KEY, source ? source.id : '');
+  $('source-pick').value = source ? source.id : '';
+  currentCall = null;
+  clipNow = null;
+  updateStatus({});
+  if (source) {
+    showNodeLive(n);
+  } else {
+    sourceNote('');
+    fetch('/api/status').then(r => r.ok ? r.json() : null).then(s => {
+      if (s && !source && !s.error) updateStatus(s);
+    }).catch(() => {});
+  }
+  if (wantAudio) { audioAttempt = 0; connectAudio(); }
+}
+
+function showNodeLive(n) {
+  if (!n) return;
+  if (!n.online || !n.live) {
+    sourceNote(`${n.name} isn't connected to this box right now. Audio still plays if your device can reach it.`, true);
+    setConnectionState('error');
+    return;
+  }
+  sourceNote(`Audio from ${n.name} directly`);
+  const st = n.live.status;
+  if (st && !st.error) { setConnectionState('live'); updateStatus(st); }
+  else { setConnectionState('error'); renderSignal(null); }
+}
+
+function onNodeStatus(msg) {
+  const n = sourceNodes.find(x => x.id === msg.node);
+  if (!n) { loadSources(); return; }      // a node that just paired
+  const wasOnline = n.online;
+  n.online = msg.online;
+  n.live = msg.live;
+  if (wasOnline !== msg.online) {
+    const opt = $('source-pick').querySelector(`option[value="${CSS.escape(n.id)}"]`);
+    if (opt && n.url) opt.textContent = n.name + (n.online ? '' : ' (offline)');
+  }
+  if (source && source.id === msg.node) showNodeLive(n);
+}
+
+$('source-pick').addEventListener('change', e => pickSource(e.target.value));
+loadSources();

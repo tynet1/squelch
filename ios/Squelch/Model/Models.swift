@@ -166,9 +166,59 @@ struct WatchdogState: Decodable, Equatable {
 }
 
 /// One message from /ws, routed by its "type" (status messages have none).
+/// A remote node paired with this server (Central), from /api/nodes.
+/// Monitor can follow one: its audio plays from the node's own address.
+struct NodeInfo: Decodable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var url: String = ""
+    var online: Bool = false
+    var revoked: Bool = false
+    /// What the node reported last over its control channel (nil: not connected).
+    var status: RadioStatus?
+
+    enum CodingKeys: String, CodingKey { case id, name, url, online, revoked, live }
+    enum LiveKeys: String, CodingKey { case status }
+
+    init(id: String, name: String, url: String = "", online: Bool = false, status: RadioStatus? = nil) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.online = online
+        self.status = status
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.lenientString(.id)
+        name = c.lenientString(.name)
+        url = c.lenientString(.url)
+        online = c.lenientBool(.online)
+        revoked = c.lenientBool(.revoked)
+        if let live = try? c.nestedContainer(keyedBy: LiveKeys.self, forKey: .live) {
+            status = try? live.decodeIfPresent(RadioStatus.self, forKey: .status)
+        }
+    }
+
+    /// The node's live audio, or nil if it has no usable address.
+    var streamURL: URL? {
+        var s = url.trimmingCharacters(in: .whitespaces)
+        while s.hasSuffix("/") { s.removeLast() }
+        guard s.hasPrefix("http://") || s.hasPrefix("https://"), let u = URL(string: s + "/stream") else { return nil }
+        return u
+    }
+}
+
+struct NodesResponse: Decodable {
+    var role: String = "standalone"
+    var nodes: [NodeInfo] = []
+}
+
 enum FeedMessage: Equatable {
     case status(RadioStatus)
     case op25Unavailable
+    /// A node's control channel opened, closed or reported what's playing.
+    case nodeStatus(id: String, online: Bool, status: RadioStatus?)
     case call(Call)
     case transcript(callID: Int, text: String?)
     case watchdog(WatchdogState)
@@ -188,6 +238,14 @@ enum FeedMessage: Equatable {
             return .transcript(callID: id, text: obj["text"] as? String)
         case "watchdog":
             return (try? dec.decode(WatchdogState.self, from: data)).map(FeedMessage.watchdog)
+        case "node_status":
+            guard let id = obj["node"] as? String else { return nil }
+            var status: RadioStatus?
+            if let live = obj["live"] as? [String: Any], let st = live["status"] as? [String: Any],
+               st["error"] == nil, let raw = try? JSONSerialization.data(withJSONObject: st) {
+                status = try? dec.decode(RadioStatus.self, from: raw)
+            }
+            return .nodeStatus(id: id, online: obj["online"] as? Bool ?? false, status: status)
         case let t?:
             return .other(t)
         }
