@@ -27,6 +27,7 @@
   let playingId = null;
   let playQueue = [];           // calls to carry on with when one ends, in order
   let searchTimer = null;
+  let copiesOpen = null;        // { id, copies } for the open "heard by" panel
   let related = null;           // { id, scope, calls, error } for the open "related" panel
   let saidMode = false;         // the search box searches transcripts
   const openTexts = new Set();  // calls whose transcript is shown in full
@@ -187,8 +188,10 @@
     const bits = [c.tgid ? `TG ${c.tgid}` : '', byTime() ? fmtDur(c.duration) : '', c.muted ? 'muted' : '']
       .filter(Boolean).join(' · ');
     const sos = c.emergency ? '<span class="call-emergency">EMERGENCY</span> · ' : '';
-    const from = c.node_id && c.node_id !== 'local'
-      ? `<span class="call-node" title="Heard by a remote node">${esc(window.nodeNames?.get(c.node_id) || 'Node')}</span> · ` : '';
+    // Which boxes heard it: this one, a node, or several (one row per call).
+    const by = [c.node_id || 'local', ...(c.also_by ? String(c.also_by).split(',') : [])];
+    const from = by.length > 1 || by[0] !== 'local'
+      ? `<button class="call-node" data-act="copies" aria-expanded="${copiesOpen?.id === c.id}" title="${by.length > 1 ? 'Heard by more than one box: compare the copies' : 'Heard by a remote node'}">${esc(by.map(nodeLabel).join(' + '))}</button> · ` : '';
     const unitBtn = c.src ? ` · <button class="call-unit" data-act="unit" title="Name this unit">${esc(unit)}</button>` : '';
     // Sorted by length: the length leads, and each row carries its own date.
     const time = byTime()
@@ -211,7 +214,24 @@
       ${incChips(c)}
       ${textHtml(c)}
       ${open ? relatedHtml() : ''}
+      ${copiesOpen?.id === c.id ? copiesHtml(c) : ''}
     </li>`;
+  }
+
+  function nodeLabel(id) {
+    return id === 'local' ? 'This box' : (window.nodeNames?.get(id) || 'Node');
+  }
+
+  function copiesHtml(c) {
+    const list = copiesOpen.copies || [];
+    if (!list.length) return '<span class="call-copies"><span class="config-hint">Loading copies…</span></span>';
+    return `<span class="call-copies">${list.map((k, i) => `
+      <span class="call-copy" data-cid="${k.id}">
+        ${k.file ? `<button class="tg-action-btn call-play ${playingId === k.id ? 'active' : ''}" data-act="copy-play" aria-label="Play this copy">${playingId === k.id ? '❚❚' : '▶'}</button>`
+          : '<span class="tg-action-btn call-noaudio" title="Audio no longer kept">–</span>'}
+        <span><b>${esc(nodeLabel(k.node_id))}</b>${i === 0 ? ' · shown' : ''}<br>
+          <small>${k.quality != null ? `decode ${Math.round(k.quality)}%` : 'decode not measured'} · ${fmtDur(k.duration)}</small></span>
+      </span>`).join('')}</span>`;
   }
 
   // ── Incidents (Claude) ──
@@ -364,7 +384,30 @@
 
   // A call was just logged (WebSocket, from app.js).
   window.onCallLogged = c => {
-    if (!el.page.classList.contains('active') || filtersActive() || sort !== 'newest') return;
+    if (!el.page.classList.contains('active')) return;
+    if (c.dup_of) {
+      // Another box's copy of a call already in the list: just note who heard it.
+      const main = calls.find(x => x.id === c.dup_of);
+      if (main) {
+        main.also_by = [main.also_by, c.node_id].filter(Boolean).join(',');
+        render();
+      }
+      return;
+    }
+    if (c.replaced?.length) {
+      // A better copy takes the place of one already in the list.
+      const i = calls.findIndex(x => c.replaced.includes(x.id));
+      if (i >= 0) {
+        const old = calls[i];
+        calls[i] = { ...old, ...c, transcript: old.transcript, transcript_status: old.transcript_status,
+                     summary: old.summary, incidents: old.incidents, keep: old.keep || c.keep };
+        calls = calls.filter((x, j) => j === i || !c.replaced.includes(x.id));
+        if (copiesOpen && c.replaced.includes(copiesOpen.id)) copiesOpen = null;
+        render();
+        return;
+      }
+    }
+    if (filtersActive() || sort !== 'newest') return;
     if (!systemMatches(c)) return;
     if (calls.some(x => x.id === c.id)) return;
     calls.unshift(c);
@@ -480,6 +523,23 @@
     const stopQuick = () => { if (quickReplay) { quickReplay.resumeLive = false; finishQuickReplay(); } };
     if (act === 'play') { stopQuick(); return play(c, listQueue(c)); }
     if (act === 'related') return openRelated(c.id);
+    if (act === 'copies') {
+      if (copiesOpen?.id === c.id) { copiesOpen = null; return render(); }
+      copiesOpen = { id: c.id, copies: [] };
+      render();
+      try {
+        const r = await fetch(`/api/calls/${c.id}/copies`);
+        const d = await r.json();
+        if (copiesOpen?.id === c.id) { copiesOpen.copies = d.copies || []; render(); }
+      } catch (_) { copiesOpen = null; render(); }
+      return;
+    }
+    if (act === 'copy-play') {
+      const k = copiesOpen?.copies.find(x => x.id === Number(btn.closest('[data-cid]').dataset.cid));
+      if (!k) return;
+      stopQuick();
+      return play({ ...c, ...k, tag: c.tag, tgid: c.tgid });
+    }
     if (act === 'incident') return window.openIncident?.(Number(btn.dataset.inc));
     if (act === 'text') {
       if (openTexts.has(c.id)) openTexts.delete(c.id); else openTexts.add(c.id);
