@@ -200,3 +200,151 @@ def test_database_snapshot(tmp_path):
         p = backup.snapshot_db(s, tmp_path / "b", keep=2)
     assert len(backup.list_db_snapshots(tmp_path / "b")) <= 2
     assert sqlite3.connect(p).execute("SELECT id FROM calls").fetchall() == [(cid,)]
+
+
+# ── 01: an incomplete file must not clear the setup ─────────────────────────
+
+def test_backup_missing_a_required_table_is_refused(tmp_path):
+    s = seeded(tmp_path)
+    data = backup.export(s, files={})
+    for broken in ({}, {k: v for k, v in data["tables"].items() if k != "systems"}):
+        with pytest.raises(backup.BackupError, match="incomplete"):
+            backup.restore(s, dict(data, tables=broken), files={})
+        assert [x["name"] for x in s.list_systems()] == ["County P25"]
+        assert len(s.list_talkgroups(s.list_systems()[0]["id"])) == 1
+
+
+def test_explicitly_empty_backup_still_clears(tmp_path):
+    s = seeded(tmp_path)
+    empty = backup.export(Store(tmp_path / "empty.db"), files={})
+    assert all(t in empty["tables"] for t in backup.REQUIRED_TABLES)
+    backup.restore(s, empty, files={})
+    assert s.list_systems() == []
+
+
+def test_later_tables_are_optional(tmp_path):
+    s = seeded(tmp_path)
+    s._db.execute("INSERT INTO units(rid, tag, updated) VALUES(1234, 'Engine 1', 0)")
+    s._db.commit()
+    data = backup.export(s, files={})
+    for t in backup.LATER_TABLES:
+        data["tables"].pop(t)
+    backup.restore(s, data, files={})
+    assert s._db.execute("SELECT COUNT(*) FROM units").fetchone()[0] == 1
+
+
+# ── 02: database and files change together, or not at all ──────────────────
+
+def _state(s, d):
+    names = [x["name"] for x in s.list_systems()]
+    return names, {n: (d / n).read_text() if (d / n).exists() else None for n in files_in(d)}
+
+
+def _bravo_and_alpha(tmp_path):
+    """Live setup "Bravo" in tmp_path/live, and a backup of "Alpha"."""
+    a, live = tmp_path / "alpha", tmp_path / "live"
+    a.mkdir(); live.mkdir()
+    alpha = json.loads(json.dumps(backup.export(seeded(a), files_in(a))))
+    s = Store(live / "squelch.db")
+    s.save_manual_system("Bravo", [770.0], "", "", "")
+    (live / "lists.json").write_text(json.dumps({"mute": [], "lockout": [{"tgid": 9, "tag": "b"}]}))
+    (live / "sdr.json").write_text(json.dumps({"mode": "dual"}))
+    # analog.json deliberately absent: a failed restore must not leave one
+    return s, live, alpha
+
+
+@pytest.mark.parametrize("fail_at", ["lists.json", "analog.json", "sdr.json"])
+def test_failed_file_swap_leaves_everything_as_it_was(tmp_path, monkeypatch, fail_at):
+    s, live, alpha = _bravo_and_alpha(tmp_path)
+    before = _state(s, live)
+    real = os.replace
+
+    def flaky(src, dst):
+        if str(dst).endswith("/" + fail_at):
+            raise OSError("lists directory is blocked")
+        return real(src, dst)
+    monkeypatch.setattr(backup.os, "replace", flaky)
+    with pytest.raises(backup.BackupError):
+        backup.restore(s, alpha, files_in(live))
+    assert _state(s, live) == before
+    assert s.get_setting(backup.JOURNAL_KEY) is None
+    assert not (live / backup.JOURNAL_NAME).exists()
+    assert not list(live.glob("*.restore.*"))
+
+
+def test_failed_commit_puts_files_back(tmp_path, monkeypatch):
+    s, live, alpha = _bravo_and_alpha(tmp_path)
+    before = _state(s, live)
+    real_execute = s._db.execute
+
+    class Conn:
+        def __getattr__(self, name):
+            return getattr(real_conn, name)
+
+        def execute(self, sql, *a):
+            if sql == "COMMIT":
+                raise OSError("disk I/O error")
+            return real_execute(sql, *a)
+    real_conn = s._db
+    monkeypatch.setattr(s, "_db", Conn())
+    with pytest.raises(backup.BackupError):
+        backup.restore(s, alpha, files_in(live))
+    monkeypatch.undo()
+    assert _state(s, live) == before
+
+
+def test_crash_before_commit_is_rolled_back_at_start(tmp_path):
+    s, live, alpha = _bravo_and_alpha(tmp_path)
+    before = _state(s, live)
+    # What a crash halfway through the file swaps leaves behind.
+    orig = live / "lists.json.restore.orig"
+    orig.write_text((live / "lists.json").read_text())
+    (live / "lists.json").write_text(json.dumps({"mute": [{"tgid": 1, "tag": "new"}]}))
+    (live / "analog.json").write_text("{}")
+    (live / backup.JOURNAL_NAME).write_text(json.dumps({"token": "t1", "files": [
+        {"path": str(live / "lists.json"), "tmp": str(live / "lists.json.restore.tmp"), "orig": str(orig)},
+        {"path": str(live / "analog.json"), "tmp": str(live / "analog.json.restore.tmp"), "orig": None},
+    ]}))
+    assert backup.recover_restore(Store(live / "squelch.db")) == "rolled back"
+    assert _state(s, live) == before
+    assert not (live / backup.JOURNAL_NAME).exists() and not orig.exists()
+
+
+def test_crash_after_commit_keeps_the_restore(tmp_path, monkeypatch):
+    s, live, alpha = _bravo_and_alpha(tmp_path)
+
+    def crash(*a):
+        raise KeyboardInterrupt      # the process dies before it tidies up
+    monkeypatch.setattr(backup, "_discard", crash)
+    with pytest.raises(KeyboardInterrupt):
+        backup.restore(s, alpha, files_in(live))
+    monkeypatch.undo()
+    assert (live / backup.JOURNAL_NAME).exists()
+    fresh = Store(live / "squelch.db")
+    assert backup.recover_restore(fresh) == "kept"
+    names, files = _state(fresh, live)
+    assert names == ["County P25"]
+    assert json.loads(files["lists.json"])["mute"][0]["tgid"] == 5
+    assert json.loads(files["sdr.json"])["mode"] == "single"
+    assert fresh.get_setting(backup.JOURNAL_KEY) is None
+    assert not (live / backup.JOURNAL_NAME).exists()
+
+
+def test_failed_restore_keeps_in_memory_lists_in_step(client, tmp_path, monkeypatch):
+    main = client.main
+    main.tg_lists.add("lockout", 42, "Keep me")
+    saved = client.get("/api/backup").json()
+    saved["files"]["lists.json"] = {"mute": [], "lockout": []}
+    real = os.replace
+
+    def flaky(src, dst):
+        if str(dst).endswith("sdr.json") or str(dst).endswith("analog.json"):
+            raise OSError("blocked")
+        return real(src, dst)
+    saved["files"].setdefault("sdr.json", {"mode": "single"})
+    monkeypatch.setattr(backup.os, "replace", flaky)
+    r = client.post("/api/backup/restore", content=json.dumps(saved),
+                    headers={"Content-Type": "application/json"})
+    assert r.status_code == 400
+    assert main.tg_lists.has("lockout", 42)
+    assert json.loads((tmp_path / "lists.json").read_text())["lockout"][0]["tgid"] == 42

@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from .paths import ANALOG_MARKER, LEARN_MARKER, RADIOS_MARKER, SDR_JSON
+from .paths import ANALOG_MARKER, HANDBACK_MARKER, LEARN_MARKER, RADIOS_MARKER, SDR_JSON
 
 RTL_VENDOR   = "0bda"
 RTL_PRODUCTS = ("2832", "2838", "2840")
@@ -346,6 +346,10 @@ class WatchdogConfig:
     learn_marker:   Path  = LEARN_MARKER
     # Present while the radios are released (radios.py): OP25 is meant to be off.
     radios_marker:  Path  = RADIOS_MARKER
+    # Present when analog/learn gave the dongles back but OP25 didn't start.
+    handback_marker: Path = HANDBACK_MARKER
+    # Seconds between the watchdog's own tries to start it after that.
+    handback_delays: tuple = (0, 30, 60, 120, 300)
 
 
 @dataclass
@@ -389,6 +393,8 @@ class Watchdog:
         self.last_activity_at: Optional[float] = None
         self.history: list[dict] = []      # recent recovery events
         self.fallback_tried = False        # learned control channels tried this outage
+        self.handback_tries = 0            # starts tried after a failed hand-back
+        self.handback_next = 0.0
         self._lock = asyncio.Lock()
 
     # ── public ────────────────────────────────────────────────────────────────
@@ -490,9 +496,15 @@ class Watchdog:
             # another program. Not a manual stop, and nothing to recover.
             if await self.a.start_skipped():
                 await self._set(PAUSED, GATED_DETAIL)
+            elif self.cfg.handback_marker.exists():
+                # Analog or learn mode couldn't start it again: not a manual stop.
+                await self._start_after_handback(now)
             else:
                 await self._set(STOPPED, "")
             return
+        if svc == "active" and (self.handback_tries or self.cfg.handback_marker.exists()):
+            self.handback_tries = 0
+            self.cfg.handback_marker.unlink(missing_ok=True)
 
         # 3. Decode progress
         status = await self.a.fetch_status()
@@ -540,6 +552,29 @@ class Watchdog:
 
         await self._recover(f"no decode for {int(stalled_for)}s"
                             + ("" if svc == "active" else f", op25 {svc}"))
+
+    async def _start_after_handback(self, now: float) -> None:
+        delays = self.cfg.handback_delays
+        if self.handback_tries >= len(delays):
+            await self._set(STOPPED, "OP25 didn't start again after analog listening or learn mode "
+                                     f"(tried {self.handback_tries} times). Check its log "
+                                     "(journalctl -u op25 -n 50), then start it from the Status tab.")
+            return
+        if self.handback_tries and now < self.handback_next:
+            return
+        self.handback_tries += 1
+        if self.handback_tries < len(delays):
+            self.handback_next = now + delays[self.handback_tries]
+        ok, out = await self.a.start()
+        self._log("start", "after hand-back" + ("" if ok else f"; failed: {out}"))
+        if ok:
+            self.cfg.handback_marker.unlink(missing_ok=True)
+            self.handback_tries = 0
+            self._after_action()
+            await self._set(RECOVERING, "Started OP25 again. Waiting for decode.")
+        else:
+            await self._set(RECOVERING, "OP25 didn't start again after analog listening or learn mode. "
+                                        f"Trying again ({self.handback_tries} of {len(delays)}).")
 
     async def _recover(self, reason: str):
         check = self._check_dongles()

@@ -41,3 +41,6 @@ LEARN_MARKER   = CONFIG_DIR / ".learn_active"
 # Present while the radios are released (Status → Radios): OP25 and SDRTrunk
 # stay stopped, even across a reboot, so the dongles are free for other use.
 RADIOS_MARKER  = CONFIG_DIR / ".radios_released"
+# Present when analog listening or learn mode gave the dongles back but OP25
+# would not start again: not a manual stop, so the watchdog keeps trying.
+HANDBACK_MARKER = CONFIG_DIR / ".op25_handback_failed"

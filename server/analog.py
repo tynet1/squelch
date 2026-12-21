@@ -369,10 +369,14 @@ class AnalogTuner:
 
     async def _restore_op25(self) -> None:
         if self.op25_paused:
+            from . import handback
             from .paths import RADIOS_MARKER
-            if not RADIOS_MARKER.exists():      # released meanwhile: OP25 stays off
-                await _systemctl("start")
-            PAUSE_MARKER.unlink(missing_ok=True)   # only once OP25 is back up
+            # Released meanwhile: OP25 stays off. Otherwise the pause is over
+            # either way: the handback marker tells the watchdog OP25 is down
+            # by accident and should come back.
+            if not RADIOS_MARKER.exists() and not await handback.start_op25(_systemctl, "analog"):
+                self.error = handback.FAILED_MESSAGE
+            PAUSE_MARKER.unlink(missing_ok=True)
             self.op25_paused = False
 
     async def _teardown(self) -> None:
@@ -494,7 +498,8 @@ async def recover_after_crash() -> None:
     """If the web server died while analog had borrowed OP25's dongle, the
     marker is still there and OP25 is still stopped. Hand it back."""
     if PAUSE_MARKER.exists():
-        await _systemctl("start")
+        from . import handback
+        await handback.start_op25(_systemctl, "analog (after a restart)")
         PAUSE_MARKER.unlink(missing_ok=True)
 
 
