@@ -227,7 +227,8 @@ class Transcriber:
     def _next(self) -> Optional[dict]:
         while self._queue:
             call = self.store.get_call(self._queue.pop())
-            if call and call.get("file") and self.store.get_transcript(call["id"]) is None:
+            if (call and call.get("file") and not call.get("dup_of")
+                    and self.store.get_transcript(call["id"]) is None):
                 return call
         rows = self.store.calls_to_transcribe(limit=1)
         return rows[0] if rows else None

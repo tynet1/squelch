@@ -112,20 +112,43 @@ def _call_info(since: float) -> Optional[dict]:
         return None
     return {"tgid": tgid, "tag": s.get("tgid_tag") or "", "system": s.get("rx_sys") or "",
             "src": s.get("src_addr") or None, "freq": s.get("du_freq") or None,
-            "emergency": bool(s.get("emergency"))}
+            "emergency": bool(s.get("emergency")), "quality": _call_quality()}
+
+
+def _call_quality() -> Optional[float]:
+    """Decode quality (0-100) right now, for picking the better copy of a
+    call heard by two boxes. None with no reading."""
+    r = signal_meter.current
+    if r.get("level") == "none" or r.get("offline"):
+        return None
+    return r.get("pct")
 
 
 async def _call_logged(row: dict) -> None:
-    transcriber.on_call(row)
     uplink.wake()
-    await _broadcast(json.dumps({"type": "call", **row}))
+    await _announce_call(row)
 
 
 async def _node_call_stored(row: dict) -> None:
     """A call uploaded by a remote node (nodes.py): transcribe it and show it
     in the Calls tab like one heard here."""
-    transcriber.on_call(row)
-    await _broadcast(json.dumps({"type": "call", **row}))
+    await _announce_call(row)
+
+
+async def _announce_call(row: dict) -> None:
+    """A new call is in the log: transcribe it, and tell the Calls tab. If
+    another box already had it, the tab gets which call it's a copy of
+    (dup_of), or which copies it replaced in the list (replaced)."""
+    fresh = await asyncio.to_thread(store.get_call, row["id"])
+    if fresh is None:
+        return
+    msg = {**row, "dup_of": fresh.get("dup_of")}
+    if not fresh.get("dup_of"):
+        copies = await asyncio.to_thread(store.call_copies, row["id"])
+        msg["replaced"] = [c["id"] for c in copies if c["id"] != row["id"]]
+        msg["also_by"] = ",".join(c["node_id"] for c in copies if c["id"] != row["id"]) or None
+        transcriber.on_call(row)
+    await _broadcast(json.dumps({"type": "call", **msg}))
 
 
 # Call log: every call, with its audio, cut from the shared stream (calls.py)
@@ -2033,6 +2056,7 @@ class CallSettings(BaseModel):
     keep_days: Optional[float] = None           # 0 = no age limit
     keep_mb: Optional[float] = None
     incidents_keep_days: Optional[float] = None  # 0 = keep until deleted
+    archive_days: Optional[float] = None         # 0 = archive off
 
 
 @app.put("/api/calls/settings")
@@ -2041,7 +2065,8 @@ async def calls_settings_update(body: CallSettings):
     A shorter limit takes effect at once: older calls go now."""
     for name, val, lo, hi in (("keep_days", body.keep_days, 0, 3650),
                               ("keep_mb", body.keep_mb, 100, 1_000_000),
-                              ("incidents_keep_days", body.incidents_keep_days, 0, 3650)):
+                              ("incidents_keep_days", body.incidents_keep_days, 0, 3650),
+                              ("archive_days", body.archive_days, 0, 3650)):
         if val is not None and not lo <= val <= hi:
             raise HTTPException(400, f"{name} must be between {lo} and {hi}")
     if body.keep_days is not None and 0 < body.keep_days < 1:
@@ -2055,6 +2080,8 @@ async def calls_settings_update(body: CallSettings):
         call_log.keep_bytes = int(body.keep_mb * 1024 * 1024); pruned = True
     if body.incidents_keep_days is not None:
         call_log.incidents_keep_days = body.incidents_keep_days; pruned = True
+    if body.archive_days is not None:
+        call_log.archive_days = body.archive_days; pruned = True
     if pruned:
         await asyncio.to_thread(call_log.prune)
     return await asyncio.to_thread(call_log.status)
@@ -2328,6 +2355,16 @@ def _call_or_404(call_id: int) -> dict:
     if not call:
         raise HTTPException(404, "Call not found")
     return call
+
+
+@app.get("/api/calls/{call_id}/copies")
+def call_copies(call_id: int):
+    """Every box's copy of a call, the one shown in the list first."""
+    copies = store.call_copies(call_id)
+    if not copies:
+        raise HTTPException(404, "No such call")
+    return {"copies": [{k: c.get(k) for k in ("id", "node_id", "quality", "duration", "started", "file",
+                                               "size", "dup_of")} for c in copies]}
 
 
 @app.get("/api/calls/{call_id}/related")

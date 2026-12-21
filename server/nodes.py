@@ -66,6 +66,7 @@ MAX_BATCH = 50                  # calls per upload
 MAX_AUDIO = 16 * 1024 * 1024    # bytes per call (a 10 minute call at 32 kbps is ~2.4 MB)
 PAIR_FAILS = 10                 # wrong pairing codes allowed per PAIR_WINDOW, across all callers
 PAIR_WINDOW = 600
+CLOCK_FIX = 2.0                 # a node clock further off than this (s) is corrected
 
 
 def hash_secret(secret: str) -> str:
@@ -136,14 +137,17 @@ def _float_or_none(v) -> Optional[float]:
     return float(v)
 
 
-def clean_call(c: dict) -> dict:
-    """Check one uploaded call's metadata. Raises ValueError with the reason."""
+def clean_call(c: dict, shift: float = 0.0) -> dict:
+    """Check one uploaded call's metadata, its start moved by shift seconds
+    (the node's clock error). Raises ValueError with the reason."""
     if not isinstance(c, dict):
         raise ValueError("not an object")
     ncid = _int_or_none(c.get("node_call_id"))
     if not ncid or ncid < 1:
         raise ValueError("node_call_id missing")
     started = _float_or_none(c.get("started"))
+    if started is not None:
+        started += shift
     if started is None or not (946684800 <= started <= time.time() + 86400):    # 2000 .. tomorrow
         raise ValueError("bad start time")
     duration = _float_or_none(c.get("duration")) or 0.0
@@ -155,7 +159,13 @@ def clean_call(c: dict) -> dict:
         "system": str(c.get("system") or "")[:200], "src": _int_or_none(c.get("src")),
         "freq": _float_or_none(c.get("freq")),
         "muted": 1 if c.get("muted") else 0, "emergency": 1 if c.get("emergency") else 0,
+        "quality": _quality(c.get("quality")),
     }
+
+
+def _quality(v) -> Optional[float]:
+    v = _float_or_none(v)
+    return None if v is None else max(0.0, min(100.0, v))
 
 
 def make_router(store, calls_dir: Path,
@@ -248,10 +258,17 @@ def make_router(store, calls_dir: Path,
             if not isinstance(calls, list) or len(calls) > MAX_BATCH:
                 raise HTTPException(400, f"calls must be a list of at most {MAX_BATCH}")
             now = clock()
+            node_now = meta.get("now")
+            offset = (round(now - node_now, 2)
+                      if isinstance(node_now, (int, float)) and not isinstance(node_now, bool) else None)
+            # A node whose clock is off (a car that booted with no network
+            # time) would put its calls at the wrong time and never match
+            # the same call heard here: shift them by how far off it is now.
+            shift = offset if offset is not None and abs(offset) > CLOCK_FIX else 0.0
             acked, rejected = [], []
             for c in calls:
                 try:
-                    row = clean_call(c)
+                    row = clean_call(c, shift)
                 except (ValueError, TypeError) as e:
                     rid = c.get("node_call_id") if isinstance(c, dict) else None
                     rejected.append({"id": rid, "reason": str(e)})
@@ -278,11 +295,10 @@ def make_router(store, calls_dir: Path,
                     except Exception:
                         log.exception("on_call for node call")
             backlog = meta.get("backlog")
-            node_now = meta.get("now")
             store.node_seen(node["id"], now,
                             backlog=max(0, int(backlog)) if isinstance(backlog, int) else None,
                             version=str(meta["version"])[:60] if meta.get("version") else None,
-                            clock_offset=round(now - node_now, 2) if isinstance(node_now, (int, float)) else None)
+                            clock_offset=offset)
             return {"acked": acked, "rejected": rejected}
         finally:
             await form.close()

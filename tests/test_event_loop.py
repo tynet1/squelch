@@ -47,7 +47,7 @@ def test_calls_system_index(tmp_path):
     db = sqlite3.connect(tmp_path / "squelch.db")
     plan = " ".join(r[3] for r in db.execute(
         "EXPLAIN QUERY PLAN SELECT tgid, MAX(tag), COUNT(*), MAX(started) FROM calls "
-        "WHERE tgid IS NOT NULL AND system=? GROUP BY tgid", ("A",)))
+        "WHERE dup_of IS NULL AND tgid IS NOT NULL AND system=? GROUP BY tgid", ("A",)))
     assert "COVERING INDEX calls_system_tgid" in plan
 
 
