@@ -28,6 +28,9 @@ final class LivePlayer {
     @ObservationIgnored var onSkip: @MainActor () -> Void = {}
     @ObservationIgnored var onHold: @MainActor () -> Void = {}
     @ObservationIgnored var api: APIClient?
+    /// A node's own /stream, when Monitor follows a node instead of the
+    /// server. The server's LAN password is never sent there.
+    @ObservationIgnored var streamOverride: URL?
 
     @ObservationIgnored private var player: AVPlayer?
     @ObservationIgnored private var observations: [NSKeyValueObservation] = []
@@ -103,7 +106,8 @@ final class LivePlayer {
         teardown()
         state = state == .playing || state == .stopped ? .starting : state
 
-        let asset = AVURLAsset(url: api.streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": api.authHeaders])
+        let asset = streamOverride.map { AVURLAsset(url: $0) }
+            ?? AVURLAsset(url: api.streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": api.authHeaders])
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 1
         let p = AVPlayer(playerItem: item)

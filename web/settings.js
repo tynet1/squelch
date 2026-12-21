@@ -298,7 +298,9 @@
   };
 
   function nodeHtml(n) {
+    const playing = n.live?.status?.tgid ? ` · on ${esc(n.live.status.tgid_tag || `TG ${n.live.status.tgid}`)}` : '';
     const state = n.revoked ? '<span class="node-dot off"></span>Removed'
+      : n.live ? `<span class="node-dot on"></span>Connected${playing}`
       : n.online ? '<span class="node-dot on"></span>Online'
       : `<span class="node-dot"></span>Offline · last seen ${esc(ago(n.last_seen))}`;
     const bits = [
@@ -306,6 +308,7 @@
       n.backlog ? `${n.backlog.toLocaleString()} waiting to send` : '',
       n.clock_offset != null && Math.abs(n.clock_offset) > 5 ? `clock off by ${Math.round(n.clock_offset)} s` : '',
       n.version ? `v${esc(n.version)}` : '',
+      n.url ? esc(n.url.replace(/^https?:\/\//, '')) : 'no address for live audio (set SQUELCH_NODE_URL on the node)',
     ].filter(Boolean).join(' · ');
     return `<li class="node-row ${n.revoked ? 'is-revoked' : ''}" data-id="${esc(n.id)}">
       <div class="node-main">
@@ -315,7 +318,8 @@
       </div>
       <div class="node-actions">
         ${n.revoked ? '<button class="muted-clear-btn" data-act="restore">Restore</button>'
-          : '<button class="muted-clear-btn" data-act="rename">Rename</button><button class="muted-clear-btn" data-act="remove">Remove</button>'}
+          : `<button class="muted-clear-btn" data-act="rename">Rename</button>${n.live
+              ? '<button class="muted-clear-btn" data-act="rekey" title="Give the node a new secret">New key</button>' : ''}<button class="muted-clear-btn" data-act="remove">Remove</button>`}
       </div>
     </li>`;
   }
@@ -344,7 +348,7 @@
       return;
     }
     const state = u.refused ? '<span class="node-dot off"></span>Central refused this node. Pair it again.'
-      : u.online ? '<span class="node-dot on"></span>Connected'
+      : u.online ? `<span class="node-dot on"></span>Connected${u.control ? ' · live link up (Central can follow this box on Monitor)' : ''}`
       : `<span class="node-dot"></span>Can't reach Central${u.last_error ? `: ${esc(u.last_error)}` : ''}. Calls are kept here until it's back.`;
     nd.upState.innerHTML = `
       <div class="node-name">${esc(u.name || 'This node')} → ${esc(u.central_url)}</div>
@@ -402,6 +406,11 @@
       } else if (btn.dataset.act === 'remove') {
         if (!confirm(`Remove ${name}? It can't send calls any more until it pairs again. Its calls stay here.`)) return;
         await api('PUT', `/api/nodes/${encodeURIComponent(id)}`, { revoked: true });
+      } else if (btn.dataset.act === 'rekey') {
+        if (!confirm(`Give ${name} a new secret? Its old one stops working once it has saved the new one.`)) return;
+        await api('POST', `/api/nodes/${encodeURIComponent(id)}/rekey`);
+        nd.status.textContent = `${name} has a new secret.`;
+        nd.status.className = 'rr-status success';
       } else if (btn.dataset.act === 'restore') {
         await api('PUT', `/api/nodes/${encodeURIComponent(id)}`, { revoked: false });
       }
