@@ -397,3 +397,58 @@ def test_failed_database_copy_is_retried_on_its_own(tmp_path, monkeypatch):
     assert len(backup.list_db_snapshots(d)) == 1
     asyncio.run(backup.daily_check(s, d))
     assert len(tries) == 2                           # both fresh now
+
+
+def _crashed_after_commit(tmp_path, monkeypatch):
+    s, live, alpha = _bravo_and_alpha(tmp_path)
+
+    def crash(*a):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(backup, "_discard", crash)
+    with pytest.raises(KeyboardInterrupt):
+        backup.restore(s, alpha, files_in(live))
+    monkeypatch.undo()
+    return live
+
+
+def _is_alpha(live):
+    st = Store(live / "squelch.db")
+    names, files = _state(st, live)
+    assert names == ["County P25"]
+    assert json.loads(files["lists.json"])["mute"][0]["tgid"] == 5
+    assert json.loads(files["sdr.json"])["mode"] == "single"
+    assert json.loads(files["analog.json"])["presets"] == [{"id": "a"}]   # new in the restore: must stay
+    return st
+
+
+@pytest.mark.parametrize("step", ["orig", "journal", "mark"])
+def test_recovery_cut_short_is_safe_to_repeat(tmp_path, monkeypatch, step):
+    """Review round 6, 10: recovery of a committed restore dies at each step
+    of its own tidy-up; the next two starts still keep the restored files."""
+    live = _crashed_after_commit(tmp_path, monkeypatch)
+    real_unlink = backup.Path.unlink
+    real_discard = backup._discard
+
+    def unlink(self, *a, **kw):
+        if step == "orig" and self.name.endswith(".restore.orig"):
+            real_unlink(self, *a, **kw)
+            raise KeyboardInterrupt          # one copy gone, then the power goes
+        if step == "journal" and self.name == backup.JOURNAL_NAME:
+            raise KeyboardInterrupt
+        return real_unlink(self, *a, **kw)
+    monkeypatch.setattr(backup.Path, "unlink", unlink)
+    if step == "mark":
+        def discard_then_die(entries, journal):
+            real_discard(entries, journal)
+            raise KeyboardInterrupt          # journal gone, mark not cleared yet
+        monkeypatch.setattr(backup, "_discard", discard_then_die)
+    with pytest.raises(KeyboardInterrupt):
+        backup.recover_restore(Store(live / "squelch.db"))
+    monkeypatch.undo()
+    _is_alpha(live)
+    for _ in range(2):                       # two more starts
+        backup.recover_restore(Store(live / "squelch.db"))
+        st = _is_alpha(live)
+    assert st.get_setting(backup.JOURNAL_KEY) is None
+    assert not (live / backup.JOURNAL_NAME).exists()
+    assert not list(live.glob("*.restore.*"))

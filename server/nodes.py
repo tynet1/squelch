@@ -24,9 +24,11 @@ POST /api/nodes/calls (multipart)
            system, src, freq, emergency, muted, audio}], "backlog": n,
            "now": node clock, "version": "..."}
     a<N>   the MP3 for the call whose "audio" is "a<N>"
-    Reply  {"acked": [node_call_id, ...], "rejected": [{"id", "reason"}]}.
-    Calls are keyed by (node, node_call_id), so a batch resent after a
-    dropped link is never stored twice.
+    Reply  {"results": [{"uid", "audio": Central has its audio}],
+            "rejected": [{"uid", "reason"}]}.
+    Each recording has a permanent uid, so a batch resent after a dropped
+    link is never stored twice, and audio sent later (the node couldn't
+    read it the first time) is attached to the call already here.
 
 Audio from nodes goes under <calls folder>/nodes/<node id>/<day>/, so the call
 log's retention, export and playback treat it like this box's own calls.
@@ -160,7 +162,22 @@ def clean_call(c: dict, shift: float = 0.0) -> dict:
         "freq": _float_or_none(c.get("freq")),
         "muted": 1 if c.get("muted") else 0, "emergency": 1 if c.get("emergency") else 0,
         "quality": _quality(c.get("quality")),
+        "uid": _uid(c.get("uid")),
     }
+
+
+_UID = re.compile(r"[0-9a-f]{16,64}")
+
+
+def _uid(v) -> Optional[str]:
+    """A recording's permanent id from the node. None from nodes older than
+    uids (they're matched by node_call_id instead)."""
+    if v is None or v == "":
+        return None
+    v = str(v).lower()
+    if not _UID.fullmatch(v):
+        raise ValueError("bad uid")
+    return v
 
 
 def _quality(v) -> Optional[float]:
@@ -265,29 +282,44 @@ def make_router(store, calls_dir: Path,
             # time) would put its calls at the wrong time and never match
             # the same call heard here: shift them by how far off it is now.
             shift = offset if offset is not None and abs(offset) > CLOCK_FIX else 0.0
-            acked, rejected = [], []
+            acked, results, rejected = [], [], []
             for c in calls:
                 try:
                     row = clean_call(c, shift)
                 except (ValueError, TypeError) as e:
-                    rid = c.get("node_call_id") if isinstance(c, dict) else None
-                    rejected.append({"id": rid, "reason": str(e)})
+                    ok = isinstance(c, dict)
+                    rejected.append({"id": c.get("node_call_id") if ok else None,
+                                     "uid": c.get("uid") if ok else None, "reason": str(e)})
                     continue
-                ncid = row["node_call_id"]
-                if store.node_call_exists(node["id"], ncid):
-                    acked.append(ncid)
-                    continue
+                ncid, uid = row["node_call_id"], row["uid"]
                 part = form.get(str(c.get("audio"))) if c.get("audio") else None
-                if part is not None and hasattr(part, "read"):
-                    data = await part.read()
-                    if data:
-                        row["file"], row["size"] = await asyncio.to_thread(
-                            _save_audio, calls_dir, node["id"], row, data)
+                data = await part.read() if part is not None and hasattr(part, "read") else b""
+                have = store.node_reception(node["id"], uid, ncid)
+                if have is not None:
+                    # Already here. If its audio didn't come the first time
+                    # (the node couldn't read it), this is the retry.
+                    if not have["file"] and data:
+                        rel, size = await asyncio.to_thread(_save_audio, calls_dir, node["id"], row, data)
+                        if not store.attach_node_audio(have["id"], rel, size):
+                            (calls_dir / rel).unlink(missing_ok=True)
+                        have = store.node_reception(node["id"], uid, ncid) or have
+                    acked.append(ncid)
+                    results.append({"uid": uid, "id": ncid, "audio": bool(have["file"])})
+                    continue
+                if data:
+                    row["file"], row["size"] = await asyncio.to_thread(
+                        _save_audio, calls_dir, node["id"], row, data)
                 row["node_id"] = node["id"]
                 new_id = store.add_node_call(**row)
-                acked.append(ncid)
-                if new_id is None:
+                if new_id is None:            # a race with a resend of the same call
+                    if row.get("file"):
+                        (calls_dir / row["file"]).unlink(missing_ok=True)
+                    have = store.node_reception(node["id"], uid, ncid)
+                    acked.append(ncid)
+                    results.append({"uid": uid, "id": ncid, "audio": bool(have and have["file"])})
                     continue
+                acked.append(ncid)
+                results.append({"uid": uid, "id": ncid, "audio": bool(row.get("file"))})
                 row["id"] = new_id
                 if on_call:
                     try:
@@ -299,7 +331,7 @@ def make_router(store, calls_dir: Path,
                             backlog=max(0, int(backlog)) if isinstance(backlog, int) else None,
                             version=str(meta["version"])[:60] if meta.get("version") else None,
                             clock_offset=offset)
-            return {"acked": acked, "rejected": rejected}
+            return {"acked": acked, "results": results, "rejected": rejected}
         finally:
             await form.close()
 
@@ -310,7 +342,8 @@ def _save_audio(calls_dir: Path, node_id: str, row: dict, data: bytes) -> tuple[
     t = datetime.fromtimestamp(row["started"])
     day = t.strftime("%Y-%m-%d")
     rel_dir = Path("nodes") / node_id / day
-    name = f"{t:%H%M%S}_tg{row['tgid'] or 0}_{row['node_call_id']}.mp3"
+    # The uid, not the node's call id: the node may reuse an id after a delete.
+    name = f"{t:%H%M%S}_tg{row['tgid'] or 0}_{row.get('uid') or row['node_call_id']}.mp3"
     folder = calls_dir / rel_dir
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / (name + ".part")

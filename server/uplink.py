@@ -3,11 +3,13 @@ Node side of Squelch Central (SQUELCH_ROLE=node): send this box's calls to
 Central, and keep them until Central has them.
 
 The node keeps recording whether or not Central can be reached. The calls
-table is the outbox: `uplink_cursor` (a setting) is the highest call id
-Central has confirmed, everything above it is still to send. Uploads go in
+table is the outbox: each call has a permanent uid and two flags, synced
+(Central has its details) and audio_synced (and its audio). A call whose
+audio couldn't be read is sent without it and its audio is sent again once
+it can be read; Central attaches it to the call it already has. Uploads go in
 batches, oldest first, and are safe to resend (Central keys them by node and
 call id). While a node is in node role, the call log never forgets a call
-Central doesn't have yet (store.prune_calls protect_above).
+Central doesn't have yet, or its audio (store.prune_calls protect_unsent).
 
 Pairing (once):
     python -m server.uplink pair https://<central>.ts.net ABCD-1234 [--name Car]
@@ -46,8 +48,7 @@ HEARTBEAT_EVERY = 30.0      # seconds, when there's nothing to send
 IDLE_WAIT = 5.0             # seconds between checks for new calls
 BACKOFF_MAX = 300.0         # seconds, longest wait after failures
 TIMEOUT = 60.0
-CURSOR_KEY = "uplink_cursor"
-NODE_KEY = "uplink_node_id"     # node ID the cursor belongs to
+NODE_KEY = "uplink_node_id"     # node ID the sync flags belong to
 VERSION = os.getenv("SQUELCH_VERSION", "")
 
 
@@ -150,24 +151,17 @@ class Uplink:
         self.last_error = ""
         self.failures = 0
         self.refused = False                         # Central rejected our secret
+        self.audio_unreadable = 0                    # calls whose audio file can't be read now
 
     # ── state ──
-    @property
-    def cursor(self) -> int:
-        try:
-            return int(self.store.get_setting(CURSOR_KEY) or 0)
-        except ValueError:
-            return 0
-
-    def set_cursor(self, value: int) -> None:
-        self.store.set_setting(CURSOR_KEY, str(int(value)))
-
-    def protect_above(self) -> Optional[int]:
-        """For the call log's pruning: on a node, calls above the cursor are kept."""
-        return self.cursor if self.enabled else None
+    def protect_unsent(self) -> bool:
+        """For the call log's pruning: on a node, unsent calls are kept."""
+        return self.enabled
 
     def backlog(self) -> int:
-        return self.store.count_calls_after(self.cursor)
+        """Calls (or their audio) Central doesn't have yet."""
+        n = self.store.unsent_counts()
+        return n["calls"] + n["audio"]
 
     def wake(self) -> None:
         self._wake.set()
@@ -179,6 +173,8 @@ class Uplink:
             "central_url": d.get("central_url", ""), "node_id": d.get("node_id", ""),
             "name": d.get("name", ""), "node_url": self.node_url,
             "backlog": self.backlog() if self.enabled else 0,
+            "unsent": self.store.unsent_counts() if self.enabled else None,
+            "audio_unreadable": self.audio_unreadable,
             "last_sync": self.last_sync, "last_upload": self.last_upload,
             "online": bool(self.last_sync and not self.failures and not self.refused),
             "refused": self.refused, "last_error": self.last_error,
@@ -191,7 +187,8 @@ class Uplink:
         self.identity.load()
         nid = self.identity.data.get("node_id", "")
         if nid and nid != (self.store.get_setting(NODE_KEY) or ""):
-            self.set_cursor(0)
+            if self.store.get_setting(NODE_KEY):
+                self.store.mark_all_unsent()
             self.store.set_setting(NODE_KEY, nid)
             self.refused = False
             self.failures = 0
@@ -262,47 +259,63 @@ class Uplink:
             "now": self.clock(), "backlog": self.backlog(), "version": VERSION, "url": self.node_url})
         return self._check(r)
 
+    def _read(self, row: dict) -> Optional[bytes]:
+        p = self.path_of(row)
+        if p is None:
+            return None
+        try:
+            return p.read_bytes() or None
+        except OSError:
+            return None
+
     async def push_once(self, client: httpx.AsyncClient) -> int:
-        """Send one batch of calls. Returns how many went (0: nothing to send)."""
-        cursor = self.cursor
-        rows = self.store.calls_after(cursor, BATCH)
+        """Send one batch: calls Central doesn't have, then audio it's
+        missing. Returns how many went (0: nothing to send)."""
+        candidates = self.store.calls_to_send(BATCH * 5)
+        rows, files, unreadable = [], {}, 0
+        for row in candidates:
+            if len(rows) >= BATCH:
+                break
+            data = self._read(row) if row.get("file") else None
+            if row["synced"] and data is None:
+                unreadable += 1          # audio still can't be read: try again later
+                continue
+            item = {k: row.get(k) for k in ("started", "duration", "tgid", "tag", "system", "src",
+                                            "freq", "muted", "emergency", "quality", "uid")}
+            item["node_call_id"] = row["id"]
+            item["has_audio"] = bool(row.get("file"))
+            if data is not None:
+                key = f"a{len(rows)}"
+                files[key] = (f"{row['uid']}.mp3", data, "audio/mpeg")
+                item["audio"] = key
+            elif row.get("file"):
+                unreadable += 1
+            rows.append((row, item))
+        self.audio_unreadable = unreadable
         if not rows:
             return 0
-        meta, files = [], {}
-        for i, row in enumerate(rows):
-            item = {k: row.get(k) for k in ("started", "duration", "tgid", "tag", "system", "src",
-                                            "freq", "muted", "emergency", "quality")}
-            item["node_call_id"] = row["id"]
-            p = self.path_of(row)
-            if p is not None:
-                try:
-                    data = p.read_bytes()
-                except OSError:
-                    data = b""
-                if data:
-                    key = f"a{i}"
-                    files[key] = (p.name, data, "audio/mpeg")
-                    item["audio"] = key
-            meta.append(item)
-        payload = {"calls": meta, "backlog": max(0, self.backlog() - len(rows)),
+        payload = {"calls": [item for _, item in rows], "backlog": max(0, self.backlog() - len(rows)),
                    "now": self.clock(), "version": VERSION}
         r = await client.post(self._url("/api/nodes/calls"), headers=self.identity.headers(),
                               data={"meta": json.dumps(payload)}, files=files or None)
         d = self._check(r)
-        done = set(d.get("acked") or []) | {x.get("id") for x in d.get("rejected") or []}
-        for x in d.get("rejected") or []:
-            log.warning("Central rejected call %s: %s", x.get("id"), x.get("reason"))
-        # Move the cursor past every call Central answered for, in order.
-        new_cursor = cursor
-        for row in rows:
-            if row["id"] not in done:
-                break
-            new_cursor = row["id"]
-        if new_cursor == cursor:
+        results = {x.get("uid"): x for x in d.get("results") or [] if isinstance(x, dict)}
+        rejected = {x.get("uid"): x for x in d.get("rejected") or [] if isinstance(x, dict)}
+        done = 0
+        for row, item in rows:
+            uid = row["uid"]
+            if uid in results:
+                self.store.mark_sent(row["id"], uid, bool(results[uid].get("audio")))
+                done += 1
+            elif uid in rejected:
+                # Central will never take it (bad time, say): don't resend forever.
+                log.warning("Central rejected call %s: %s", row["id"], rejected[uid].get("reason"))
+                self.store.mark_sent(row["id"], uid, True)
+                done += 1
+        if not done:
             raise RuntimeError("Central didn't take any of the calls sent")
-        self.set_cursor(new_cursor)
         self.last_upload = self.clock()
-        return len([r for r in rows if r["id"] <= new_cursor])
+        return done
 
 
 class _Refused(RuntimeError):

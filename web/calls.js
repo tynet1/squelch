@@ -386,26 +386,21 @@
   window.onCallLogged = c => {
     if (!el.page.classList.contains('active')) return;
     if (c.dup_of) {
-      // Another box's copy of a call already in the list: just note who heard it.
+      // Another box's recording of a call already in the list: refresh that
+      // row (who heard it, and which recording it plays now).
       const main = calls.find(x => x.id === c.dup_of);
       if (main) {
-        main.also_by = [main.also_by, c.node_id].filter(Boolean).join(',');
-        render();
+        fetch(`/api/calls/${main.id}/copies`).then(r => r.json()).then(d => {
+          const list = d.copies || [];
+          const top = list[0];
+          if (!top) return;
+          Object.assign(main, { file: top.file, quality: top.quality, duration: top.duration,
+                                node_id: top.node_id, also_by: list.slice(1).map(k => k.node_id).join(',') });
+          if (copiesOpen?.id === main.id) copiesOpen.copies = list;
+          render();
+        }).catch(() => {});
       }
       return;
-    }
-    if (c.replaced?.length) {
-      // A better copy takes the place of one already in the list.
-      const i = calls.findIndex(x => c.replaced.includes(x.id));
-      if (i >= 0) {
-        const old = calls[i];
-        calls[i] = { ...old, ...c, transcript: old.transcript, transcript_status: old.transcript_status,
-                     summary: old.summary, incidents: old.incidents, keep: old.keep || c.keep };
-        calls = calls.filter((x, j) => j === i || !c.replaced.includes(x.id));
-        if (copiesOpen && c.replaced.includes(copiesOpen.id)) copiesOpen = null;
-        render();
-        return;
-      }
     }
     if (filtersActive() || sort !== 'newest') return;
     if (!systemMatches(c)) return;
