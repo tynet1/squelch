@@ -438,6 +438,14 @@ def _v16_call_copies(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX calls_system_tgid ON calls(system, tgid, started, tag, dup_of) WHERE dup_of IS NULL")
 
 
+def _v18_node_rekey(db: sqlite3.Connection) -> None:
+    """Multi-node phase 3: Central can give a node a new secret over its
+    control channel. nodes.pending_hash is the new secret's hash until the
+    node confirms it has saved it; either secret works meanwhile, so a reply
+    lost on the way never locks the node out."""
+    db.execute("ALTER TABLE nodes ADD COLUMN pending_hash TEXT")
+
+
 def _v17_receptions(db: sqlite3.Connection) -> None:
     """Review round 6.
 
@@ -487,6 +495,7 @@ MIGRATIONS = [
     (15, _v15_nodes),
     (16, _v16_call_copies),
     (17, _v17_receptions),
+    (18, _v18_node_rekey),
 ]
 
 
@@ -1467,6 +1476,18 @@ class Store:
                 row = self._db.execute("SELECT * FROM calls WHERE node_id=? AND node_call_id=?",
                                        (node_id, node_call_id)).fetchone()
         return dict(row) if row else None
+
+    def set_node_pending_secret(self, node_id: str, pending_hash: Optional[str]) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute("UPDATE nodes SET pending_hash=? WHERE id=?", (pending_hash, node_id))
+        return cur.rowcount > 0
+
+    def promote_node_secret(self, node_id: str, pending_hash: str) -> bool:
+        """The node has the new secret: it becomes the only one."""
+        with self._lock, self._db:
+            cur = self._db.execute("UPDATE nodes SET secret_hash=pending_hash, pending_hash=NULL "
+                                   "WHERE id=? AND pending_hash=?", (node_id, pending_hash))
+        return cur.rowcount > 0
 
     def add_node_call(self, **call) -> Optional[int]:
         """Store a call uploaded by a node. None if it was already here."""

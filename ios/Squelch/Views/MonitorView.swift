@@ -50,6 +50,7 @@ struct MonitorView: View {
     }
 
     @ViewBuilder private var liveColumn: some View {
+        SourcePicker()
         StatusBanner()
         NowPlayingCard()
         ListenButton()
@@ -95,6 +96,40 @@ private struct ConnectionDot: View {
     }
 }
 
+/// "Listening to": the server's own radios or one of its nodes. Shown only
+/// when nodes are paired.
+private struct SourcePicker: View {
+    @Environment(AppState.self) private var app
+
+    var body: some View {
+        if !app.nodes.isEmpty {
+            HStack(spacing: 8) {
+                Text("LISTENING TO").font(.caption.weight(.semibold)).foregroundStyle(Theme.textDim)
+                Menu {
+                    Button { app.pickSource(nil) } label: {
+                        if app.sourceID == nil { Label("This server", systemImage: "checkmark") } else { Text("This server") }
+                    }
+                    ForEach(app.nodes) { node in
+                        Button { app.pickSource(node.id) } label: {
+                            let title = node.name + (node.streamURL == nil ? " (no address)" : node.online ? "" : " (offline)")
+                            if app.sourceID == node.id { Label(title, systemImage: "checkmark") } else { Text(title) }
+                        }
+                        .disabled(node.streamURL == nil)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(app.source?.name ?? "This server").font(.subheadline.weight(.semibold))
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                    }
+                    .foregroundStyle(Theme.accent)
+                }
+                .accessibilityIdentifier("source-picker")
+                Spacer()
+            }
+        }
+    }
+}
+
 private struct StatusBanner: View {
     @Environment(AppState.self) private var app
 
@@ -112,6 +147,9 @@ private struct StatusBanner: View {
 
     private var message: String? {
         if case .offline(let why) = app.feedState { return why }
+        if let node = app.source, !node.online {
+            return "\(node.name) isn't connected to the server right now. Its audio still plays if this phone can reach it."
+        }
         if app.op25Down { return "OP25 isn't answering. The watchdog will try to bring it back." }
         if let w = app.watchdog, w.isProblem { return w.message.isEmpty ? w.state : w.message }
         return nil
